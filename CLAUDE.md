@@ -14,7 +14,7 @@ npm run build            # TypeScript check (app, then packages/) + Vite build
 npm test                 # Frontend unit tests (Vitest)
 npm run build:app        # Build Agent MCR.app (release, ad-hoc signed)
 scripts/rebuild.sh       # macOS: pull main, build the app, restart the harness service, relaunch the window
-scripts/release-version.sh 0.2.0  # set the version in all five files before a release tag
+scripts/release-version.sh 202612.12.1  # set the release and package versions
 ```
 
 - Full gate: `npm run build`, `npm test`, and in `src-tauri` `cargo clippy --all-targets -- -D warnings` and `cargo test`. A frontend-only or Rust-only change runs its own checks; a merge runs all.

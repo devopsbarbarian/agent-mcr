@@ -18,7 +18,7 @@ if [ $# -ne 2 ]; then
 fi
 version=$1 sha=$2
 if ! [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-  echo "cask.sh: version must be MAJOR.MINOR.PATCH, got '$version'" >&2
+  echo "cask.sh: expected a dotted numeric release version, got '$version'" >&2
   exit 2
 fi
 if ! [[ $sha =~ ^[0-9a-f]{64}$ ]]; then

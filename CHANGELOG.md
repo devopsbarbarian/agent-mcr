@@ -1,8 +1,8 @@
 # Changelog
 
-## Agent MCR 0.4.1 (2026-12-12)
+## Agent MCR 202612.12.1 (2026-12-12)
 
-0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
+Agent MCR now numbers releases by calendar date. This is the first build for 12 December 2026. It includes the changes prepared for 0.4.0 and 0.4.1 since the published 0.3.2 preview.
 
 ### A session on its own branch (Beta)
 

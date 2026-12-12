@@ -9736,7 +9736,7 @@ impl Harness {
             "hello" => Ok(json!({
                 "protocol": PROTOCOL,
                 "pid": std::process::id(),
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::upgrade::version(),
                 // Which program file it runs: the app restarts another build (MCR-251 S3)
                 "build": crate::upgrade::build(),
                 "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),

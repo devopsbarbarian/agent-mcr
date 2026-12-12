@@ -52,8 +52,12 @@ if [ -n "${SIGN_KEYCHAIN:-}" ]; then
 fi
 
 [ -d "$app" ] || fail "$app is not an app"
-said=$(plutil -extract CFBundleShortVersionString raw -o - "$app/Contents/Info.plist")
-[ "$said" = "$version" ] || fail "The app says version $said, not $version"
+plist="$app/Contents/Info.plist"
+public=$(plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist")
+[ "$public" = "$version" ] || fail "The app says version $public, expected $version"
+build=$(plutil -extract CFBundleVersion raw -expect string -o - "$plist")
+expected=$(plutil -extract CFBundleVersion raw -expect string -o - "$(dirname "$0")/../../src-tauri/Info.plist")
+[ "$build" = "$expected" ] || fail "The app says build $build, expected $expected"
 # One codesign call signs the bundle and its one binary. Other code in the
 # bundle (a helper, a framework) would need its own signature first.
 [ "$(find "$app/Contents/MacOS" -mindepth 1 | wc -l | tr -d ' ')" = 1 ] || fail "Contents/MacOS holds more than the one binary this script signs"

@@ -238,6 +238,9 @@ mod tests {
     #[test]
     fn only_a_later_version_is_newer() {
         assert!(newer("0.3.0", "0.2.9"));
+        assert!(newer("202701.03.1", "0.4.1"));
+        assert!(newer("202701.03.10", "202701.03.9"));
+        assert!(!newer("202701.03.1", "202701.3.1"));
         assert!(newer("0.10.0", "0.9.9"), "numbers, not text");
         assert!(newer("1.0.0,abc123", "0.3.0"), "a cask's version with its build after a comma");
         assert!(!newer("0.3.0", "0.3.0"));
