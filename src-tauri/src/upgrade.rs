@@ -38,8 +38,9 @@ pub fn stamp_of(path: &Path) -> Option<String> {
     Some(format!("{dev:x}-{ino:x}-{:x}-{modified:x}", meta.len()))
 }
 
+/// The public label used by the app, its background units and the Homebrew cask.
 pub fn version() -> &'static str {
-    env!("CARGO_PKG_VERSION")
+    include_str!("../../VERSION").trim()
 }
 
 /// Whether a unit's `hello` names another build than `version` and `build`:
