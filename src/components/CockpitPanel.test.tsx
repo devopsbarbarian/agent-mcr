@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import CockpitPanel, { CLOSED_POLL_MS, OPEN_POLL_MS, READ_TIMEOUT_MS, SessionBoard, TARGET_MARK_MS, useCockpit } from './CockpitPanel';
 import { harnessApi, type Cockpit, type Hosted } from '../utils/harness';
 import { readFileSync } from 'node:fs';
+import { useReferenceLinks } from '../utils/referenceLinks';
 
 // Vitest hands CSS imports over empty: the stylesheet is read from disk
 const css = readFileSync(`${process.cwd()}/src/styles/harness.css`, 'utf8');
@@ -660,4 +661,50 @@ it('draws a session\'s board from its own read, without the prompt in that sessi
   await board('r1'); await flush();
   expect(harnessApi.cockpit).toHaveBeenLastCalledWith('r1');
   expect(host.querySelector('.ck-panel')).toBeNull();
+});
+
+it('draws a published reference as a button only when its publisher\'s folder resolves it, and asks before it opens (MCR-457)', async () => {
+  useReferenceLinks.getState().loaded({ settings: {
+    jira: [{ site: 'https://teob.atlassian.net', projects: ['MCR'] }],
+    repos: [{ folder: '/work', kind: 'github', url: 'https://github.com/lambda-house/agent-mcr' }, { folder: '/home', kind: 'gitlab', url: 'http://gitlab.lan:8080/team/app' }],
+  } });
+  const stamp = Date.now();
+  const withLead = [...hosted, session('h1', 'Home', { cwd: '/home/app', harness: { name: 'Home', named: true, profile: 'claude', state: 'waiting', attention: { kind: 'assessment', report: 'needs_human', text: 'look at MCR-99', since: 1 } } as Hosted['harness'] })];
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, tracks: [
+    { ...doc.tracks[0], refs: ['MCR-99', '#88', 'OTHER-1', 'https://example.com/x', 'http://example.com/y'], updated: stamp },
+    // Published in a folder whose repository the cockpit does not open (http, a port, a local host): text
+    { id: 'home', title: 'Home', lead: 'h1', by: 'h1', state: 'moving', refs: ['#3', 'MCR-5'], updated: stamp, items: [{ id: 'x', title: 'x', ref: '#4', owner: 'h1', state: 'doing' }] },
+    // A publisher the list does not hold: no folder, no button
+    { ...doc.tracks[1], refs: ['MCR-1'] },
+  ], actions: [{ id: 'n1', title: 'Which?', kind: 'decision', by: 'b1', need: true, options: ['a', 'b'], refs: ['#7'], risk: 'reversible', updated: 12 }] });
+  vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what) => what === 'ref_link' ? { link: { href: 'https://github.com/lambda-house/agent-mcr/issues/88', host: 'github.com', path: '/lambda-house/agent-mcr/issues/88', query: '', known: true } } : { opened: 'github.com' });
+  await act(async () => root.render(<Panel active hosted={withLead} label={label} onSession={() => {}}/>)); await flush();
+  for (const id of ['store', 'home']) await act(async () => (host.querySelector(`[data-track="${id}"] .ck-expand`) as HTMLButtonElement).click());
+  const refs = (track: string) => [...host.querySelectorAll(`[data-track="${track}"] .ck-track-body .ck-ref`)].map(b => [b.textContent, b.getAttribute('title')]);
+  expect(refs('store')).toEqual([
+    ['MCR-99', 'https://teob.atlassian.net/browse/MCR-99: you are shown where it goes first'],
+    ['#88', 'https://github.com/lambda-house/agent-mcr/issues/88: you are shown where it goes first'],
+    ['https://example.com/x', 'https://example.com/x: you are shown where it goes first'],
+    // The item's ref
+    ['MCR-99', 'https://teob.atlassian.net/browse/MCR-99: you are shown where it goes first'],
+  ]);
+  expect(host.querySelector('[data-track="store"] .ck-track-body > .ck-source')!.textContent).toBe('refs: MCR-99, #88, OTHER-1, https://example.com/x, http://example.com/y');
+  expect(refs('home').map(r => r[0])).toEqual(['MCR-5']);
+  expect(refs('gone')).toEqual([]);
+  // The lead row in the cockpit stays the session's button: no link inside it (review 19520, P1-1)
+  expect(host.querySelector('[data-track="home"] .ck-lead')!.textContent).toContain('look at MCR-99');
+  expect(host.querySelectorAll('.ck-lead .ck-ref, .ck-lead .hs-row-ref, .ck-lead a')).toHaveLength(0);
+  // A need's refs
+  expect([...host.querySelectorAll('[data-action="n1"] .ck-ref')].map(b => b.textContent)).toEqual(['#7']);
+  // A click names the place, the stamp and the index; the question shows the reference with what the service read
+  await act(async () => ([...host.querySelectorAll('[data-track="store"] .ck-track-body .ck-ref')].find(b => b.textContent === '#88') as HTMLButtonElement).click()); await flush();
+  const dialog = document.querySelector('[role="alertdialog"]')!;
+  expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['#88', 'github.com', '/lambda-house/agent-mcr/issues/88', '(none)']);
+  expect(dialog.querySelector('.ck-link-warn')).toBeNull();
+  expect((document.activeElement as HTMLElement).textContent).toBe('Cancel');
+  await act(async () => ([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Open link')! as HTMLButtonElement).click()); await flush();
+  await act(async () => (host.querySelector('[data-action="n1"] .ck-ref') as HTMLButtonElement).click()); await flush();
+  expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'store', stamp, 'ref_link', 1, 'track'], ['b1', 'store', stamp, 'ref_open', 1, 'track'], ['b1', 'n1', 12, 'ref_link', 0, 'need']]);
+  expect(host.querySelector('[data-track="store"] .ck-track-body .ck-said')!.textContent).toContain('Opened github.com in your browser.');
+  useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } });
 });

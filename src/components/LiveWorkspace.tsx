@@ -17,6 +17,7 @@ import { useSessionsView } from '../sessionsView';
 import { MemoryCard } from './MemoryCard';
 import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics';
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
+import { RowReferences } from './RowReferences';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
 import { isUpdateInstall, sessionResolver, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
@@ -185,6 +186,7 @@ const LiveSessionRow = memo(function LiveSessionRow({
     </button>
     {/* Out of sight until the row is pointed at or the button has the keyboard: the meters stand where it stood */}
     <RowMenu label={`Actions for ${label}`} actions={() => handlers.actions(h)}/>
+    <RowReferences hosted={h} label={label}/>
     {choices !== null && <form className="hs-bind" aria-label={`Connect ${label} to a supervisor`} onSubmit={e => e.preventDefault()}>
       <select aria-label="Supervisor" autoFocus defaultValue="" onChange={e => { if (e.target.value) handlers.connect(h.id, e.target.value); }}>
         <option value="" disabled>{choices.here.length + choices.elsewhere.length ? 'Works for…' : 'No other agent session is running'}</option>

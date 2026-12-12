@@ -28,7 +28,14 @@ pub struct HarnessState {
     told: Told,
     /// Sessions whose input box may hold a line the person has not sent (MCR-85)
     drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>,
+    /// The address each cockpit reference question showed, by the click's ids
+    /// (MCR-457): `ref_open` opens only that one
+    asked_refs: std::sync::Arc<Mutex<BTreeMap<String, Value>>>,
 }
+
+/// At most this many reference questions are remembered; an older one is
+/// forgotten, and its Open says to click again
+const MAX_ASKED_REFS: usize = 32;
 
 /// Whether a session's input box may hold text the person typed and has not
 /// sent, told from the keys `terminal_input` writes (MCR-85): the harness
@@ -977,13 +984,44 @@ pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
 /// * `open`: asks the service for the same link again and opens the
 ///   parser's own serialisation in the browser. Answers `{opened: host}`.
 /// * `copy`: puts the stored command on the clipboard. Answers `{copied: true}`.
+/// * `ref_link`, `ref_open` (MCR-457): as `link` and `open`, for a reference
+///   on a track, an item or a need (`on`; `option` is its place in the
+///   list). The service builds its address from the person's setting, which
+///   has no stamp: `ref_open` opens only the address `ref_link` answered for
+///   the same ids, so what opens is what the question showed (review
+///   c19520, P3-1).
 #[tauri::command]
-pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, HarnessState>, by: String, id: String, updated: u64, act: String, option: Option<u64>) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, HarnessState>, by: String, id: String, updated: u64, act: String, option: Option<u64>, on: Option<String>) -> Result<Value, String> {
     use tauri_plugin_opener::OpenerExt;
     let drafts = state.drafts.clone();
+    let asked = state.asked_refs.clone();
     blocking(move || {
         let ask = |act: &str| service(json!({"op": "cockpit_act", "by": by, "id": id, "updated": updated, "act": act, "option": option}));
+        let reference = || service(json!({"op": "cockpit_ref", "by": by, "on": on, "id": id, "updated": updated, "option": option}));
+        let key = json!([by, on, id, updated, option]).to_string();
         match act.as_str() {
+            "ref_link" => {
+                let link = reference()?["link"].clone();
+                link["href"].as_str().ok_or("The service named no link")?;
+                let mut asked = runner::lock(&asked);
+                if asked.len() >= MAX_ASKED_REFS {
+                    asked.clear();
+                }
+                asked.insert(key, link.clone());
+                Ok(json!({ "link": link }))
+            }
+            "ref_open" => {
+                let shown = runner::lock(&asked).remove(&key).ok_or("Click the reference again: its question is no longer known here")?;
+                let link = reference()?["link"].clone();
+                let href = link["href"].as_str().ok_or("The service named no link")?;
+                // Host, path, query and the warning as the question showed them
+                if link != shown {
+                    return Err("The address changed since you were asked (Settings → Links): click the reference again".into());
+                }
+                app.opener().open_url(href, None::<&str>).map_err(|e| format!("The link could not be opened: {e}"))?;
+                Ok(json!({ "opened": link["host"] }))
+            }
             "place" | "choose" | "ask" => {
                 let out = ask(&act)?;
                 // The box now holds text no key of the person's put there: the

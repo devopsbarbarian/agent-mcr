@@ -4,8 +4,10 @@ import { Button, ConfirmDialog, keepSame } from '@lambda-house/ui';
 import { ChevronDown, ChevronRight } from 'lucide-react';
 import { HostedRow } from './SessionRow';
 import { formatAge } from '../utils/agent';
-import { ACTION_KIND, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
-import { harnessApi, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitTrack, type Hosted } from '../utils/harness';
+import { ACTION_KIND, ROOT_PART, actionSource, ageTitle, belowCount, clickable, hasEntries, ownBoard, harnessChips, harnessSaw, isOld, liveFacts, named, oneView, shownUrgency, staleMarks, stillAwaits, trackPublisher, trackStateShown, trackWaits, type Named, type NeedGroup } from '../utils/cockpit';
+import { harnessApi, isSupervisor, type Cockpit, type CockpitAct, type CockpitAction, type CockpitLink, type CockpitRefOn, type CockpitTrack, type Hosted } from '../utils/harness';
+import { useReferenceResolver } from '../utils/referenceLinks';
+import { cockpitOpens } from '../utils/terminalLinks';
 
 /**
  * The cockpit above the Supervisor's terminal (MCR-96): one view of tracks
@@ -52,6 +54,84 @@ function Live({ h }: { h: Hosted }) {
 
 function Stale({ marks }: { marks: string[] }) {
   return marks.length ? <span className="ck-stale" title="Published text is not checked by the harness">{marks.join(' · ')}</span> : null;
+}
+
+/**
+ * The question before a link opens (MCR-97): host, path and query as the
+ * service's parser read them. In the page's body, not in the row: a column of
+ * the panel is a container (MCR-105), and a container boxes in what is fixed
+ * inside it, so the question could land out of sight.
+ */
+function LinkQuestion({ link, from, reference, onCancel, onOpen }: { link: CockpitLink; from: string; reference?: string; onCancel: () => void; onOpen: () => void }) {
+  return createPortal(
+    <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault onCancel={onCancel} onConfirm={onOpen}>
+      <dl className="ck-link">
+        {reference !== undefined && <><dt>Reference</dt><dd>{reference}</dd></>}
+        <dt>Host</dt><dd>{link.host}</dd>
+        <dt>Path</dt><dd>{link.path || '/'}</dd>
+        <dt>Query</dt><dd>{link.query || '(none)'}</dd>
+      </dl>
+      {reference !== undefined
+        ? <p>{from ? `Published ${from}.` : ''} An agent wrote this reference; the address is what Settings → Links names for it in that session's folder. It acts with what your browser is signed in to.</p>
+        : <p>{from ? `Published ${from}.` : ''} An agent wrote this address. A link can carry data out in its path or query, and it acts with what your browser is signed in to.</p>}
+      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a project other than the one your setting names' : ''}. Open it only if you know this address and expected it.</p>}
+    </ConfirmDialog>,
+    document.body,
+  );
+}
+
+/** The folder a part's references resolve in: its publisher's, the Supervisor session's for the root part (MCR-457). */
+export function publisherFolder(by: string | undefined, hosted: Hosted[]): string | undefined {
+  if (!by) return undefined;
+  const h = by === ROOT_PART ? hosted.find(x => !x.exit && isSupervisor(x)) : hosted.find(x => x.id === by);
+  return h?.cwd || undefined;
+}
+
+/**
+ * References a session published (MCR-457): each one that resolves under the
+ * setting of its publisher's folder, and that the cockpit would open, is a
+ * button; the rest stay text. A click names the reference by its place (part,
+ * track or need, stamp and index); the service resolves it again from its
+ * stored text, the question shows where it goes, and only then it opens.
+ */
+function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { text: string; index: number }[]; by?: string; id: string; updated?: number; on: CockpitRefOn; hosted: Hosted[]; from: string; label?: string }) {
+  const resolve = useReferenceResolver();
+  const [link, setLink] = useState<{ link: CockpitLink; index: number; text: string } | null>(null);
+  const [said, setSaid] = useState<{ text: string; bad: boolean } | null>(null);
+  const [busy, setBusy] = useState(false);
+  const alive = useRef(true);
+  useEffect(() => () => { alive.current = false; }, []);
+  const cwd = publisherFolder(by, hosted);
+  const act = (what: 'ref_link' | 'ref_open', index: number, text: string) => {
+    if (!by || !updated || busy) return;
+    setBusy(true); setSaid(null);
+    Promise.resolve().then(() => harnessApi.cockpitAct(by, id, updated, what, index, on))
+      .then(done => {
+        if (!alive.current) return;
+        if (done.link) setLink({ link: done.link, index, text });
+        if (done.opened) setSaid({ text: `Opened ${done.opened} in your browser.`, bad: false });
+      })
+      .catch(e => { if (alive.current) setSaid({ text: String(e), bad: true }); })
+      .finally(() => { if (alive.current) setBusy(false); });
+  };
+  return (
+    <span className="ck-refs" aria-label={label}>
+      {refs.map(({ text, index }, i) => {
+        const address = text.startsWith('https://') ? text : resolve(text, cwd);
+        const opens = !!address && !!by && !!updated && cockpitOpens(address);
+        return (
+          <span key={index}>
+            {i > 0 && ', '}
+            {opens
+              ? <button type="button" className="ck-ref" title={`${address}: you are shown where it goes first`} disabled={busy} onClick={() => act('ref_link', index, text)}>{text}</button>
+              : text}
+          </span>
+        );
+      })}
+      {said && <span className={said.bad ? 'ck-said bad' : 'ck-said'} role={said.bad ? 'alert' : 'status'}> {said.text}</span>}
+      {link && <LinkQuestion link={link.link} from={from} reference={link.text} onCancel={() => setLink(null)} onOpen={() => { const { index, text } = link; setLink(null); act('ref_open', index, text); }}/>}
+    </span>
+  );
 }
 
 function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { action: CockpitAction; cockpit: Cockpit; hosted: Hosted[]; label: (h: Hosted) => string; onSession: (id: string) => void; target?: string | null }) {
@@ -183,24 +263,11 @@ function ActionRow({ action: a, cockpit, hosted, label, onSession, target }: { a
         {a.trackMissing && <span className="ck-stale">its track was removed</span>}
         {a.blocks?.length ? <span>blocks: {a.blocks.join(', ')}</span> : null}
         {a.source?.length ? <span>source: {a.source.join(', ')}</span> : null}
+        {a.need && a.refs?.length ? <span>refs: <RefList refs={a.refs.map((text, index) => ({ text, index }))} by={a.by} id={a.id} updated={a.updated} on="need" hosted={hosted} from={from}/></span> : null}
         {a.live?.reportOpen === false && <span className="ck-stale">the report it names is closed</span>}
         {!a.derived && <Stale marks={staleMarks(a, cockpit, hosted, label)}/>}
       </p>
-      {/* In the page's body, not in the row: a column of the panel is a container (MCR-105), and a
-          container boxes in what is fixed inside it, so the question could land out of sight */}
-      {link && createPortal(
-        <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
-          onCancel={() => setLink(null)} onConfirm={() => { setLink(null); act('open'); }}>
-          <dl className="ck-link">
-            <dt>Host</dt><dd>{link.host}</dd>
-            <dt>Path</dt><dd>{link.path || '/'}</dd>
-            <dt>Query</dt><dd>{link.query || '(none)'}</dd>
-          </dl>
-          <p>{from ? `Published ${from}.` : ''} An agent wrote this address. A link can carry data out in its path or query, and it acts with what your browser is signed in to.</p>
-          {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account. Open it only if you know this address and expected it.</p>}
-        </ConfirmDialog>,
-        document.body,
-      )}
+      {link && <LinkQuestion link={link} from={from} onCancel={() => setLink(null)} onOpen={() => { setLink(null); act('open'); }}/>}
     </li>
   );
 }
@@ -249,6 +316,7 @@ function TrackRow({ track: t, group, onUnfold, cockpit, hosted, label, onSession
   const state = trackStateShown(t);
   // Who wrote the text, when it is neither the lead nor the Supervisor whose panel this is (MCR-127)
   const publisher = trackPublisher(t);
+  const refFrom = `from ${who(t.by).name}`;
   return (
     <li className={`ck-track ${t.state}${state.old ? ' old' : ''}`} data-track={t.id}>
       <div className="ck-track-line">
@@ -275,15 +343,15 @@ function TrackRow({ track: t, group, onUnfold, cockpit, hosted, label, onSession
             const h = lead.hosted;
             return <button type="button" className="ck-lead" title={`Open ${lead.name}`} onClick={() => onSession(h.id)}><HostedRow hosted={h} label={lead.name}/></button>;
           })()}
-          {t.refs?.length ? <p className="ck-source">refs: {t.refs.join(', ')}</p> : null}
+          {t.refs?.length ? <p className="ck-source">refs: <RefList refs={t.refs.map((text, index) => ({ text, index }))} by={t.by} id={t.id} updated={t.updated} on="track" hosted={hosted} from={refFrom}/></p> : null}
           <ul>
-            {items.map(item => {
+            {items.map((item, index) => {
               const owner = item.owner === 'human' ? null : who(item.owner);
               const w = item.waitsOn;
               return (
                 <li key={item.id} className={`ck-item ${item.state}`}>
                   <span className={`ck-state ${item.state}`}>{item.state}</span>
-                  <span className="ck-item-title">{item.ref ? `${item.ref} ` : ''}{item.title}</span>
+                  <span className="ck-item-title">{item.ref ? <><RefList refs={[{ text: item.ref, index }]} by={t.by} id={t.id} updated={t.updated} on="item" hosted={hosted} from={refFrom}/>{' '}</> : null}{item.title}</span>
                   {owner ? <SessionLink who={owner} onSession={onSession}/> : <span className="ck-session you">you</span>}
                   {w && (w.derived
                     ? <span className={`ck-live${w.overdue ? ' late' : ''}`} title="A wait the session registered with the harness">waits for {w.what}{w.overdue ? ' (late)' : ''}{w.since ? ` · ${formatAge(w.since)}` : ''}</span>

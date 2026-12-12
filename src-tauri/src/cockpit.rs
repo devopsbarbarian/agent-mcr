@@ -619,6 +619,38 @@ pub fn web_link(s: &str) -> Result<Link, String> {
     Ok(Link { href: url.as_str().to_string(), known: PLAIN_HOSTS.contains(&host.as_str()) && !guarded, host, path, query: url.query().unwrap_or("").to_string() })
 }
 
+/// Where a reference sits that a click names (MCR-457): one of a track's
+/// `refs`, an item's `ref`, or one of an open need's `refs`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RefOn {
+    Track,
+    Item,
+    Need,
+}
+
+/// The link a stored reference opens (MCR-457). An `https://` reference is
+/// taken as it is; any other is a short form (`MCR-417`, `#88`, `!42`, a
+/// commit hash), whose address the person's setting (`reference_links`)
+/// builds for `cwd`, the folder of the session that published it. Either way
+/// the address passes `web_link` unchanged: a configured host that is not a
+/// public https one links in the terminal and is refused here. `known` holds
+/// only on a site or project the setting names, so `owner/repo#1` of another
+/// repository on a known host gets the stronger warning (review c19520,
+/// P3-2). The setting never makes a host known (`PLAIN_HOSTS` stays the
+/// owner's list): any same-user program can write it
+pub fn reference_link(settings: &Result<crate::reference_links::Settings, String>, cwd: &std::path::Path, token: &str) -> Result<Link, String> {
+    if token.starts_with("https://") {
+        return web_link(token).map_err(|why| format!("Refused: the link {why}."));
+    }
+    let settings = settings.as_ref().map_err(|e| format!("Refused: {e}"))?;
+    let Some(address) = settings.rules(cwd).resolve(token) else {
+        return Err("Refused: Settings → Links names no address for that reference in the folder of the session that published it.".into());
+    };
+    let mut link = web_link(&address).map_err(|why| format!("Refused: the address that reference opens {why}. The cockpit opens only public https addresses; the terminal opens it."))?;
+    link.known &= settings.names(&address);
+    Ok(link)
+}
+
 /// What a click in the panel asks for (MCR-97). It names an action by ids;
 /// nothing of it is text.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -1596,6 +1628,47 @@ impl Cockpit {
         }
     }
 
+    /// A click on a reference (MCR-457): the stored text and the session whose
+    /// folder says what it names, from ids only. `updated` is the stamp of the
+    /// track or need the panel showed (an item's change stamps its track);
+    /// `index` the reference's place in `refs`, or the item's in `items`. The
+    /// folder is the publisher's, the session the kernel says wrote it, never
+    /// the track's lead or the board's: for the Supervisor's part the
+    /// Supervisor session's. A publisher that has ended still has its folder;
+    /// one the harness forgot has none, and is refused
+    pub fn reference(&self, by: &str, on: RefOn, id: &str, updated: u64, index: usize, facts: &Facts) -> Result<(String, String), String> {
+        let part = self.parts.get(by);
+        let token = match on {
+            RefOn::Track | RefOn::Item => {
+                let Some(t) = part.and_then(|p| p.tracks.iter().find(|t| t.id == id)) else {
+                    return Err("Refused: that track is no longer published. Look at the cockpit again.".into());
+                };
+                if t.updated != updated {
+                    return Err("Refused: that track was published again since the panel showed it. Look at it again.".into());
+                }
+                match on {
+                    RefOn::Track => t.refs.get(index),
+                    _ => t.items.get(index).map(|i| &i.reference).filter(|r| !r.is_empty()),
+                }
+            }
+            RefOn::Need => {
+                let Some(n) = part.and_then(|p| p.needs.iter().find(|n| n.id == id)).filter(|n| n.open()) else {
+                    return Err("Refused: that need is closed or no longer published. Look at the cockpit again.".into());
+                };
+                if n.updated != updated {
+                    return Err("Refused: that need was asked again since the panel showed it. Look at it again.".into());
+                }
+                n.refs.get(index)
+            }
+        };
+        let token = token.ok_or("Refused: there is no such reference there.")?;
+        let publisher = if by == ROOT { facts.root.clone().ok_or("Refused: the Supervisor session does not run, and its folder says what a reference names.")? } else { by.to_string() };
+        if !facts.sessions.contains_key(&publisher) {
+            return Err("Refused: the session that published this is gone, and its folder says what a reference names.".into());
+        }
+        Ok((publisher, token.clone()))
+    }
+
     /// A click on a need as the panel shows it (MCR-124). The answer goes to
     /// the acting session as a line the service builds; nothing of the need's
     /// text but a checked label is in it. A guarded need (an owner word, or a
@@ -2002,6 +2075,10 @@ fn compat_action(key: &str, n: &Need, facts: &Facts) -> Value {
         "since": n.since, "updated": n.updated, "need": true,
         "source": n.cause.iter().filter_map(|c| c.strip_prefix("report:")).collect::<Vec<_>>(),
     });
+    // Shown as text, or as a link a click names by its index (`Cockpit::reference`, MCR-457)
+    if !n.refs.is_empty() {
+        out["refs"] = json!(n.refs);
+    }
     if kind == "typed_word" {
         out["say"] = json!(n.options[0].label);
     } else if kind == "decision" {
@@ -3197,6 +3274,87 @@ mod tests {
         // Without any of these: unassigned
         c.parts.remove(ROOT);
         assert_eq!(c.read(&f, None)["needs"].as_array().unwrap().iter().find(|n| n["id"] == "prompt:peer").unwrap()["attach"], Value::Null);
+    }
+
+    #[test]
+    fn a_click_on_a_reference_names_it_by_ids_and_its_publishers_folder() {
+        let mut f = facts();
+        let mut c = published();
+        let stamp = c.parts["sup"].tracks[0].updated;
+        // The stored text and the publisher, never the track's lead (`ex`)
+        assert_eq!(c.reference("sup", RefOn::Track, "t1", stamp, 0, &f).unwrap(), ("sup".to_string(), "MCR-94".to_string()));
+        assert_eq!(c.reference("sup", RefOn::Item, "t1", stamp, 0, &f).unwrap(), ("sup".to_string(), "MCR-95".to_string()));
+        for (on, id, at, index, why) in [
+            (RefOn::Track, "t1", stamp + 1, 0, "published again"),
+            (RefOn::Track, "t9", stamp, 0, "no longer published"),
+            (RefOn::Track, "t1", stamp, 1, "no such reference"),
+            // An item without a ref, and one that is not there
+            (RefOn::Item, "t1", stamp, 1, "no such reference"),
+            (RefOn::Item, "t1", stamp, 7, "no such reference"),
+            (RefOn::Need, "t1", stamp, 0, "no longer published"),
+        ] {
+            assert!(c.reference("sup", on, id, at, index, &f).unwrap_err().contains(why), "{on:?} {id} {index}");
+        }
+        assert!(c.reference("peer", RefOn::Track, "t1", stamp, 0, &f).unwrap_err().contains("no longer published"));
+        // A changed item stamps its track: the old stamp no longer names it
+        c.patch(&SUP, &f, &json!({ "item": { "id": "i1", "ref": "MCR-96" }, "of": "t1" }), NOW + 5).unwrap();
+        assert!(c.reference("sup", RefOn::Item, "t1", stamp, 0, &f).unwrap_err().contains("published again"));
+        assert_eq!(c.reference("sup", RefOn::Item, "t1", NOW + 5, 0, &f).unwrap().1, "MCR-96");
+        // A need's refs, while it is open
+        c.declare(&SUP, &f, &need(json!({ "refs": ["MCR-7", "https://github.com/lambda-house/agent-mcr/pull/9"] })), "Which branch?", NOW).unwrap();
+        let asked = c.parts["sup"].needs[0].updated;
+        assert_eq!(c.reference("sup", RefOn::Need, "n1", asked, 1, &f).unwrap().1, "https://github.com/lambda-house/agent-mcr/pull/9");
+        assert!(c.reference("sup", RefOn::Need, "n1", asked + 1, 0, &f).unwrap_err().contains("asked again"));
+        assert!(c.reference("sup", RefOn::Need, "n1", asked, 2, &f).unwrap_err().contains("no such reference"));
+        // The Supervisor's part takes the Supervisor session's folder, and none while it does not run
+        c.publish(&ROOT_WHO, &f, &json!({ "tracks": [track()] }), NOW).unwrap();
+        assert!(c.reference(ROOT, RefOn::Track, "t1", NOW, 0, &f).unwrap_err().contains("does not run"));
+        f.root = Some("root".into());
+        assert_eq!(c.reference(ROOT, RefOn::Track, "t1", NOW, 0, &f).unwrap().0, "root");
+        // An ended publisher still has its folder; a forgotten one has none
+        f.sessions.get_mut("sup").unwrap().ended = true;
+        assert_eq!(c.reference("sup", RefOn::Track, "t1", NOW + 5, 0, &f).unwrap().0, "sup");
+        f.sessions.remove("sup");
+        assert!(c.reference("sup", RefOn::Track, "t1", NOW + 5, 0, &f).unwrap_err().contains("is gone"));
+    }
+
+    #[test]
+    fn a_reference_opens_what_the_setting_builds_for_its_folder_through_web_link() {
+        use crate::reference_links::{Jira, Kind, Repo, Settings};
+        let settings: Result<Settings, String> = Ok(Settings {
+            jira: vec![Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }, Jira { site: "https://teob.atlassian.net.evil.example".into(), projects: vec!["EVIL".into()] }],
+            repos: vec![
+                Repo { folder: "/work/mcr".into(), kind: Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
+                Repo { folder: "/work/other".into(), kind: Kind::Github, url: "https://github.com/lambda-house/other".into() },
+                Repo { folder: "/work/home".into(), kind: Kind::Gitlab, url: "http://gitlab.lan:8080/team/app".into() },
+            ],
+        });
+        let at = |cwd: &str, token: &str| reference_link(&settings, std::path::Path::new(cwd), token);
+        let mcr = at("/work/mcr/.claude/tracks/x/wt/y", "#88").unwrap();
+        assert_eq!((mcr.href.as_str(), mcr.known), ("https://github.com/lambda-house/agent-mcr/issues/88", true));
+        assert!(at("/work/mcr", "MCR-417").unwrap().known);
+        // The folder decides: another repository for another publisher, none above every repository
+        assert_eq!(at("/work/other", "#88").unwrap().href, "https://github.com/lambda-house/other/issues/88");
+        assert!(at("/Users/me", "#88").unwrap_err().contains("names no address"));
+        assert!(at("/Users/me", "MCR-1").is_ok());
+        // Another repository on a known host, and a look-alike of a known host: the stronger warning
+        let cross = at("/work/mcr", "attacker/repo#1").unwrap();
+        assert_eq!((cross.href.as_str(), cross.known), ("https://github.com/attacker/repo/issues/1", false));
+        assert!(at("/work/mcr", "lambda-house/other#1").unwrap().known);
+        assert!(!at("/work/mcr", "EVIL-1").unwrap().known);
+        // A configured host web_link refuses: a link in the terminal, not here
+        assert!(at("/work/home", "#3").unwrap_err().contains("public https"));
+        // No form, a form inside text, and an unreadable setting
+        for token in ["MCR-417 and more", "be6884b.rs", "MCR-0", "random"] {
+            assert!(at("/work/mcr", token).unwrap_err().contains("names no address"), "{token}");
+        }
+        assert!(reference_link(&Err("The links setting is not valid".into()), std::path::Path::new("/work/mcr"), "#1").unwrap_err().contains("not valid"));
+        // An https reference is taken as it is, through the same checks, without the setting
+        let unreadable: Result<Settings, String> = Err("unreadable".into());
+        let pr = reference_link(&unreadable, std::path::Path::new("/"), "https://github.com/lambda-house/agent-mcr/pull/9").unwrap();
+        assert!(pr.known);
+        assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://example.com/x").unwrap().known);
+        assert!(reference_link(&unreadable, std::path::Path::new("/"), "https://192.168.1.5/x").unwrap_err().contains("number address"));
     }
 
     #[test]

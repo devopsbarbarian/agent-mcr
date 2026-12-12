@@ -1,6 +1,6 @@
 import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
-import { referenceFor, referenceMatcher, rulesFor, webLinks, webTarget, type ReferenceRules, type ReferenceSettings } from './terminalLinks';
+import { cockpitOpens, referenceFor, referenceMatcher, rulesFor, webLinks, webTarget, type ReferenceRules, type ReferenceSettings } from './terminalLinks';
 
 const urls = (text: string) => webLinks(text).map(l => l.url);
 
@@ -172,6 +172,9 @@ describe('the rules of a folder', () => {
     expect(repo('/work/agent-mcr/./packages')).toBe('https://gitlab.com/group/shared');
     expect(repo('c:\\work\\app')).toBe('https://github.com/o/app');
     expect(repo('C:/work/app/src')).toBe('https://github.com/o/app');
+    // As Path::starts_with: a verbatim path and a part in another case are other folders, so no repository (review 19520, P3-6)
+    expect(repo('\\\\?\\C:\\work\\app\\src')).toBeNull();
+    expect(repo('C:\\Work\\App')).toBeNull();
     const root: ReferenceSettings = { jira: [], repos: [{ folder: '/', kind: 'github', url: 'https://github.com/o/r' }] };
     expect(rulesFor('', root).repo).toBeNull();
     expect(rulesFor('/anywhere', root).repo?.url).toBe('https://github.com/o/r');
@@ -182,5 +185,16 @@ describe('the rules of a folder', () => {
     expect(repo('/work')).toBeNull();
     expect(repo('')).toBeNull();
     expect(rulesFor('/elsewhere', settings).jira).toEqual(settings.jira);
+  });
+});
+
+describe('what the cockpit opens (MCR-457)', () => {
+  it('takes the shape web_link in cockpit.rs takes, so no button is drawn that a click can only have refused', () => {
+    for (const url of ['https://teob.atlassian.net/browse/MCR-1', 'https://github.com/a/b/issues/88', 'https://gitlab.example.com/g/p/-/merge_requests/3?x=1']) expect(cockpitOpens(url), url).toBe(true);
+    for (const url of [
+      'http://github.com/a', 'https://user@github.com/a', 'https://github.com:8443/a', 'https://github.com/a#frag', 'https://github.com/a#',
+      'https://localhost/a', 'https://gitlab/a', 'https://gitlab.lan/a', 'https://box.local/a', 'https://ci.internal/a', 'https://x.test/a', 'https://x.home/a',
+      'https://192.168.1.5/a', 'https://[::1]/a', 'https://0x7f.1/a', 'https://github.com/a b', `https://github.com/${'a'.repeat(490)}`, 'not a link',
+    ]) expect(cockpitOpens(url), url).toBe(false);
   });
 });

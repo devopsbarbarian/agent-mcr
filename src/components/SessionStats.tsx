@@ -6,6 +6,7 @@ import { estimatedCost } from '../utils/sessionCost';
 import { averageContext, contextParts, LARGE_CONTEXT, startGroups, totalBytes, unusedServers, unusedSkills, type PartRow } from '../utils/contextParts';
 import { keepSame } from '@lambda-house/ui';
 import SessionsUsage, { type AllSessions } from './SessionsUsage';
+import { TicketKeys } from './RowReferences';
 
 const err = (e: unknown) => e instanceof Error ? e.message : String(e);
 const size = (bytes: number) => bytes >= 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} MB` : bytes >= 1024 ? `${Math.round(bytes / 1024)} KB` : `${bytes} B`;
@@ -261,7 +262,7 @@ export default function SessionStats({ session, active, onScreen = true, all }: 
           {events && <><dt>Events</dt><dd>{events}</dd></>}
           {started && <><dt>Started</dt><dd title={started}>{started}</dd></>}
           {updated && <><dt>Updated</dt><dd title={updated}>{updated}</dd></>}
-          {tickets && <><dt>Tickets</dt><dd title={tickets}>{tickets}</dd></>}
+          {tickets && <><dt>Tickets</dt><dd title={tickets}><TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/></dd></>}
           {memoryRefs && <><dt title={stats.memoryRefs.join('\n')}>Memory refs</dt><dd title={stats.memoryRefs.join('\n')}>{memoryRefs}</dd></>}
         </dl>
       </section>}

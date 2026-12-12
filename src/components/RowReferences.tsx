@@ -1,0 +1,96 @@
+import { useMemo, useState } from 'react';
+import { ConfirmDialog } from '@lambda-house/ui';
+import type { Hosted } from '../utils/harness';
+import { useReferenceRules } from '../utils/referenceLinks';
+import { openExternal } from '../utils/tauri';
+import { referenceFor, referenceMatcher, webTarget, type ReferenceRules, type WebTarget } from '../utils/terminalLinks';
+import { needsYou } from './SessionRow';
+
+/** A reference on a Live row and the address it opens */
+export interface RowReference { text: string; url: string }
+
+/** At most this many on a row: the rest stay where they are written */
+export const MAX_ROW_REFERENCES = 6;
+
+/**
+ * The references a Live row shows as links (MCR-457), under the rules of the
+ * session's own folder: those in the text it asks you with, in the waits it
+ * registered (what it waits for, and its ref), and its work refs (`jira:KEY`
+ * as the key). A whole short form only, built by the terminal's resolver:
+ * an address written out stays text, as everywhere outside a terminal. Each
+ * address once, in that order.
+ */
+export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] {
+  const matcher = referenceMatcher(rules);
+  if (!matcher) return [];
+  const found: RowReference[] = [];
+  const add = (text: string, url: string | null) => { if (url && !found.some(f => f.url === url)) found.push({ text, url }); };
+  const within = (text: string | undefined) => { for (const l of text ? matcher(text) : []) add(text!.slice(l.start, l.end), l.url); };
+  if (needsYou(h)) within(h.harness?.attention?.text);
+  if (!h.exit) {
+    for (const w of h.waits ?? []) {
+      within(w.on);
+      const ref = w.ref?.trim();
+      if (ref) add(ref, referenceFor(ref, rules));
+    }
+    for (const r of h.harness?.refs ?? []) {
+      const token = r.startsWith('jira:') ? r.slice('jira:'.length) : r;
+      add(token, referenceFor(token, rules));
+    }
+  }
+  return found.slice(0, MAX_ROW_REFERENCES);
+}
+
+/**
+ * One reference as a link outside a terminal (MCR-457): its own hit area, its
+ * address in its title. A click opens the browser as a link in the terminal
+ * does (`webTarget`, `openExternal`), and asks first where the terminal would.
+ */
+export function ReferenceLink({ text, url, className = 'hs-row-ref' }: { text: string; url: string; className?: string }) {
+  const [ask, setAsk] = useState<WebTarget | null>(null);
+  const [failed, setFailed] = useState('');
+  const browse = (href: string) => { setFailed(''); openExternal(href).catch(e => setFailed(String(e))); };
+  return <>
+    <button type="button" className={className} title={url} onClick={e => {
+      e.stopPropagation();
+      const target = webTarget(url);
+      if (target?.why) setAsk(target);
+      else if (target) browse(target.href);
+    }}>{text}</button>
+    {failed && <small className="hs-row-ref-failed" role="alert">{failed}</small>}
+    {ask && <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
+      onCancel={() => setAsk(null)} onConfirm={() => { const href = ask.href; setAsk(null); browse(href); }}>
+      <dl className="ck-link">
+        <dt>Host</dt><dd>{ask.host}</dd>
+        <dt>Address</dt><dd>{ask.href}</dd>
+      </dl>
+      <p>{ask.why}</p>
+    </ConfirmDialog>}
+  </>;
+}
+
+/**
+ * The row's references as links, on a line of their own in the row's `<li>`,
+ * after its button: a link inside the button would select the session as well
+ * (review 19520, P2-1). `HostedRow` draws none: it is also the lead row in the
+ * cockpit, the Journal and the palette, where a reference stays text (P1-1).
+ */
+export function RowReferences({ hosted: h, label }: { hosted: Hosted; label: string }) {
+  const rules = useReferenceRules(h.cwd);
+  const refs = useMemo(() => (rules ? rowReferences(h, rules) : []), [h, rules]);
+  if (!refs.length) return null;
+  return (
+    <p className="hs-row-refs" aria-label={`References of ${label}`}>
+      {refs.map(r => <ReferenceLink key={r.url} text={r.text} url={r.url}/>)}
+    </p>
+  );
+}
+
+/** A session's ticket keys (Session usage, Tickets): a key the setting of its folder names is a link, the rest text. */
+export function TicketKeys({ keys, cwd }: { keys: string[]; cwd: string }) {
+  const rules = useReferenceRules(cwd);
+  return <>{keys.map((key, i) => {
+    const url = rules && referenceFor(key, rules);
+    return <span key={key}>{i > 0 && ', '}{url ? <ReferenceLink text={key} url={url}/> : key}</span>;
+  })}</>;
+}

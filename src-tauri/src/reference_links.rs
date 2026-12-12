@@ -178,6 +178,14 @@ impl Settings {
         written
     }
 
+    /// The address is on a Jira site or below a project page the setting
+    /// names: for the cockpit's question, where `owner/repo#1` of another
+    /// repository is not one of the person's (MCR-457)
+    pub fn names(&self, address: &str) -> bool {
+        let under = |base: &str| address.strip_prefix(base.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'));
+        self.jira.iter().any(|j| under(&j.site)) || self.repos.iter().any(|r| under(&r.url))
+    }
+
     /// Something is set (the feature list's "in use"). A file that cannot be
     /// read counts as in use, so the switch is not turned off under it
     pub fn present(dir: &Path) -> bool {
