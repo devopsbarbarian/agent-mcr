@@ -13,6 +13,12 @@
 - It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
 - Not in this version: a setting for where worktrees go and how they are named.
 
+### Links for tickets and pull requests: the cockpit and the Board (Beta)
+
+- A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
+- A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. Session details → **Tickets** links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
+- Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
+
 ## Agent MCR 0.4.1 (2026-12-11)
 
 0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
