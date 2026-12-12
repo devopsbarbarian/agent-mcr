@@ -21,6 +21,7 @@ Agent MCR now numbers releases by calendar date. This is the first build for 12 
 - A session in a git work tree, or in a subfolder of a repository, now shows the memory of the repository's main work tree: Claude Code keeps one memory for a repository. Before, such a session showed no memory notes.
 - An open note shows its type, its description, when it changed and which session wrote it. A `[[name]]` link in a note opens the note it names; a name with no note stays text.
 - A description with quotation marks inside it no longer shows backslashes.
+- In the Memory index, links and their descriptions flow together in normal Markdown lists.
 
 ### Ask about a selection (Beta)
 
