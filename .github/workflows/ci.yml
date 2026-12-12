@@ -39,7 +39,7 @@ jobs:
       - name: Check release version metadata
         run: |
           scripts/release-version.sh --check "$(cat VERSION)"
-          node --test scripts/release-version.test.mjs
+          node --test scripts/release-version.node.mjs
 
       - name: Typecheck and build frontend
         run: npm run build
