@@ -3,7 +3,7 @@ import { ConfirmDialog } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
 import { useReferenceRules } from '../utils/referenceLinks';
 import { openExternal } from '../utils/tauri';
-import { referenceFor, referenceMatcher, webTarget, type ReferenceRules, type WebTarget } from '../utils/terminalLinks';
+import { referenceFor, referenceMatcher, webLinks, webTarget, type ReferenceRules, type WebTarget } from '../utils/terminalLinks';
 import { needsYou } from './SessionRow';
 
 /** A reference on a Live row and the address it opens */
@@ -17,7 +17,8 @@ export const MAX_ROW_REFERENCES = 6;
  * session's own folder: those in the text it asks you with, in the waits it
  * registered (what it waits for, and its ref), and its work refs (`jira:KEY`
  * as the key). A whole short form only, built by the terminal's resolver:
- * an address written out stays text, as everywhere outside a terminal. Each
+ * an address written out stays text, as everywhere outside a terminal, and a
+ * form inside one is no reference. Each
  * address once, in that order.
  */
 export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] {
@@ -25,7 +26,12 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
   if (!matcher) return [];
   const found: RowReference[] = [];
   const add = (text: string, url: string | null) => { if (url && !found.some(f => f.url === url)) found.push({ text, url }); };
-  const within = (text: string | undefined) => { for (const l of text ? matcher(text) : []) add(text!.slice(l.start, l.end), l.url); };
+  // A reference inside a web address is part of that address, as in the terminal: not one of its own (review of c712990)
+  const within = (text: string | undefined) => {
+    if (!text) return;
+    const web = webLinks(text);
+    for (const l of matcher(text)) if (!web.some(w => l.start < w.end && w.start < l.end)) add(text.slice(l.start, l.end), l.url);
+  };
   if (needsYou(h)) within(h.harness?.attention?.text);
   if (!h.exit) {
     for (const w of h.waits ?? []) {

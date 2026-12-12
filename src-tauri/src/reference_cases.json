@@ -1,5 +1,5 @@
 {
-  "about": "Reference links (MCR-455): one table for the Rust resolver (reference_links.rs) and the page's matcher (utils/terminalLinks.ts). `tokens`: a whole token and the address it opens, or null. `lines`: a line of terminal text and the stretches that are links there, in order (the page only).",
+  "about": "Reference links (MCR-455): one table for the Rust resolver (reference_links.rs) and the page's matcher (utils/terminalLinks.ts). `tokens`: a whole token and the address it opens, or null. `lines`: a line of terminal text and the stretches that are links there, in order (the page only). `folders`: whether a repository set for `folder` holds for a session in `cwd`, by path parts as Rust's `Path::starts_with` compares them; the page runs every row, Rust the rows of its own system (`os`).",
   "rules": {
     "github": {
       "jira": [{ "site": "https://teob.atlassian.net", "projects": ["MCR", "MEM"] }],
@@ -105,5 +105,17 @@
     { "rules": "github", "text": "x_.owner/repo#7 and ..owner/repo#7 start no path after a dot", "links": [] },
     { "rules": "jira", "text": "MCR-417 #88 be6884b a/b#1", "links": ["MCR-417"] },
     { "rules": "none", "text": "MCR-417 #88 be6884b", "links": [] }
+  ],
+  "folders": [
+    { "os": "unix", "folder": "/work/mcr", "cwd": "/work/mcr/.claude/tracks/x/wt/y", "holds": true },
+    { "os": "unix", "folder": "/work/mcr/", "cwd": "/work/mcr", "holds": true },
+    { "os": "unix", "folder": "/work/mcr", "cwd": "/work/mcr-old", "holds": false },
+    { "os": "unix", "folder": "/work/mcr", "cwd": "/work", "holds": false },
+    { "os": "unix", "folder": "/work/mcr", "cwd": "/Work/mcr", "holds": false },
+    { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:\\work\\app\\src", "holds": true },
+    { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:/work/app/src", "holds": true },
+    { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:\\Work\\App", "holds": false },
+    { "os": "windows", "folder": "C:\\work\\app", "cwd": "\\\\?\\C:\\work\\app\\src", "holds": false },
+    { "os": "windows", "folder": "C:\\work\\app", "cwd": "C:\\work\\app-old", "holds": false }
   ]
 }

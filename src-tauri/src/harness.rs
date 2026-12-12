@@ -7212,7 +7212,8 @@ impl Harness {
         };
         let settings = crate::reference_links::Settings::load(&self.dir);
         let link = cockpit::reference_link(&settings, Path::new(&cwd), &token)?;
-        Ok(json!({ "link": link }))
+        // Whether the agent wrote the address itself or the setting built it: the question says which
+        Ok(json!({ "link": link, "written": token.starts_with("https://") }))
     }
 
     /// Why a line cannot be placed in a session's input box now, by what the
@@ -21051,11 +21052,14 @@ mod tests {
     #[test]
     fn a_click_on_a_cockpit_reference_resolves_it_in_the_publishers_folder() {
         let (dir, harness, stamp) = clickable("cockpit-ref");
+        // Absolute folders on every system (a Windows folder has a drive): below the test's own folder
+        let (mcr, other) = (dir.join("work").join("mcr"), dir.join("work").join("other"));
+        let path = |p: &Path| p.to_string_lossy().into_owned();
         harness.update(|s| {
-            s.sessions.get_mut("lead").unwrap().cwd = "/work/mcr/wt/lane".into();
-            s.sessions.get_mut("ex").unwrap().cwd = "/work/other".into();
+            s.sessions.get_mut("lead").unwrap().cwd = path(&mcr.join("wt").join("lane"));
+            s.sessions.get_mut("ex").unwrap().cwd = path(&other);
             let facts = s.cockpit_facts(stamp);
-            s.cockpit.patch(&cockpit::Who { id: "lead", root: false }, &facts, &json!({"track": {"id": "t", "refs": ["#88", "MCR-457"]}}), stamp).unwrap();
+            s.cockpit.patch(&cockpit::Who { id: "lead", root: false }, &facts, &json!({"track": {"id": "t", "refs": ["#88", "MCR-457", "https://github.com/lh/other/pull/9"]}}), stamp).unwrap();
         });
         let click = |index: usize| harness.cockpit_ref(None, "lead", cockpit::RefOn::Track, "t", stamp, index);
         // Nothing set: no address, and nothing typed or opened
@@ -21064,17 +21068,20 @@ mod tests {
         crate::reference_links::Settings {
             jira: vec![crate::reference_links::Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }],
             repos: vec![
-                crate::reference_links::Repo { folder: "/work/mcr".into(), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
-                crate::reference_links::Repo { folder: "/work/other".into(), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/other".into() },
+                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
+                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into() },
             ],
         }
         .save(&dir)
         .unwrap();
         // The publisher's folder (`lead`), not the track's lead (`ex`)
         let out = click(0).unwrap();
-        assert_eq!((out["link"]["href"].as_str(), out["link"]["known"].as_bool()), (Some("https://github.com/lambda-house/agent-mcr/issues/88"), Some(true)));
+        assert_eq!((out["link"]["href"].as_str(), out["link"]["known"].as_bool(), &out["written"]), (Some("https://github.com/lambda-house/agent-mcr/issues/88"), Some(true), &json!(false)));
         assert_eq!(click(1).unwrap()["link"]["href"], "https://teob.atlassian.net/browse/MCR-457");
-        assert!(click(2).unwrap_err().contains("no such reference"));
+        // An address the agent wrote is said to be one
+        let written = click(2).unwrap();
+        assert_eq!((written["link"]["href"].as_str(), written["link"]["known"].as_bool(), &written["written"]), (Some("https://github.com/lh/other/pull/9"), Some(true), &json!(true)));
+        assert!(click(3).unwrap_err().contains("no such reference"));
         assert!(harness.cockpit_ref(None, "lead", cockpit::RefOn::Track, "t", stamp + 1, 0).unwrap_err().contains("published again"));
         assert!(harness.control(&json!({"op": "cockpit_ref", "by": "lead", "on": "lane", "id": "t", "updated": stamp, "option": 0})).unwrap_err().contains("on is"));
         assert!(typed_so_far(&harness).is_empty());

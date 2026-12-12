@@ -542,6 +542,20 @@ odd name\thttps://github.com/a/b (fetch)\n";
         }
     }
 
+    /// The shared folder rows (reference_cases.json): the page compares path parts as
+    /// `Path::starts_with` does; Rust runs the rows of the system it is built for
+    #[test]
+    fn holds_a_folder_repository_as_the_shared_table_says() {
+        let table: Value = serde_json::from_str(include_str!("reference_cases.json")).unwrap();
+        let os = if cfg!(windows) { "windows" } else { "unix" };
+        let rows: Vec<&Value> = table["folders"].as_array().unwrap().iter().filter(|r| r["os"] == os).collect();
+        assert!(rows.len() >= 5);
+        for row in rows {
+            let s = Settings { jira: vec![], repos: vec![Repo { folder: row["folder"].as_str().unwrap().into(), kind: Kind::Github, url: "https://github.com/o/r".into() }] };
+            assert_eq!(s.rules(Path::new(row["cwd"].as_str().unwrap())).repo.is_some(), row["holds"].as_bool().unwrap(), "{row}");
+        }
+    }
+
     #[test]
     fn describes_the_forms_of_a_folder_with_what_each_opens() {
         let s = settings();

@@ -600,6 +600,7 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 /* A reference a session published that opens (MCR-457): a link-style button of its own, the address in its title */
 .ck-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
 .ck-ref:disabled { cursor: default; opacity: .6; }
+.ck-ref.ck-ref-more { color: var(--text-muted); }
 .ck-live { padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 .ck-live::before { content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 4px; border-radius: 50%; background: currentColor; vertical-align: middle; }
 .ck-live.late { color: var(--danger); border-color: var(--danger-line); }

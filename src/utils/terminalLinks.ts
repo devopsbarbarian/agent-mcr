@@ -202,7 +202,7 @@ export function cockpitOpens(address: string): boolean {
   let url: URL;
   try { url = new URL(address); } catch { return false; }
   if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || address.includes('#')) return false;
-  const host = url.hostname.replace(/\.$/, '').toLowerCase();
+  const host = url.hostname.replace(/\.+$/, '').toLowerCase();
   if (!host || host.startsWith('[') || host === 'localhost' || !host.includes('.') || LOCAL_ENDS.some(end => host.endsWith(end))) return false;
   return !host.split('.').every(label => /^[0-9]*$/.test(label)) && !/^(?:0x[0-9a-f]*|[0-9]+)$/i.test(host.split('.').pop() ?? '');
 }

@@ -74,10 +74,19 @@ interface Cases {
   rules: Record<string, ReferenceRules>;
   tokens: { rules: string; token: string; url: string | null }[];
   lines: { rules: string; text: string; links: string[] }[];
+  folders: { os: string; folder: string; cwd: string; holds: boolean }[];
 }
 const cases = JSON.parse(readFileSync(new URL('../../src-tauri/src/reference_cases.json', import.meta.url), 'utf8')) as Cases;
 
 describe('references in terminal text (MCR-455)', () => {
+  it('holds a folder\'s repository where the shared table says, on either system', () => {
+    expect(cases.folders.filter(f => f.os === 'windows').length).toBeGreaterThan(3);
+    for (const f of cases.folders) {
+      const rules = rulesFor(f.cwd, { jira: [], repos: [{ folder: f.folder, kind: 'github', url: 'https://github.com/o/r' }] });
+      expect([f.folder, f.cwd, !!rules.repo]).toEqual([f.folder, f.cwd, f.holds]);
+    }
+  });
+
   it('opens for a whole token what the shared table says', () => {
     expect(cases.tokens.length).toBeGreaterThan(40);
     for (const c of cases.tokens) expect([c.rules, c.token, referenceFor(c.token, cases.rules[c.rules])]).toEqual([c.rules, c.token, c.url]);
@@ -193,7 +202,7 @@ describe('what the cockpit opens (MCR-457)', () => {
     for (const url of ['https://teob.atlassian.net/browse/MCR-1', 'https://github.com/a/b/issues/88', 'https://gitlab.example.com/g/p/-/merge_requests/3?x=1']) expect(cockpitOpens(url), url).toBe(true);
     for (const url of [
       'http://github.com/a', 'https://user@github.com/a', 'https://github.com:8443/a', 'https://github.com/a#frag', 'https://github.com/a#',
-      'https://localhost/a', 'https://gitlab/a', 'https://gitlab.lan/a', 'https://box.local/a', 'https://ci.internal/a', 'https://x.test/a', 'https://x.home/a',
+      'https://localhost/a', 'https://gitlab/a', 'https://gitlab.lan/a', 'https://box.local/a', 'https://box.lan../a', 'https://ci.internal./a', 'https://x.test/a', 'https://x.home/a',
       'https://192.168.1.5/a', 'https://[::1]/a', 'https://0x7f.1/a', 'https://github.com/a b', `https://github.com/${'a'.repeat(490)}`, 'not a link',
     ]) expect(cockpitOpens(url), url).toBe(false);
   });

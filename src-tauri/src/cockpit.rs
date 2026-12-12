@@ -634,13 +634,16 @@ pub enum RefOn {
 /// builds for `cwd`, the folder of the session that published it. Either way
 /// the address passes `web_link` unchanged: a configured host that is not a
 /// public https one links in the terminal and is refused here. `known` holds
-/// only on a site or project the setting names, so `owner/repo#1` of another
-/// repository on a known host gets the stronger warning (review c19520,
-/// P3-2). The setting never makes a host known (`PLAIN_HOSTS` stays the
-/// owner's list): any same-user program can write it
+/// only on a site or project the setting names, for a written address too, so
+/// `owner/repo#1` or the address of another repository on a known host gets
+/// the stronger warning (review c19520, P3-2; review of c712990). The setting
+/// never makes a host known (`PLAIN_HOSTS` stays the owner's list): any
+/// same-user program can write it
 pub fn reference_link(settings: &Result<crate::reference_links::Settings, String>, cwd: &std::path::Path, token: &str) -> Result<Link, String> {
     if token.starts_with("https://") {
-        return web_link(token).map_err(|why| format!("Refused: the link {why}."));
+        let mut link = web_link(token).map_err(|why| format!("Refused: the link {why}."))?;
+        link.known &= settings.as_ref().is_ok_and(|s| s.names(&link.href));
+        return Ok(link);
     }
     let settings = settings.as_ref().map_err(|e| format!("Refused: {e}"))?;
     let Some(address) = settings.rules(cwd).resolve(token) else {
@@ -3349,10 +3352,13 @@ mod tests {
             assert!(at("/work/mcr", token).unwrap_err().contains("names no address"), "{token}");
         }
         assert!(reference_link(&Err("The links setting is not valid".into()), std::path::Path::new("/work/mcr"), "#1").unwrap_err().contains("not valid"));
-        // An https reference is taken as it is, through the same checks, without the setting
+        // An https reference is taken as it is, through the same checks; known only where the setting names it (review of c712990)
+        let pr = at("/", "https://github.com/lambda-house/agent-mcr/pull/9").unwrap();
+        assert_eq!((pr.href.as_str(), pr.known), ("https://github.com/lambda-house/agent-mcr/pull/9", true));
+        assert!(!at("/work/mcr", "https://github.com/attacker/repo/issues/1").unwrap().known);
+        assert!(!at("/work/mcr", "https://github.com/lambda-house/agent-mcr-evil/issues/1").unwrap().known);
         let unreadable: Result<Settings, String> = Err("unreadable".into());
-        let pr = reference_link(&unreadable, std::path::Path::new("/"), "https://github.com/lambda-house/agent-mcr/pull/9").unwrap();
-        assert!(pr.known);
+        assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://github.com/lambda-house/agent-mcr/pull/9").unwrap().known);
         assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://example.com/x").unwrap().known);
         assert!(reference_link(&unreadable, std::path::Path::new("/"), "https://192.168.1.5/x").unwrap_err().contains("number address"));
     }

@@ -674,12 +674,16 @@ it('draws a published reference as a button only when its publisher\'s folder re
     { ...doc.tracks[0], refs: ['MCR-99', '#88', 'OTHER-1', 'https://example.com/x', 'http://example.com/y'], updated: stamp },
     // Published in a folder whose repository the cockpit does not open (http, a port, a local host): text
     { id: 'home', title: 'Home', lead: 'h1', by: 'h1', state: 'moving', refs: ['#3', 'MCR-5'], updated: stamp, items: [{ id: 'x', title: 'x', ref: '#4', owner: 'h1', state: 'doing' }] },
-    // A publisher the list does not hold: no folder, no button
-    { ...doc.tracks[1], refs: ['MCR-1'] },
+    // A publisher the list does not hold: no folder, no button, for a written address too (the service refuses it)
+    { ...doc.tracks[1], refs: ['MCR-1', 'https://github.com/lambda-house/agent-mcr/pull/1'] },
+    // References and no items: the track still unfolds; past six they fold (review c19520, P3-2)
+    { id: 'many', title: 'Many', lead: 'b1', by: 'b1', state: 'moving', refs: ['MCR-1', 'MCR-2', 'MCR-3', 'MCR-4', 'MCR-5', 'MCR-6', 'MCR-7', 'MCR-8'], updated: stamp },
   ], actions: [{ id: 'n1', title: 'Which?', kind: 'decision', by: 'b1', need: true, options: ['a', 'b'], refs: ['#7'], risk: 'reversible', updated: 12 }] });
-  vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what) => what === 'ref_link' ? { link: { href: 'https://github.com/lambda-house/agent-mcr/issues/88', host: 'github.com', path: '/lambda-house/agent-mcr/issues/88', query: '', known: true } } : { opened: 'github.com' });
+  vi.mocked(harnessApi.cockpitAct).mockImplementation(async (_by, _id, _updated, what, option) => what !== 'ref_link' ? { opened: 'github.com' } : option === 3
+    ? { link: { href: 'https://example.com/x', host: 'example.com', path: '/x', query: '', known: false }, written: true, question: 8 }
+    : { link: { href: 'https://github.com/lambda-house/agent-mcr/issues/88', host: 'github.com', path: '/lambda-house/agent-mcr/issues/88', query: '', known: true }, written: false, question: 7 });
   await act(async () => root.render(<Panel active hosted={withLead} label={label} onSession={() => {}}/>)); await flush();
-  for (const id of ['store', 'home']) await act(async () => (host.querySelector(`[data-track="${id}"] .ck-expand`) as HTMLButtonElement).click());
+  for (const id of ['store', 'home', 'gone', 'many']) await act(async () => (host.querySelector(`[data-track="${id}"] .ck-expand`) as HTMLButtonElement).click());
   const refs = (track: string) => [...host.querySelectorAll(`[data-track="${track}"] .ck-track-body .ck-ref`)].map(b => [b.textContent, b.getAttribute('title')]);
   expect(refs('store')).toEqual([
     ['MCR-99', 'https://teob.atlassian.net/browse/MCR-99: you are shown where it goes first'],
@@ -691,6 +695,10 @@ it('draws a published reference as a button only when its publisher\'s folder re
   expect(host.querySelector('[data-track="store"] .ck-track-body > .ck-source')!.textContent).toBe('refs: MCR-99, #88, OTHER-1, https://example.com/x, http://example.com/y');
   expect(refs('home').map(r => r[0])).toEqual(['MCR-5']);
   expect(refs('gone')).toEqual([]);
+  expect(host.querySelector('[data-track="gone"] .ck-source')!.textContent).toBe('refs: MCR-1, https://github.com/lambda-house/agent-mcr/pull/1');
+  expect(refs('many').map(r => r[0])).toEqual(['MCR-1', 'MCR-2', 'MCR-3', 'MCR-4', 'MCR-5', 'MCR-6', '2 more']);
+  await act(async () => (host.querySelector('[data-track="many"] .ck-ref-more') as HTMLButtonElement).click());
+  expect(refs('many').map(r => r[0])).toEqual(['MCR-1', 'MCR-2', 'MCR-3', 'MCR-4', 'MCR-5', 'MCR-6', 'MCR-7', 'MCR-8']);
   // The lead row in the cockpit stays the session's button: no link inside it (review 19520, P1-1)
   expect(host.querySelector('[data-track="home"] .ck-lead')!.textContent).toContain('look at MCR-99');
   expect(host.querySelectorAll('.ck-lead .ck-ref, .ck-lead .hs-row-ref, .ck-lead a')).toHaveLength(0);
@@ -702,9 +710,21 @@ it('draws a published reference as a button only when its publisher\'s folder re
   expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['#88', 'github.com', '/lambda-house/agent-mcr/issues/88', '(none)']);
   expect(dialog.querySelector('.ck-link-warn')).toBeNull();
   expect((document.activeElement as HTMLElement).textContent).toBe('Cancel');
+  expect(dialog.textContent).toContain('the address is what Settings → Links names for it');
   await act(async () => ([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Open link')! as HTMLButtonElement).click()); await flush();
-  await act(async () => (host.querySelector('[data-action="n1"] .ck-ref') as HTMLButtonElement).click()); await flush();
-  expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([['b1', 'store', stamp, 'ref_link', 1, 'track'], ['b1', 'store', stamp, 'ref_open', 1, 'track'], ['b1', 'n1', 12, 'ref_link', 0, 'need']]);
   expect(host.querySelector('[data-track="store"] .ck-track-body .ck-said')!.textContent).toContain('Opened github.com in your browser.');
+  // An address the agent wrote is said to be the agent's, with the stronger warning off the setting's projects
+  await act(async () => ([...host.querySelectorAll('[data-track="store"] .ck-track-body .ck-ref')].find(b => b.textContent === 'https://example.com/x') as HTMLButtonElement).click()); await flush();
+  const written = document.querySelector('[role="alertdialog"]')!;
+  expect(written.textContent).toContain('An agent wrote this address.');
+  expect(written.textContent).not.toContain('Settings → Links names for it');
+  expect(written.querySelector('.ck-link-warn')).not.toBeNull();
+  await act(async () => ([...written.querySelectorAll('button')].find(b => b.textContent === 'Cancel')! as HTMLButtonElement).click()); await flush();
+  await act(async () => (host.querySelector('[data-action="n1"] .ck-ref') as HTMLButtonElement).click()); await flush();
+  // Each Open sends back the number of the question it answers
+  expect(vi.mocked(harnessApi.cockpitAct).mock.calls).toEqual([
+    ['b1', 'store', stamp, 'ref_link', 1, 'track', undefined], ['b1', 'store', stamp, 'ref_open', 1, 'track', 7],
+    ['b1', 'store', stamp, 'ref_link', 3, 'track', undefined], ['b1', 'n1', 12, 'ref_link', 0, 'need', undefined],
+  ]);
   useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } });
 });

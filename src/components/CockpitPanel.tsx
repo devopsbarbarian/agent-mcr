@@ -62,7 +62,7 @@ function Stale({ marks }: { marks: string[] }) {
  * the panel is a container (MCR-105), and a container boxes in what is fixed
  * inside it, so the question could land out of sight.
  */
-function LinkQuestion({ link, from, reference, onCancel, onOpen }: { link: CockpitLink; from: string; reference?: string; onCancel: () => void; onOpen: () => void }) {
+function LinkQuestion({ link, from, reference, written, onCancel, onOpen }: { link: CockpitLink; from: string; reference?: string; written?: boolean; onCancel: () => void; onOpen: () => void }) {
   return createPortal(
     <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault onCancel={onCancel} onConfirm={onOpen}>
       <dl className="ck-link">
@@ -71,14 +71,17 @@ function LinkQuestion({ link, from, reference, onCancel, onOpen }: { link: Cockp
         <dt>Path</dt><dd>{link.path || '/'}</dd>
         <dt>Query</dt><dd>{link.query || '(none)'}</dd>
       </dl>
-      {reference !== undefined
+      {reference !== undefined && !written
         ? <p>{from ? `Published ${from}.` : ''} An agent wrote this reference; the address is what Settings → Links names for it in that session's folder. It acts with what your browser is signed in to.</p>
         : <p>{from ? `Published ${from}.` : ''} An agent wrote this address. A link can carry data out in its path or query, and it acts with what your browser is signed in to.</p>}
-      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a project other than the one your setting names' : ''}. Open it only if you know this address and expected it.</p>}
+      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a site or project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
     </ConfirmDialog>,
     document.body,
   );
 }
+
+/** A list shows this many references before "N more": many buttons would wear the question down (review c19520, P3-2) */
+export const MAX_SHOWN_REFS = 6;
 
 /** The folder a part's references resolve in: its publisher's, the Supervisor session's for the root part (MCR-457). */
 export function publisherFolder(by: string | undefined, hosted: Hosted[]): string | undefined {
@@ -96,19 +99,22 @@ export function publisherFolder(by: string | undefined, hosted: Hosted[]): strin
  */
 function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { text: string; index: number }[]; by?: string; id: string; updated?: number; on: CockpitRefOn; hosted: Hosted[]; from: string; label?: string }) {
   const resolve = useReferenceResolver();
-  const [link, setLink] = useState<{ link: CockpitLink; index: number; text: string } | null>(null);
+  const [link, setLink] = useState<{ link: CockpitLink; index: number; text: string; written: boolean; question?: number } | null>(null);
   const [said, setSaid] = useState<{ text: string; bad: boolean } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [all, setAll] = useState(false);
   const alive = useRef(true);
-  useEffect(() => () => { alive.current = false; }, []);
+  // Set again on mount: StrictMode runs the cleanup and the setup once more (review of c712990)
+  useEffect(() => { alive.current = true; return () => { alive.current = false; }; }, []);
+  // The publisher's folder: no folder (a publisher gone, no Supervisor for the root part), no button, as the service refuses
   const cwd = publisherFolder(by, hosted);
-  const act = (what: 'ref_link' | 'ref_open', index: number, text: string) => {
+  const act = (what: 'ref_link' | 'ref_open', index: number, text: string, question?: number) => {
     if (!by || !updated || busy) return;
     setBusy(true); setSaid(null);
-    Promise.resolve().then(() => harnessApi.cockpitAct(by, id, updated, what, index, on))
+    Promise.resolve().then(() => harnessApi.cockpitAct(by, id, updated, what, index, on, question))
       .then(done => {
         if (!alive.current) return;
-        if (done.link) setLink({ link: done.link, index, text });
+        if (done.link) setLink({ link: done.link, index, text, written: !!done.written, question: done.question });
         if (done.opened) setSaid({ text: `Opened ${done.opened} in your browser.`, bad: false });
       })
       .catch(e => { if (alive.current) setSaid({ text: String(e), bad: true }); })
@@ -116,8 +122,8 @@ function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { t
   };
   return (
     <span className="ck-refs" aria-label={label}>
-      {refs.map(({ text, index }, i) => {
-        const address = text.startsWith('https://') ? text : resolve(text, cwd);
+      {(all ? refs : refs.slice(0, MAX_SHOWN_REFS)).map(({ text, index }, i) => {
+        const address = !cwd ? null : text.startsWith('https://') ? text : resolve(text, cwd);
         const opens = !!address && !!by && !!updated && cockpitOpens(address);
         return (
           <span key={index}>
@@ -128,8 +134,9 @@ function RefList({ refs, by, id, updated, on, hosted, from, label }: { refs: { t
           </span>
         );
       })}
+      {refs.length > MAX_SHOWN_REFS && !all && <>{', '}<button type="button" className="ck-ref ck-ref-more" onClick={() => setAll(true)}>{refs.length - MAX_SHOWN_REFS} more</button></>}
       {said && <span className={said.bad ? 'ck-said bad' : 'ck-said'} role={said.bad ? 'alert' : 'status'}> {said.text}</span>}
-      {link && <LinkQuestion link={link.link} from={from} reference={link.text} onCancel={() => setLink(null)} onOpen={() => { const { index, text } = link; setLink(null); act('ref_open', index, text); }}/>}
+      {link && <LinkQuestion link={link.link} from={from} reference={link.text} written={link.written} onCancel={() => setLink(null)} onOpen={() => { const { index, text, question } = link; setLink(null); act('ref_open', index, text, question); }}/>}
     </span>
   );
 }
@@ -320,7 +327,7 @@ function TrackRow({ track: t, group, onUnfold, cockpit, hosted, label, onSession
   return (
     <li className={`ck-track ${t.state}${state.old ? ' old' : ''}`} data-track={t.id}>
       <div className="ck-track-line">
-        <button type="button" className="ck-expand" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} the items of ${t.title}`} disabled={!items.length} onClick={() => setOpen(o => !o)}>
+        <button type="button" className="ck-expand" aria-expanded={open} aria-label={`${open ? 'Hide' : 'Show'} the items of ${t.title}`} disabled={!items.length && !t.refs?.length} onClick={() => setOpen(o => !o)}>
           {open ? <ChevronDown size={12}/> : <ChevronRight size={12}/>}
         </button>
         <span className={`ck-state ${state.tone}`} title={state.tone === 'answered' ? 'From the harness: you pressed Enter in the lead session\'s terminal after this track was published as waiting for you. Its publisher was told to update it' : undefined}>{state.text}</span>
