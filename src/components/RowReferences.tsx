@@ -4,7 +4,7 @@ import { ConfirmDialog } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
 import { useReferenceRules } from '../utils/referenceLinks';
 import { openExternal } from '../utils/tauri';
-import { referenceFor, referenceMatcher, webLinks, webTarget, type ReferenceRules, type WebTarget } from '../utils/terminalLinks';
+import { referenceFor, referenceMatcher, webTarget, type ReferenceRules, type WebTarget } from '../utils/terminalLinks';
 import { needsYou } from './SessionRow';
 
 /** A reference on a Live row and the address it opens */
@@ -12,6 +12,9 @@ export interface RowReference { text: string; url: string }
 
 /** At most this many on a row: the rest stay where they are written */
 export const MAX_ROW_REFERENCES = 6;
+
+// Where a web address starts, as `webLinks` finds one: it ends where `within` says
+const SCHEME = /(?<![A-Za-z0-9])https?:\/\//gi;
 
 /**
  * The references a Live row shows as links (MCR-457), under the rules of the
@@ -30,9 +33,10 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
   // A reference inside a web address is part of that address, as in the terminal: not one of its own (review of c712990)
   const within = (text: string | undefined) => {
     if (!text) return;
-    // To the next blank or sign that closes an address in text (`<…>`, a table cell, quotes): an apostrophe the
-    // address stops at does not free what follows it (review of 63e70f2), a closing `>` or `|` does (review of efec9c5)
-    const web = webLinks(text).map(w => ({ start: w.start, end: w.start + (/[\s<>|"`]/.exec(text.slice(w.start))?.index ?? text.length - w.start) }));
+    // From each scheme, not each `webLinks` match (one match may run over two table cells, review of 5415193), to the
+    // next blank or sign that closes an address in text (`<…>`, a table cell, quotes): an apostrophe the address stops
+    // at does not free what follows it (review of 63e70f2), a closing `>` or `|` does (review of efec9c5)
+    const web = [...text.matchAll(SCHEME)].map(m => ({ start: m.index, end: m.index + (/[\s<>|"`]/.exec(text.slice(m.index))?.index ?? text.length - m.index) }));
     for (const l of matcher(text)) if (!web.some(w => l.start < w.end && w.start < l.end)) add(text.slice(l.start, l.end), l.url);
   };
   if (needsYou(h)) within(h.harness?.attention?.text);
