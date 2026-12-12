@@ -3357,6 +3357,10 @@ mod tests {
         assert_eq!((pr.href.as_str(), pr.known), ("https://github.com/lambda-house/agent-mcr/pull/9", true));
         assert!(!at("/work/mcr", "https://github.com/attacker/repo/issues/1").unwrap().known);
         assert!(!at("/work/mcr", "https://github.com/lambda-house/agent-mcr-evil/issues/1").unwrap().known);
+        // The project's own page is one the setting names (review of 63e70f2); a name that only starts the same is not
+        for (page, named) in [("https://github.com/lambda-house/agent-mcr", true), ("https://github.com/lambda-house/agent-mcr?tab=readme", true), ("https://github.com/lambda-house/agent-mcr-evil", false), ("https://teob.atlassian.net/", true)] {
+            assert_eq!(at("/", page).unwrap().known, named, "{page}");
+        }
         let unreadable: Result<Settings, String> = Err("unreadable".into());
         assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://github.com/lambda-house/agent-mcr/pull/9").unwrap().known);
         assert!(!reference_link(&unreadable, std::path::Path::new("/"), "https://example.com/x").unwrap().known);

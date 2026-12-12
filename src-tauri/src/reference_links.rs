@@ -178,11 +178,11 @@ impl Settings {
         written
     }
 
-    /// The address is on a Jira site or below a project page the setting
-    /// names: for the cockpit's question, where `owner/repo#1` of another
-    /// repository is not one of the person's (MCR-457)
+    /// The address is on a Jira site, or is a project page the setting names
+    /// or below it: for the cockpit's question, where `owner/repo#1` of
+    /// another repository is not one of the person's (MCR-457)
     pub fn names(&self, address: &str) -> bool {
-        let under = |base: &str| address.strip_prefix(base.trim_end_matches('/')).is_some_and(|rest| rest.starts_with('/'));
+        let under = |base: &str| address.strip_prefix(base.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
         self.jira.iter().any(|j| under(&j.site)) || self.repos.iter().any(|r| under(&r.url))
     }
 
@@ -281,7 +281,7 @@ impl Rules<'_> {
         (!forms.is_empty()).then(|| {
             json!({
                 "forms": forms,
-                "note": "Agent MCR shows these forms as links to the operator in your terminal. Where your text goes elsewhere (a report, a cockpit, a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
+                "note": "Agent MCR shows these forms as links to the operator in your terminal. The `refs` of a cockpit you publish show them as links too. Where your text goes elsewhere (a report, the rest of a cockpit, a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
             })
         })
     }

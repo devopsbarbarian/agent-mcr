@@ -9801,8 +9801,20 @@ impl Harness {
                     _ => return Err("on is track, item or need".into()),
                 };
                 let index = req["option"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("option is required")?;
-                let root = Self::root_of(&self.sessions()?);
-                self.cockpit_ref(root, req["by"].as_str().ok_or("by is required")?, on, req["id"].as_str().ok_or("id is required")?, req["updated"].as_u64().ok_or("updated is required")?, index)
+                let by = req["by"].as_str().ok_or("by is required")?;
+                // Which Supervisor runs, only for a reference of the root part, from
+                // the runner's list as it is: no reconciling, so a click writes no
+                // state file under the store's lock (review of 63e70f2)
+                let root = if by == cockpit::ROOT {
+                    let mut list = self.runner(json!({"op": "list"}))?;
+                    match list["sessions"].take() {
+                        Value::Array(sessions) => Self::root_of(&sessions),
+                        _ => return Err("The runner did not return its session list".into()),
+                    }
+                } else {
+                    None
+                };
+                self.cockpit_ref(root, by, on, req["id"].as_str().ok_or("id is required")?, req["updated"].as_u64().ok_or("updated is required")?, index)
             }
             // The human left a note for the sessions: for one folder, or for all
             "note_post" => {

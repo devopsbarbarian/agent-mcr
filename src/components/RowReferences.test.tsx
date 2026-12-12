@@ -21,7 +21,7 @@ const session = (over: Partial<Hosted> = {}, harness: Partial<NonNullable<Hosted
   harness: { name: 'Builder', named: true, profile: 'claude', state: 'waiting', ...harness } as Hosted['harness'], ...over,
 });
 const asking = session({ waits: [{ id: 'w1', kind: 'pipeline', on: 'CI of #88', ref: 'be6884b', since: 1, expectBy: 2, overdue: false, escalated: null }] },
-  { attention: { kind: 'assessment', report: 'needs_human', text: 'MCR-457 waits for you; see https://example.com/MCR-1, https://example.com/search?MCR-459 and mcr-407-ladder', since: 1 }, refs: ['jira:MCR-458', 'agent-mcr/w-3', 'jira:MCR-457'] } as Partial<NonNullable<Hosted['harness']>>);
+  { attention: { kind: 'assessment', report: 'needs_human', text: 'MCR-457 waits for you; see https://example.com/MCR-1, https://example.com/search?MCR-459, https://example.com/it\'s?MCR-460 and mcr-407-ladder', since: 1 }, refs: ['jira:MCR-458', 'agent-mcr/w-3', 'jira:MCR-457'] } as Partial<NonNullable<Hosted['harness']>>);
 
 let root: Root; let host: HTMLDivElement;
 beforeEach(() => {

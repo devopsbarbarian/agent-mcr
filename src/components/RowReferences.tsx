@@ -29,7 +29,8 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
   // A reference inside a web address is part of that address, as in the terminal: not one of its own (review of c712990)
   const within = (text: string | undefined) => {
     if (!text) return;
-    const web = webLinks(text);
+    // To the next blank: a sign the address stops at (an apostrophe) does not free what follows it (review of 63e70f2)
+    const web = webLinks(text).map(w => ({ start: w.start, end: w.start + (/\s/.exec(text.slice(w.start))?.index ?? text.length - w.start) }));
     for (const l of matcher(text)) if (!web.some(w => l.start < w.end && w.start < l.end)) add(text.slice(l.start, l.end), l.url);
   };
   if (needsYou(h)) within(h.harness?.attention?.text);
