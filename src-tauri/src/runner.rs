@@ -493,11 +493,19 @@ impl Session {
 }
 
 #[cfg(windows)]
-struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct WinJob(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: Win32 job object handle is thread-safe for TerminateJobObject / CloseHandle.
 #[cfg(windows)]
 unsafe impl Send for WinJob {}
+
+#[cfg(windows)]
+impl WinJob {
+    pub(crate) fn terminate(&self) -> bool {
+        // SAFETY: this object owns the job handle for the duration of the call.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) != 0 }
+    }
+}
 
 #[cfg(windows)]
 impl Drop for WinJob {
@@ -510,7 +518,7 @@ impl Drop for WinJob {
 }
 
 #[cfg(windows)]
-fn assign_job(pid: Option<u32>) -> Result<WinJob, String> {
+pub(crate) fn assign_job(pid: Option<u32>) -> Result<WinJob, String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
     use windows_sys::Win32::System::Threading::{
@@ -946,7 +954,7 @@ impl Runner {
                 let job_res = match lock(&session.job).take() {
                     Some(job) => {
                         // SAFETY: `job.0` is a valid job object handle.
-                        if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) } == 0 {
+                        if !job.terminate() {
                             Err(std::io::Error::last_os_error().to_string())
                         } else {
                             Ok(())

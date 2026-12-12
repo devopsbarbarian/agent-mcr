@@ -159,6 +159,8 @@ export interface Tracked {
   formerIds?: string[];
   /** The agent profile it was launched with (MCR-126); absent for a bare launch */
   agentProfile?: { id: string } | null;
+  /** The launch sandbox, reviewer and reason reported by the harness. */
+  effectiveMode?: string | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */

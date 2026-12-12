@@ -76,6 +76,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
     <span className="hs-item-text">
       <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>
       {under}
+      {!h.exit && h.harness?.profile === 'codex' && h.harness.effectiveMode &&
+        <small title={`Permissions at launch · ${h.harness.effectiveMode}`}>{h.harness.effectiveMode}</small>}
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}
       {!h.exit && (h.waits ?? []).map(w => <small key={w.id} className={`hs-wait${w.overdue ? ' overdue' : ''}`}

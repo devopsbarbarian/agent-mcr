@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+### Codex approval review under an auto-mode root
+
+- In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
+- Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
 ### A session on its own branch (Beta)
 
 - **New agent** can start a session on a branch. Tick **Work on a branch, in a worktree of its own**, name the branch, and give the base of a new branch, or leave the base empty to start from what the folder has checked out. Agent MCR makes the Git worktree in a `wt` folder beside the repository and starts the session there. A branch that exists is checked out as it is. Before, only a supervising agent could ask for a worktree.
