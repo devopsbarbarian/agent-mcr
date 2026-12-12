@@ -1,6 +1,8 @@
 # Changelog
 
-## Unreleased
+## Agent MCR 0.4.1 (2026-12-12)
+
+0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
 
 ### A session on its own branch (Beta)
 
@@ -12,10 +14,6 @@
 - Two repositories in one parent folder share one `wt` folder. A branch name used in both is refused for the second ("Worktree path already exists").
 - It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
 - Not in this version: a setting for where worktrees go and how they are named.
-
-### Agents working together
-
-- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
 
 ### Memory beside a session
 
@@ -31,10 +29,6 @@
 - The new session is listed under the one you asked in, which is not told of it: its reports reach you only. A Claude Code session starts in plan mode, because a copy works in the same folder; Codex and Qwen Code have no plan mode and start in their usual mode. You can turn both off in the dialog.
 - **Copy as task** is still there, beside Ask. Text that looks like a token or a key is refused, as before.
 - It is a Beta feature: Settings → Features shows it as **Ask about a selection**.
-
-## Agent MCR 0.4.1 (2026-12-11)
-
-0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
 
 ### Features: Stable, Beta and Experimental
 
@@ -133,7 +127,7 @@
 - The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
 - It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
 - With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
-- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+- After Claude compacts a session, Usage shows the token count recorded at compaction. When the transcript omits that count, Usage estimates it from the summary. Existing session history is reread once after updating (MCR-317).
 
 ### Smaller answers from the mcr tools
 
@@ -142,6 +136,7 @@
 
 ### Agents working together
 
+- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
 - A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
 - A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, a client that says it gave up only after the answer was already on its way, and a client that closed its side of a bridge that is still running. `read_inbox` with `all` still shows such a message. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
 - The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.
