@@ -13,8 +13,29 @@ export interface RowReference { text: string; url: string }
 /** At most this many on a row: the rest stay where they are written */
 export const MAX_ROW_REFERENCES = 6;
 
-// Where a web address starts, as `webLinks` finds one: it ends where `within` says
+// Where a web address starts, as `webLinks` finds one: it ends at `addressEnd`
 const SCHEME = /(?<![A-Za-z0-9])https?:\/\//gi;
+const OPENERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
+
+/**
+ * Where the address that starts at `start` ends, for what the Board leaves out
+ * as part of it. From each scheme, not each `webLinks` match (one match may run
+ * over two table cells, review of 5415193), to the next blank, or a sign that
+ * closes an address in text: `<…>`, a table cell's `|` (not an escaped `\|`),
+ * quotes, a backtick, or a bracket it did not open (a Markdown link's `)`,
+ * review of 9c96e8a). An apostrophe the terminal's address stops at does not
+ * end it: what follows is still the address (review of 63e70f2).
+ */
+export function addressEnd(text: string, start: number): number {
+  const open: string[] = [];
+  for (let i = start; i < text.length; i++) {
+    const c = text[i];
+    if (/[\s<>"`]/.test(c) || (c === '|' && text[i - 1] !== '\\')) return i;
+    if (c === '(' || c === '[' || c === '{') open.push(c);
+    else if (OPENERS[c]) { if (open[open.length - 1] !== OPENERS[c]) return i; open.pop(); }
+  }
+  return text.length;
+}
 
 /**
  * The references a Live row shows as links (MCR-457), under the rules of the
@@ -33,10 +54,7 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
   // A reference inside a web address is part of that address, as in the terminal: not one of its own (review of c712990)
   const within = (text: string | undefined) => {
     if (!text) return;
-    // From each scheme, not each `webLinks` match (one match may run over two table cells, review of 5415193), to the
-    // next blank or sign that closes an address in text (`<…>`, a table cell, quotes): an apostrophe the address stops
-    // at does not free what follows it (review of 63e70f2), a closing `>` or `|` does (review of efec9c5)
-    const web = [...text.matchAll(SCHEME)].map(m => ({ start: m.index, end: m.index + (/[\s<>|"`]/.exec(text.slice(m.index))?.index ?? text.length - m.index) }));
+    const web = [...text.matchAll(SCHEME)].map(m => ({ start: m.index, end: addressEnd(text, m.index) }));
     for (const l of matcher(text)) if (!web.some(w => l.start < w.end && w.start < l.end)) add(text.slice(l.start, l.end), l.url);
   };
   if (needsYou(h)) within(h.harness?.attention?.text);
