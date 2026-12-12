@@ -21,7 +21,7 @@ const session = (over: Partial<Hosted> = {}, harness: Partial<NonNullable<Hosted
   harness: { name: 'Builder', named: true, profile: 'claude', state: 'waiting', ...harness } as Hosted['harness'], ...over,
 });
 const asking = session({ waits: [{ id: 'w1', kind: 'pipeline', on: 'CI of #88', ref: 'be6884b', since: 1, expectBy: 2, overdue: false, escalated: null }] },
-  { attention: { kind: 'assessment', report: 'needs_human', text: 'MCR-457 waits for you; see https://example.com/MCR-1, https://example.com/search?MCR-459, https://example.com/it\'s?MCR-460 and mcr-407-ladder', since: 1 }, refs: ['jira:MCR-458', 'agent-mcr/w-3', 'jira:MCR-457'] } as Partial<NonNullable<Hosted['harness']>>);
+  { attention: { kind: 'assessment', report: 'needs_human', text: 'MCR-457 waits for you; see https://example.com/MCR-1, https://example.com/search?MCR-459, https://example.com/it\'s?MCR-460 and mcr-407-ladder; |<https://example.com>|MCR-461|', since: 1 }, refs: ['jira:MCR-458', 'agent-mcr/w-3', 'jira:MCR-457'] } as Partial<NonNullable<Hosted['harness']>>);
 
 let root: Root; let host: HTMLDivElement;
 beforeEach(() => {
@@ -35,15 +35,17 @@ afterEach(() => { act(() => root.unmount()); host.remove(); useReferenceLinks.ge
 it('finds the references of a row in its own folder: what it asks, its waits and its work, each address once', () => {
   expect(rowReferences(asking, rulesFor(asking.cwd, settings))).toEqual([
     { text: 'MCR-457', url: 'https://teob.atlassian.net/browse/MCR-457' },
+    // A table cell after an autolink: the address ends at its `>` (review of efec9c5)
+    { text: 'MCR-461', url: 'https://teob.atlassian.net/browse/MCR-461' },
     { text: '#88', url: 'https://github.com/lambda-house/agent-mcr/issues/88' },
     { text: 'be6884b', url: 'https://github.com/lambda-house/agent-mcr/commit/be6884b' },
     { text: 'MCR-458', url: 'https://teob.atlassian.net/browse/MCR-458' },
   ]);
   // Another folder, another repository; above every repository, Jira keys only
   expect(rowReferences({ ...asking, cwd: '/work/other' }, rulesFor('/work/other', settings)).map(r => r.url)).toContain('https://github.com/lambda-house/other/issues/88');
-  expect(rowReferences({ ...asking, cwd: '/tmp' }, rulesFor('/tmp', settings)).map(r => r.text)).toEqual(['MCR-457', 'MCR-458']);
+  expect(rowReferences({ ...asking, cwd: '/tmp' }, rulesFor('/tmp', settings)).map(r => r.text)).toEqual(['MCR-457', 'MCR-461', 'MCR-458']);
   // An ended session shows only an open report's text; nothing with no setting
-  expect(rowReferences({ ...asking, exit: { code: 0 } } as Hosted, rulesFor(asking.cwd, settings)).map(r => r.text)).toEqual(['MCR-457']);
+  expect(rowReferences({ ...asking, exit: { code: 0 } } as Hosted, rulesFor(asking.cwd, settings)).map(r => r.text)).toEqual(['MCR-457', 'MCR-461']);
   expect(rowReferences(asking, rulesFor(asking.cwd, { jira: [], repos: [] }))).toEqual([]);
   const many = session({}, { refs: Array.from({ length: 10 }, (_, i) => `jira:MCR-${i + 1}`) } as Partial<NonNullable<Hosted['harness']>>);
   expect(rowReferences(many, rulesFor(many.cwd, settings))).toHaveLength(MAX_ROW_REFERENCES);
@@ -61,12 +63,13 @@ it('draws them outside the row\'s button, each its own link, and opens the brows
   const links = [...host.querySelectorAll('p.hs-row-refs > button.hs-row-ref')] as HTMLButtonElement[];
   expect(links.map(b => [b.textContent, b.title])).toEqual([
     ['MCR-457', 'https://teob.atlassian.net/browse/MCR-457'],
+    ['MCR-461', 'https://teob.atlassian.net/browse/MCR-461'],
     ['#88', 'https://github.com/lambda-house/agent-mcr/issues/88'],
     ['be6884b', 'https://github.com/lambda-house/agent-mcr/commit/be6884b'],
     ['MCR-458', 'https://teob.atlassian.net/browse/MCR-458'],
   ]);
   expect(links[0].closest('.hs-item')).toBeNull();
-  await act(async () => links[1].click());
+  await act(async () => links[2].click());
   expect(vi.mocked(openExternal).mock.calls).toEqual([['https://github.com/lambda-house/agent-mcr/issues/88']]);
   expect(selected).toEqual([]);
 });
@@ -80,6 +83,8 @@ it('asks first where the terminal would, and draws nothing for a row with no ref
   expect(openExternal).not.toHaveBeenCalled();
   const dialog = document.querySelector('[role="alertdialog"]')!;
   expect(dialog.textContent).toContain('outside ASCII');
+  // In the body, not in the details list whose width and ellipsis would hide the host (review of efec9c5)
+  expect(host.contains(dialog)).toBe(false);
   await act(async () => ([...dialog.querySelectorAll('button')].find(b => b.textContent === 'Open link') as HTMLButtonElement).click());
   expect(vi.mocked(openExternal).mock.calls).toEqual([['https://xn--tob-dma.example/browse/IDN-4']]);
   await act(async () => root.render(<RowReferences hosted={session()} label="Builder"/>));

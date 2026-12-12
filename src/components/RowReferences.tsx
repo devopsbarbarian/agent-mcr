@@ -1,4 +1,5 @@
 import { useMemo, useState } from 'react';
+import { createPortal } from 'react-dom';
 import { ConfirmDialog } from '@lambda-house/ui';
 import type { Hosted } from '../utils/harness';
 import { useReferenceRules } from '../utils/referenceLinks';
@@ -29,8 +30,9 @@ export function rowReferences(h: Hosted, rules: ReferenceRules): RowReference[] 
   // A reference inside a web address is part of that address, as in the terminal: not one of its own (review of c712990)
   const within = (text: string | undefined) => {
     if (!text) return;
-    // To the next blank: a sign the address stops at (an apostrophe) does not free what follows it (review of 63e70f2)
-    const web = webLinks(text).map(w => ({ start: w.start, end: w.start + (/\s/.exec(text.slice(w.start))?.index ?? text.length - w.start) }));
+    // To the next blank or sign that closes an address in text (`<…>`, a table cell, quotes): an apostrophe the
+    // address stops at does not free what follows it (review of 63e70f2), a closing `>` or `|` does (review of efec9c5)
+    const web = webLinks(text).map(w => ({ start: w.start, end: w.start + (/[\s<>|"`]/.exec(text.slice(w.start))?.index ?? text.length - w.start) }));
     for (const l of matcher(text)) if (!web.some(w => l.start < w.end && w.start < l.end)) add(text.slice(l.start, l.end), l.url);
   };
   if (needsYou(h)) within(h.harness?.attention?.text);
@@ -65,14 +67,15 @@ export function ReferenceLink({ text, url, className = 'hs-row-ref' }: { text: s
       else if (target) browse(target.href);
     }}>{text}</button>
     {failed && <small className="hs-row-ref-failed" role="alert">{failed}</small>}
-    {ask && <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
+    {/* In the body, as the cockpit's question: inside a details list it would take that list's width and ellipsis, and hide the host (review of efec9c5) */}
+    {ask && createPortal(<ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault
       onCancel={() => setAsk(null)} onConfirm={() => { const href = ask.href; setAsk(null); browse(href); }}>
       <dl className="ck-link">
         <dt>Host</dt><dd>{ask.host}</dd>
         <dt>Address</dt><dd>{ask.href}</dd>
       </dl>
       <p>{ask.why}</p>
-    </ConfirmDialog>}
+    </ConfirmDialog>, document.body)}
   </>;
 }
 
@@ -98,6 +101,6 @@ export function TicketKeys({ keys, cwd }: { keys: string[]; cwd: string }) {
   const rules = useReferenceRules(cwd);
   return <>{keys.map((key, i) => {
     const url = rules && referenceFor(key, rules);
-    return <span key={key}>{i > 0 && ', '}{url ? <ReferenceLink text={key} url={url}/> : key}</span>;
+    return <span key={key} className="hs-ticket">{url ? <ReferenceLink text={key} url={url}/> : key}{i < keys.length - 1 && ', '}</span>;
   })}</>;
 }

@@ -262,7 +262,7 @@ export default function SessionStats({ session, active, onScreen = true, all }: 
           {events && <><dt>Events</dt><dd>{events}</dd></>}
           {started && <><dt>Started</dt><dd title={started}>{started}</dd></>}
           {updated && <><dt>Updated</dt><dd title={updated}>{updated}</dd></>}
-          {tickets && <><dt>Tickets</dt><dd title={tickets}><TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/></dd></>}
+          {tickets && <><dt>Tickets</dt><dd className="hs-stats-tickets" title={tickets}><TicketKeys keys={stats.tickets ?? []} cwd={session.cwd}/></dd></>}
           {memoryRefs && <><dt title={stats.memoryRefs.join('\n')}>Memory refs</dt><dd title={stats.memoryRefs.join('\n')}>{memoryRefs}</dd></>}
         </dl>
       </section>}
