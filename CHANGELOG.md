@@ -19,6 +19,17 @@
 - A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. Session details → **Tickets** links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
 - Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
 
+### Agents working together
+
+- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
+
+### Memory beside a session
+
+- The **Documents** button of a session's pane is now **Memory**. The pane opens on the memory notes Claude Code keeps for the session's folder: the index (`MEMORY.md`) first, then the notes by type (feedback, project, reference, user), the newest first. The folder's CLAUDE.md, AGENTS.md, rules, plans and skills follow, as before.
+- A session in a git work tree, or in a subfolder of a repository, now shows the memory of the repository's main work tree: Claude Code keeps one memory for a repository. Before, such a session showed no memory notes.
+- An open note shows its type, its description, when it changed and which session wrote it. A `[[name]]` link in a note opens the note it names; a name with no note stays text.
+- A description with quotation marks inside it no longer shows backslashes.
+
 ## Agent MCR 0.4.1 (2026-12-11)
 
 0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
