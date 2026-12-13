@@ -1,11 +1,11 @@
 name: Linux packages
 
-# Builds the .deb and the AppImage from a pull request's head and smoke-tests
-# them with packaging/linux/build-and-smoke.sh, the very script the release
+# Builds the .deb from a pull request's head and smoke-tests
+# it with packaging/linux/build-and-smoke.sh, the very script the release
 # workflow's build-linux job runs on a tag, so a mistake there shows here and
 # not in the middle of a release. It runs on a pull request that touches the
-# release workflow, this file, packaging, the version script, the Tauri
-# configuration, or an input that decides the packages, and by hand
+# release workflow, this file, packaging, VERSION or the version scripts,
+# the Tauri configuration, or an input that decides the package, and by hand
 # (workflow_dispatch). Source code is not in the list: ci.yml's check job
 # builds and tests the frontend and the Rust code on Linux on every pull
 # request.
@@ -23,17 +23,18 @@ on:
       - .github/workflows/release.yml
       - .github/workflows/linux-packages.yml
       - packaging/**
+      - VERSION
       - scripts/release-version.sh
+      - scripts/release-version.mjs
       - src-tauri/tauri*.json
-      # They pin @tauri-apps/cli, whose deb and AppImage bundlers make the
-      # packages, and the build script tauri.conf.json's beforeBuildCommand runs
+      # They pin @tauri-apps/cli, whose deb bundler makes the package, and the build script tauri.conf.json's beforeBuildCommand runs
       - package.json
       - package-lock.json
       # The Linux dependencies, and the build script
       - src-tauri/Cargo.toml
       - src-tauri/Cargo.lock
       - src-tauri/build.rs
-      # The icons go into both packages
+      # The icons go into the package
       - src-tauri/icons/**
   workflow_dispatch:
 
@@ -76,7 +77,7 @@ jobs:
       - run: npm ci
 
       # The version is the one VERSION says
-      - name: Build the packages and smoke-test them
+      - name: Build the .deb and smoke-test it
         run: packaging/linux/build-and-smoke.sh --out out
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2

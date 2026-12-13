@@ -4,7 +4,7 @@
 
 ### Linux (preview)
 
-- Each release now also carries a .deb and an AppImage for 64-bit Linux (x86_64), built on Ubuntu 22.04, so they run on it and on later distributions, such as Debian 12. On Debian and Ubuntu, install the .deb with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; elsewhere, make the AppImage executable and run it. Neither updates itself. The release workflow installs the .deb and removes it again on its runner; the Linux build has not yet been validated on a Linux desktop.
+- Each release now also carries a .deb for 64-bit Linux (x86_64), built on Ubuntu 22.04, so it runs there and on later Debian and Ubuntu releases, such as Debian 12. Install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; it does not update itself. The release workflow installs it in a clean Ubuntu 22.04 container and removes it again; the Linux build has not yet been validated on a Linux desktop.
 
 ## Agent MCR 202612.12.1 (2026-12-12)
 

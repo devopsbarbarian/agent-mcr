@@ -1,10 +1,10 @@
 name: Release
 
 # A tag vYYYYMM.DD.N builds the macOS preview, the Windows
-# installer (MCR-278) and the Linux packages (.deb and AppImage) and, once the owner approves it in the GitHub
+# installer (MCR-278) and the Linux .deb and, once the owner approves it in the GitHub
 # environment `release`, signs the macOS app with the Developer ID, has Apple
-# notarize it (MCR-9), publishes its disk image, the installer and the Linux
-# packages as one GitHub pre-release and updates the cask in lambda-house/homebrew-tap
+# notarize it (MCR-9), publishes its disk image, the installer and the .deb
+# as one GitHub pre-release and updates the cask in lambda-house/homebrew-tap
 # (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707, review
 # 17714). Nothing here runs on a branch push or a pull request.
 #
@@ -182,7 +182,9 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # The .deb and the AppImage, unsigned, for x86_64
+  # The .deb, unsigned, for x86_64. No AppImage: the runner and the harness
+  # service know the app by its program path, which an AppImage changes at
+  # each start, and Tauri would fetch linuxdeploy unpinned (review of PR #121)
   build-linux:
     needs: check
     # The oldest standard runner Tauri's WebKitGTK 4.1 builds on: what is
@@ -190,15 +192,13 @@ jobs:
     # public repository; never a larger, billed one (17707)
     runs-on: ubuntu-22.04
     timeout-minutes: 90
-    # It compiles third-party code (npm, cargo) and Tauri fetches linuxdeploy
-    # and its AppImage plugin: no write token, no OIDC, no secret
+    # It compiles third-party code (npm, cargo): no write token, no OIDC, no secret
     permissions:
       contents: read
-    # The checksum of the artifact's SHA256SUMS, as this job itself says it:
-    # `publish` compares it with the artifact, then each package with that
-    # list (two files, where `build` and `build-windows` give one)
+    # The .deb's checksum, as this job itself says it: `publish` compares the
+    # artifact with it
     outputs:
-      sums-sha256: ${{ steps.sums.outputs.sha256 }}
+      sha256: ${{ steps.sums.outputs.sha256 }}
     env:
       TAG: ${{ github.ref_name }}
     steps:
@@ -224,15 +224,16 @@ jobs:
       - run: npm ci
 
       # The same script .github/workflows/linux-packages.yml runs on pull
-      # requests: it builds both packages, names them, writes SHA256SUMS,
-      # checks them, then installs the .deb with apt, checks that every
-      # library it links is found, and removes it. The app is never started.
-      - name: Build the packages and smoke-test them
+      # requests: it builds the .deb, names it, writes SHA256SUMS, checks it,
+      # then installs it with apt in a fresh Ubuntu 22.04 container pinned by
+      # digest, checks that every library it links is found, and removes it.
+      # The app is never started.
+      - name: Build the .deb and smoke-test it
         run: packaging/linux/build-and-smoke.sh --version "${TAG#v}" --out out
 
-      - name: Say the checksum of SHA256SUMS as this job's output
+      - name: Say the .deb's checksum as this job's output
         id: sums
-        run: echo "sha256=$(sha256sum out/SHA256SUMS | cut -d ' ' -f 1)" >> "$GITHUB_OUTPUT"
+        run: echo "sha256=$(cut -d ' ' -f 1 out/SHA256SUMS)" >> "$GITHUB_OUTPUT"
 
       # Kept as long as the disk image: the same 7 days (review 17716 P3-4)
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -317,17 +318,25 @@ jobs:
             *) other "it is a draft that was never published, or the tag has more than one release" ;;
           esac
           dmg="Agent-MCR_${version}_universal.dmg" setup="Agent-MCR_${version}_x64-setup.exe"
-          deb="Agent-MCR_${version}_amd64.deb" appimage="Agent-MCR_${version}_amd64.AppImage"
+          deb="Agent-MCR_${version}_amd64.deb"
+          # Exactly these files and no other: a file uploaded beside them
+          # would be neither in the list nor checked (review of PR #121, P2-3)
+          if ! assets=$(gh api "repos/$GITHUB_REPOSITORY/releases/tags/$TAG" --jq '.assets[].name'); then
+            echo "::error::Could not ask GitHub for the files of the release $TAG. Re-run this job."
+            exit 1
+          fi
+          want=$(printf '%s\n' "$dmg" "$setup" "$deb" SHA256SUMS | LC_ALL=C sort)
+          [ "$(LC_ALL=C sort <<<"$assets")" = "$want" ] || other "it holds other files than $dmg, $setup, $deb and SHA256SUMS"
           gh release download "$TAG" --repo "$GITHUB_REPOSITORY" --dir out \
-            --pattern "$dmg" --pattern "$setup" --pattern "$deb" --pattern "$appimage" --pattern SHA256SUMS ||
-            other "it does not hold $dmg, $setup, $deb, $appimage and SHA256SUMS"
-          # The whole list, byte for byte, as this job writes it: the four
+            --pattern "$dmg" --pattern "$setup" --pattern "$deb" --pattern SHA256SUMS ||
+            other "it does not hold $dmg, $setup, $deb and SHA256SUMS"
+          # The whole list, byte for byte, as this job writes it: the three
           # names in this order and nothing else. `shasum --check` alone
           # would pass a list cut off after its first line (review 17981, 4)
-          (cd out && shasum -a 256 -- "$dmg" "$setup" "$deb" "$appimage" | cmp -s - SHA256SUMS) || other "its SHA256SUMS is not the list of $dmg, $setup, $deb and $appimage, or its files are not the ones the list names"
+          (cd out && shasum -a 256 -- "$dmg" "$setup" "$deb" | cmp -s - SHA256SUMS) || other "its SHA256SUMS is not the list of $dmg, $setup and $deb, or its files are not the ones the list names"
           # The list is attested too, so the names its checksums stand under
           # are this workflow's, not only the files' bytes
-          for file in "$dmg" "$setup" "$deb" "$appimage" SHA256SUMS; do
+          for file in "$dmg" "$setup" "$deb" SHA256SUMS; do
             gh attestation verify "out/$file" --repo "$GITHUB_REPOSITORY" \
               --signer-workflow "$GITHUB_REPOSITORY/.github/workflows/release.yml" \
               --source-ref "refs/tags/$TAG" --source-digest "$GITHUB_SHA" > /dev/null || other "this workflow did not attest its $file at this tag's commit"
@@ -356,12 +365,12 @@ jobs:
       # Each artifact holds its one file and a SHA256SUMS of one line naming
       # it, with the checksum its build job gave as its output: an artifact
       # another job of this run put in its place is refused (review of 0bc296d, 5)
-      - name: The artifacts are the app, the installer and the Linux packages their SHA256SUMS name, and nothing else
+      - name: The artifacts are the app, the installer and the .deb their SHA256SUMS name, and nothing else
         if: steps.release.outputs.published != 'true'
         env:
           MACOS_SHA256: ${{ needs.build.outputs.sha256 }}
           WINDOWS_SHA256: ${{ needs.build-windows.outputs.sha256 }}
-          LINUX_SUMS_SHA256: ${{ needs.build-linux.outputs.sums-sha256 }}
+          LINUX_SHA256: ${{ needs.build-linux.outputs.sha256 }}
         run: |
           version=${TAG#v}
           expect() {
@@ -387,28 +396,7 @@ jobs:
           }
           expect builds/macos "Agent-MCR_${version}_universal.app.tar" "$MACOS_SHA256"
           expect builds/windows "Agent-MCR_${version}_x64-setup.exe" "$WINDOWS_SHA256"
-
-          # The Linux artifact holds two packages and a SHA256SUMS of two
-          # lines, .deb first; build-linux gave the list's own checksum
-          deb="Agent-MCR_${version}_amd64.deb" appimage="Agent-MCR_${version}_amd64.AppImage"
-          if ! [[ $LINUX_SUMS_SHA256 =~ ^[0-9a-f]{64}$ ]]; then
-            echo "::error::The job that built the Linux packages gave no checksum as its output"
-            exit 1
-          fi
-          files=$(find builds/linux -mindepth 1 -maxdepth 1 -exec basename {} \; | LC_ALL=C sort | tr '\n' ' ')
-          if [ "$files" != "$appimage $deb SHA256SUMS " ]; then
-            echo "::error::The build's artifact builds/linux holds '$files', not $deb, $appimage and SHA256SUMS"
-            exit 1
-          fi
-          if ! awk -v d="$deb" -v a="$appimage" 'NF == 2 && $1 ~ /^[0-9a-f]+$/ && length($1) == 64 && $2 == (NR == 1 ? d : a) { n++ } END { exit !(n == 2 && NR == 2) }' builds/linux/SHA256SUMS; then
-            echo "::error::builds/linux/SHA256SUMS is not one line for $deb and one for $appimage"
-            exit 1
-          fi
-          if [ "$(shasum -a 256 builds/linux/SHA256SUMS | cut -d ' ' -f 1)" != "$LINUX_SUMS_SHA256" ]; then
-            echo "::error::The artifact builds/linux is not the one build-linux made: the checksums of SHA256SUMS differ"
-            exit 1
-          fi
-          (cd builds/linux && shasum -a 256 --check --strict SHA256SUMS)
+          expect builds/linux "Agent-MCR_${version}_amd64.deb" "$LINUX_SHA256"
 
           # The archive holds the app and nothing beside it. tar refuses `..`
           # and a path through a link by itself; the app has no links at all
@@ -495,15 +483,15 @@ jobs:
             fi
           done
 
-      # The release gets the four files and one SHA256SUMS: macOS, Windows,
-      # then the .deb and the AppImage
-      - name: Put the disk image, the installer and the Linux packages together
+      # The release gets the three files and one SHA256SUMS: macOS, Windows,
+      # then the .deb
+      - name: Put the disk image, the installer and the .deb together
         if: steps.release.outputs.published != 'true'
         run: |
           version=${TAG#v}
           mkdir out
           mv "signed/Agent-MCR_${version}_universal.dmg" "builds/windows/Agent-MCR_${version}_x64-setup.exe" \
-            "builds/linux/Agent-MCR_${version}_amd64.deb" "builds/linux/Agent-MCR_${version}_amd64.AppImage" out/
+            "builds/linux/Agent-MCR_${version}_amd64.deb" out/
           cat signed/SHA256SUMS builds/windows/SHA256SUMS builds/linux/SHA256SUMS > out/SHA256SUMS
           cd out || exit 1
           shasum -a 256 --check --strict SHA256SUMS
@@ -515,7 +503,6 @@ jobs:
             out/Agent-MCR_*_universal.dmg
             out/Agent-MCR_*_x64-setup.exe
             out/Agent-MCR_*_amd64.deb
-            out/Agent-MCR_*_amd64.AppImage
             out/SHA256SUMS
 
       - name: Publish the pre-release
@@ -555,9 +542,9 @@ jobs:
 
           ## Linux (preview)
 
-          On Debian, Ubuntu and their derivatives, download \`Agent-MCR_${version}_amd64.deb\` below and install it with \`sudo apt install ./Agent-MCR_${version}_amd64.deb\`; apt brings WebKitGTK and GTK if they are missing. Elsewhere, download \`Agent-MCR_${version}_amd64.AppImage\`, make it executable (\`chmod +x\`) and run it. Neither updates itself. The vault keeps its secrets in the desktop's Secret Service, such as GNOME Keyring, which must be running.
+          On Debian, Ubuntu and their derivatives, download \`Agent-MCR_${version}_amd64.deb\` below and install it with \`sudo apt install ./Agent-MCR_${version}_amd64.deb\`; apt brings WebKitGTK and GTK if they are missing. It does not update itself: install the next release's .deb the same way. The vault keeps its secrets in the desktop's Secret Service, such as GNOME Keyring, which must be running.
 
-          The Linux build is an earlier preview than the macOS one. The release workflow installs the .deb and removes it again on GitHub's Ubuntu runner, but this build has not been validated on a Linux desktop.
+          The Linux build is an earlier preview than the macOS one. The release workflow installs the .deb in a clean Ubuntu 22.04 container and removes it again, but this build has not been validated on a Linux desktop.
 
           ## All
 
