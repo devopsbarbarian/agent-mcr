@@ -56,7 +56,7 @@ canonical=$(sed -E 's/^([0-9]{6})\.0?([0-9]+)\.([0-9]+)$/\1.\2.\3/' <<<"$public"
 configured=$(node -p 'require("./src-tauri/tauri.conf.json").version')
 [ "$configured" = "$canonical" ] || fail "tauri.conf.json says '$configured', expected '$canonical' for $public"
 
-if $install && dpkg-query -W -f '${Status}' agent-mcr 2>/dev/null | grep -q 'install ok'; then
+if $install && [[ $(dpkg-query -W -f '${Status}' agent-mcr 2>/dev/null || true) == *'install ok'* ]]; then
   fail "The package agent-mcr is already installed: this script would remove it"
 fi
 
@@ -87,22 +87,29 @@ field() { dpkg-deb -f "$deb" "$1"; }
 [ "$(field Package)" = agent-mcr ] || fail "$deb_name is the package '$(field Package)', not agent-mcr"
 [ "$(field Version)" = "$canonical" ] || fail "$deb_name says version '$(field Version)', expected $canonical"
 [ "$(field Architecture)" = amd64 ] || fail "$deb_name is for '$(field Architecture)', not amd64"
-dpkg-deb -c "$deb" | awk '{print $6}' | grep -qx './usr/bin/agent-mcr' || fail "$deb_name holds no /usr/bin/agent-mcr"
+# The whole listing first: a grep that stops at its match would end
+# dpkg-deb with SIGPIPE, and pipefail would fail the step (review 17714 P3-1).
+# Tauri's .deb names its paths without the leading ./ dpkg-deb usually shows
+listing=$(dpkg-deb -c "$deb" | awk '{print $6}')
+grep -qE '^(\./)?usr/bin/agent-mcr$' <<<"$listing" || fail "$deb_name holds no /usr/bin/agent-mcr"
 
 scratch=$(mktemp -d)
 trap 'rm -rf "$scratch"' EXIT
 (cd "$scratch" && APPIMAGE_EXTRACT_AND_RUN=1 "$root/$out/$appimage_name" --appimage-extract > /dev/null)
 [ -x "$scratch/squashfs-root/usr/bin/agent-mcr" ] || fail "$appimage_name holds no usr/bin/agent-mcr"
-file -b "$scratch/squashfs-root/usr/bin/agent-mcr" | grep -q 'ELF 64-bit.*x86-64' || fail "The AppImage's agent-mcr is not an x86-64 ELF binary"
+kind=$(file -b "$scratch/squashfs-root/usr/bin/agent-mcr")
+grep -q 'ELF 64-bit.*x86-64' <<<"$kind" || fail "The AppImage's agent-mcr is not an x86-64 ELF binary"
 echo "Checked $deb_name and $appimage_name, version $public ($canonical)"
 
 $install || exit 0
 
 # Install, check, remove.
+# shellcheck disable=SC2024 # the log is this user's, only apt runs as root
 sudo apt-get install -y --no-install-recommends "$deb" > "$scratch/install.log" 2>&1 || { cat "$scratch/install.log"; fail "apt could not install $deb_name"; }
 [ "$(dpkg-query -W -f '${Version}' agent-mcr)" = "$canonical" ] || fail "The installed agent-mcr is not version $canonical"
 [ -x /usr/bin/agent-mcr ] || fail "The install left no /usr/bin/agent-mcr"
-missing=$(ldd /usr/bin/agent-mcr | grep 'not found' || true)
+links=$(ldd /usr/bin/agent-mcr)
+missing=$(grep 'not found' <<<"$links" || true)
 [ -z "$missing" ] || fail "/usr/bin/agent-mcr links libraries the package's Depends do not bring: $missing"
 echo "Installed /usr/bin/agent-mcr, version $canonical, every library found"
 
