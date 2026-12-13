@@ -22,7 +22,7 @@ The parts in detail: [ARCHITECTURE.md](ARCHITECTURE.md). The design it grows tow
 
 ## Status
 
-Preview (0.x): macOS on Apple silicon, from 0.2.2 on a Windows installer for x86_64, and after 202612.12.1 a Linux .deb for x86_64. Windows support still needs validation on a real Windows machine. The builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases), and the macOS one is in Homebrew too (below). From 0.2.3 on, the macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple; the earlier previews are not. The Windows installer is not code-signed. From 0.3.1 on, a copy Homebrew installed offers newer versions in the app. Which features it offers (Stable, Beta or Experimental) is chosen on the first run and in Settings → Features; [docs/FEATURES.md](docs/FEATURES.md) lists each feature's stage.
+Preview (0.x): macOS on Apple silicon, from 0.2.2 on a Windows installer for x86_64, and from 202612.13.1 on a Linux .deb for x86_64. Windows support still needs validation on a real Windows machine. The builds are on the [releases page](https://github.com/lambda-house/agent-mcr/releases), and the macOS one is in Homebrew too (below). From 0.2.3 on, the macOS app and its disk image are signed with an Apple Developer ID and notarized by Apple; the earlier previews are not. The Windows installer is not code-signed. From 0.3.1 on, a copy Homebrew installed offers newer versions in the app. Which features it offers (Stable, Beta or Experimental) is chosen on the first run and in Settings → Features; [docs/FEATURES.md](docs/FEATURES.md) lists each feature's stage.
 
 ## Install
 
@@ -46,7 +46,7 @@ On Windows, from version 0.2.2 on, download `Agent-MCR_<version>_x64-setup.exe` 
 - **The checksum.** Before you run it, compare its SHA-256 with the line for it in the release's `SHA256SUMS`: in PowerShell, `Get-FileHash .\Agent-MCR_<version>_x64-setup.exe` (it prints the hash in capitals). `gh attestation verify`, above, works for the installer too.
 - **The first run.** The installer is not code-signed, so SmartScreen says "Windows protected your PC": choose **More info**, then **Run anyway**.
 
-On Linux, from the first release after 202612.12.1 on, download `Agent-MCR_<version>_amd64.deb` from the [releases page](https://github.com/lambda-house/agent-mcr/releases) and install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`. This is a preview that has not been validated on a Linux desktop yet: the release workflow only installs and removes it in a clean Ubuntu 22.04 container.
+On Linux, from 202612.13.1 on, download `Agent-MCR_<version>_amd64.deb` from the [releases page](https://github.com/lambda-house/agent-mcr/releases) and install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`. This is a preview that has not been validated on a Linux desktop yet: the release workflow only installs and removes it in a clean Ubuntu 22.04 container.
 
 - **What you need.** 64-bit (x86_64) Debian 12, Ubuntu 22.04 or later, or another distribution with apt and glibc 2.35 or later, and Claude Code, Codex or Qwen Code, installed on their own. apt brings WebKitGTK and GTK. The vault keeps its secrets in the desktop's Secret Service, such as GNOME Keyring, which must be running.
 - **Upgrades and removal.** It does not update itself: install the next release's .deb the same way. `sudo apt remove agent-mcr` removes it.
