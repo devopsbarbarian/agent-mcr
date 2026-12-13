@@ -210,16 +210,35 @@ pub fn program(pid: i32) -> Option<PathBuf> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn program(pid: i32) -> Option<PathBuf> {
-    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(unmarked)
+    let image = format!("/proc/{pid}/exe");
+    std::fs::read_link(&image).ok().map(|path| unmarked(path, |named| same_file(named, &image)))
 }
 
 /// A program replaced on disk while it runs (an upgrade by apt) reads on
-/// Linux as "<path> (deleted)": its path without that mark
-#[cfg(any(test, all(unix, not(target_os = "macos"))))]
-fn unmarked(path: PathBuf) -> PathBuf {
-    match path.to_string_lossy().strip_suffix(" (deleted)") {
-        Some(text) => PathBuf::from(text),
-        None => path,
+/// Linux as "<path> (deleted)": its path without that mark. A file really
+/// named so, that is the running image itself (`is_image`), keeps its name,
+/// so it is never taken for the file beside it (review of PR #121).
+#[cfg(unix)]
+#[cfg_attr(all(target_os = "macos", not(test)), allow(dead_code))]
+fn unmarked(path: PathBuf, is_image: impl FnOnce(&std::path::Path) -> bool) -> PathBuf {
+    use std::os::unix::ffi::OsStrExt;
+    let Some(bare) = path.as_os_str().as_bytes().strip_suffix(b" (deleted)") else {
+        return path;
+    };
+    if is_image(&path) {
+        return path;
+    }
+    PathBuf::from(std::ffi::OsStr::from_bytes(bare))
+}
+
+/// Whether `named` is the file `image` (a `/proc/<pid>/exe` link) runs: the
+/// same device and inode. Either missing is not the same.
+#[cfg(all(unix, not(target_os = "macos")))]
+fn same_file(named: &std::path::Path, image: &str) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    match (std::fs::metadata(named), std::fs::metadata(image)) {
+        (Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+        _ => false,
     }
 }
 
@@ -232,7 +251,7 @@ fn unmarked(path: PathBuf) -> PathBuf {
 pub fn current_exe() -> std::io::Result<PathBuf> {
     let exe = std::env::current_exe()?;
     #[cfg(all(unix, not(target_os = "macos")))]
-    let exe = unmarked(exe);
+    let exe = unmarked(exe, |named| same_file(named, "/proc/self/exe"));
     Ok(exe)
 }
 
@@ -662,12 +681,46 @@ mod tests {
     use super::*;
 
     /// After apt replaced the program, units still running the old file name
-    /// its path, so the new app is still theirs (review of PR #121)
+    /// its path, so the new app is still theirs; a file really named
+    /// "... (deleted)" keeps its name (review of PR #121)
+    #[cfg(unix)]
     #[test]
     fn a_replaced_program_keeps_its_path() {
-        assert_eq!(unmarked("/usr/bin/agent-mcr (deleted)".into()), PathBuf::from("/usr/bin/agent-mcr"));
-        assert_eq!(unmarked("/usr/bin/agent-mcr".into()), PathBuf::from("/usr/bin/agent-mcr"));
-        assert_eq!(unmarked("/opt/a (deleted)/agent-mcr".into()), PathBuf::from("/opt/a (deleted)/agent-mcr"));
+        let gone = |_: &std::path::Path| false;
+        let here = |_: &std::path::Path| true;
+        assert_eq!(unmarked("/usr/bin/agent-mcr (deleted)".into(), gone), PathBuf::from("/usr/bin/agent-mcr"));
+        assert_eq!(unmarked("/usr/bin/agent-mcr (deleted)".into(), here), PathBuf::from("/usr/bin/agent-mcr (deleted)"));
+        assert_eq!(unmarked("/usr/bin/agent-mcr".into(), |_| unreachable!()), PathBuf::from("/usr/bin/agent-mcr"));
+        assert_eq!(unmarked("/opt/a (deleted)/agent-mcr".into(), |_| unreachable!()), PathBuf::from("/opt/a (deleted)/agent-mcr"));
+    }
+
+    /// On Linux itself: a running copy that was deleted reads as its path; a
+    /// running copy really named "agent-mcr (deleted)" reads as that name
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn procfs_tells_a_deleted_program_from_one_named_so() {
+        let dir = std::env::temp_dir().join(format!("mcr-peer-exe-{}", crate::runner::random_id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let plain = dir.join("agent-mcr");
+        let literal = dir.join("agent-mcr (deleted)");
+        let start = |path: &std::path::Path| {
+            std::fs::copy("/bin/sleep", path).unwrap();
+            // A copy just written may be busy (ETXTBSY) while another test thread forks
+            for _ in 0..50 {
+                match std::process::Command::new(path).arg("30").spawn() {
+                    Err(e) if e.raw_os_error() == Some(libc::ETXTBSY) => std::thread::sleep(std::time::Duration::from_millis(20)),
+                    other => return other.unwrap(),
+                }
+            }
+            panic!("{} stayed busy", path.display())
+        };
+        let mut old = start(&plain);
+        let mut named = start(&literal);
+        std::fs::remove_file(&plain).unwrap();
+        let seen = (program(old.id() as i32), program(named.id() as i32));
+        let _ = (old.kill(), named.kill(), old.wait(), named.wait());
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(seen, (Some(plain), Some(literal)));
     }
 
     #[cfg(unix)]
