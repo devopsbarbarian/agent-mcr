@@ -210,10 +210,30 @@ pub fn program(pid: i32) -> Option<PathBuf> {
 
 #[cfg(all(unix, not(target_os = "macos")))]
 pub fn program(pid: i32) -> Option<PathBuf> {
-    let path = std::fs::read_link(format!("/proc/{pid}/exe")).ok()?;
-    // A program replaced on disk while it runs
-    let text = path.to_string_lossy();
-    Some(PathBuf::from(text.strip_suffix(" (deleted)").unwrap_or(&text)))
+    std::fs::read_link(format!("/proc/{pid}/exe")).ok().map(unmarked)
+}
+
+/// A program replaced on disk while it runs (an upgrade by apt) reads on
+/// Linux as "<path> (deleted)": its path without that mark
+#[cfg(any(test, all(unix, not(target_os = "macos"))))]
+fn unmarked(path: PathBuf) -> PathBuf {
+    match path.to_string_lossy().strip_suffix(" (deleted)") {
+        Some(text) => PathBuf::from(text),
+        None => path,
+    }
+}
+
+/// This program's path, read as `program` reads another's. The app, the
+/// runner and the harness service know each other by it (`is_this_program`,
+/// `hello`'s `exe`), so after an upgrade replaced the file, units that still
+/// run the old one must still name the path, as they do on macOS, and not
+/// "<path> (deleted)" (review of PR #121). Use it, never
+/// `std::env::current_exe`, for this program's own path.
+pub fn current_exe() -> std::io::Result<PathBuf> {
+    let exe = std::env::current_exe()?;
+    #[cfg(all(unix, not(target_os = "macos")))]
+    let exe = unmarked(exe);
+    Ok(exe)
 }
 
 #[cfg(windows)]
@@ -368,7 +388,7 @@ mod win {
             if !self.same_user() {
                 return false;
             }
-            match (program_handle(&self.handle), std::env::current_exe()) {
+            match (program_handle(&self.handle), crate::peer::current_exe()) {
                 (Some(theirs), Ok(ours)) => super::real(&theirs) == super::real(&ours),
                 _ => false,
             }
@@ -615,7 +635,7 @@ pub fn is_this_program(stream: &Stream) -> bool {
     if uid != unsafe { libc::getuid() } {
         return false;
     }
-    match (program(pid), std::env::current_exe()) {
+    match (program(pid), crate::peer::current_exe()) {
         (Some(theirs), Ok(ours)) => real(&theirs) == real(&ours),
         _ => false,
     }
@@ -640,6 +660,15 @@ pub fn ancestor_among(pid: i32, roots: &[i32]) -> Ancestry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// After apt replaced the program, units still running the old file name
+    /// its path, so the new app is still theirs (review of PR #121)
+    #[test]
+    fn a_replaced_program_keeps_its_path() {
+        assert_eq!(unmarked("/usr/bin/agent-mcr (deleted)".into()), PathBuf::from("/usr/bin/agent-mcr"));
+        assert_eq!(unmarked("/usr/bin/agent-mcr".into()), PathBuf::from("/usr/bin/agent-mcr"));
+        assert_eq!(unmarked("/opt/a (deleted)/agent-mcr".into()), PathBuf::from("/opt/a (deleted)/agent-mcr"));
+    }
 
     #[cfg(unix)]
     fn stream_pair() -> (Stream, Stream) {
@@ -740,7 +769,7 @@ mod tests {
         assert!(peer.is_this_program());
         let me = std::process::id() as i32;
         assert_eq!(peer.ancestor_among(&[me]), Ancestry::Found(me));
-        assert_eq!(program(me).map(|p| real(&p)), std::env::current_exe().ok().map(|p| real(&p)));
+        assert_eq!(program(me).map(|p| real(&p)), crate::peer::current_exe().ok().map(|p| real(&p)));
         assert_eq!(ancestor_among(me, &[me]), Ancestry::Found(me));
         let up = parent(me).unwrap();
         assert_eq!(ancestor_among(me, &[up]), Ancestry::Found(up));
