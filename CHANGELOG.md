@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+### Linux (preview)
+
+- Each release now also carries a .deb for 64-bit Linux (x86_64), built on Ubuntu 22.04, so it runs there and on later Debian and Ubuntu releases, such as Debian 12. Install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; it does not update itself. The release workflow installs it in a clean Ubuntu 22.04 container and removes it again; the Linux build has not yet been validated on a Linux desktop.
+
 ## Agent MCR 202612.12.1 (2026-12-12)
 
 Agent MCR now numbers releases by calendar date. This is the first build for 12 December 2026. It includes the changes prepared for 0.4.0 and 0.4.1 since the published 0.3.2 preview.
