@@ -687,7 +687,7 @@ impl Indexed {
             offset: 0,
             modified: 0,
             session: Session {
-                live_revision: digest(&format!("{path:?}:{:?}", SystemTime::now())),
+                live_revision: format!("2-{}", digest(&format!("{path:?}:{:?}", SystemTime::now()))),
                 id: stem,
                 provider: provider.into(),
                 origin: if parent.is_some() {
@@ -779,7 +779,15 @@ impl Indexed {
             match kind {
                 "session_meta" => {
                     // Forks embed their parent's metadata later: the FIRST metadata is authoritative.
-                    if self.session.conversation_id.is_none() && self.session.cwd.is_empty() {
+                    if let Some(first) = &self.session.conversation_id {
+                        // Only the fork's own declaration can vouch for a
+                        // different id. A later row cannot grant itself access.
+                        let id = strv(p, "id");
+                        if id.is_empty() || (&id != first && self.session.forked_from.as_ref() != Some(&id)) {
+                            self.session.mixed_ids = true;
+                        }
+                    } else if self.session.cwd.is_empty() {
+                        self.session.mixed_ids |= self.session.event_count > 0;
                         self.session.id = strv(p, "id");
                         self.session.conversation_id = Some(self.session.id.clone());
                         self.session.cwd = strv(p, "cwd");

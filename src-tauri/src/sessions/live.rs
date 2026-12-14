@@ -105,7 +105,8 @@ impl Index {
             checked.push(component);
         }
         let item = self.files.get_mut(&path).ok_or("Missing transcript")?;
-        if item.session.live_revision.is_empty() {
+        // Earlier checkpoints did not validate later Codex metadata.
+        if !item.session.live_revision.starts_with("2-") {
             *item = Indexed::new(&path, provider);
             item.reset = true;
         }
@@ -209,6 +210,49 @@ mod tests {
             before,
             after,
             revision: Some(rev.into()),
+        }
+    }
+
+    #[test]
+    fn codex_accepts_declared_parent_but_never_an_unrelated_transcript() {
+        for parent in [None, Some("parent")] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let path = home.join(".codex/sessions/log.jsonl");
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let meta = |id| json!({"type":"session_meta","payload":{"id":id,"cwd":"/repo"}});
+            let mut first = meta("a");
+            first["payload"]["forked_from_id"] = json!(parent);
+            append(&path, first);
+            if let Some(id) = parent {
+                append(&path, meta(id));
+            }
+            append(
+                &path,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"ours"}}),
+            );
+            let mut i = Index::default();
+            let cache = home.join("index.sqlite");
+            i.open_cache(&cache).unwrap();
+            let read = |i: &mut Index, c| i.live_page(home, "codex", "a", c);
+            let page = read(&mut i, Cursor::default()).unwrap();
+            assert_eq!(page.events[0].text, "ours");
+            append(
+                &path,
+                json!({"type":"compacted","payload":{"message":"hidden"}}),
+            );
+            let next = read(&mut i, cursor(&page.revision, None, Some(1))).unwrap();
+            assert!(!next.has_newer && next.events.is_empty());
+            append(&path, meta("b"));
+            append(
+                &path,
+                json!({"type":"event_msg","payload":{"type":"user_message","message":"other"}}),
+            );
+            assert!(read(&mut i, cursor(&page.revision, None, Some(1))).is_err());
+            drop(i);
+            let mut restored = Index::default();
+            restored.open_cache(&cache).unwrap();
+            assert!(read(&mut restored, Cursor::default()).is_err());
         }
     }
 
