@@ -823,12 +823,12 @@ pub async fn harness_list(state: State<'_, HarnessState>) -> Result<Value, Strin
     blocking(move || read_list(&drafts)).await
 }
 
-pub(crate) fn conversation_sessions() -> Result<Value, String> {
-    service(json!({"op": "sessions"}))
+pub(crate) fn conversation_sessions(id: &str) -> Result<Value, String> {
+    service(json!({"op": "sessions", "conversationFor": id}))
 }
 
 fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
-    let list = conversation_sessions()?;
+    let list = service(json!({"op": "sessions"}))?;
     if let Ok(mut drafts) = drafts.lock() {
         prune(&mut drafts, &list);
     }

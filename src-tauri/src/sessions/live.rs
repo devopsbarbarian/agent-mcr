@@ -32,6 +32,8 @@ struct Preview {
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Fact {
+    #[serde(skip_serializing_if = "String::is_empty")]
+    namespace: String,
     call_id: String,
     turn_id: String,
     explicit_error: Option<bool>,
@@ -48,6 +50,7 @@ impl From<Event> for Preview {
             tool: e.tool,
             truncated: e.truncated,
             fact: e.fact.map(|f| Fact {
+                namespace: f.namespace,
                 call_id: f.call_id,
                 turn_id: f.turn_id,
                 explicit_error: f.explicit_error,
@@ -210,6 +213,68 @@ mod tests {
             before,
             after,
             revision: Some(rev.into()),
+        }
+    }
+
+    #[test]
+    fn activity_previews_keep_provider_inputs_and_results_as_data() {
+        for provider in ["claude", "codex"] {
+            let tmp = tempfile::tempdir().unwrap();
+            let home = tmp.path();
+            let path = home.join(if provider == "claude" {
+                ".claude/projects/project/a.jsonl"
+            } else {
+                ".codex/sessions/log.jsonl"
+            });
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            let hostile = "<img src=file:///secret>\r\x1b[31mfailed";
+            let patch = "*** Begin Patch\n*** Add File: ../file\n+<script>\n*** End Patch";
+            if provider == "claude" {
+                append(
+                    &path,
+                    json!({"sessionId":"a","type":"assistant","message":{"id":"m","content":[
+                        {"type":"tool_use","id":"cmd","name":"Bash","input":{"command":"ls"}},
+                        {"type":"tool_use","id":"edit","name":"Edit","input":{"file_path":"../file","old_string":"a","new_string":"<script>"}}
+                    ]}}),
+                );
+                append(
+                    &path,
+                    json!({"sessionId":"a","type":"user","message":{"content":[
+                        {"type":"tool_result","tool_use_id":"cmd","is_error":true,"content":[{"type":"text","text":hostile}]}
+                    ]}}),
+                );
+            } else {
+                append(
+                    &path,
+                    json!({"type":"session_meta","payload":{"id":"a","cwd":"/repo"}}),
+                );
+                for payload in [
+                    json!({"type":"function_call","call_id":"cmd","name":"exec_command","namespace":"functions","arguments":r#"{"cmd":"ls"}"#}),
+                    json!({"type":"custom_tool_call","call_id":"edit","name":"apply_patch","input":patch}),
+                    json!({"type":"function_call_output","call_id":"cmd","output":hostile}),
+                ] {
+                    append(&path, json!({"type":"response_item","payload":payload}));
+                }
+            }
+            let mut index = Index::default();
+            index.open_cache(&home.join("index.sqlite")).unwrap();
+            let page = index
+                .live_page(home, provider, "a", Cursor::default())
+                .unwrap();
+            let events = &serde_json::to_value(page).unwrap()["events"];
+            assert_eq!(events[0]["fact"]["callId"], "cmd");
+            assert_eq!(events[1]["fact"]["callId"], "edit");
+            assert_eq!(events[2]["fact"]["callId"], "cmd");
+            assert_eq!(events[2]["text"], hostile);
+            if provider == "codex" {
+                assert_eq!(events[0]["fact"]["namespace"], "functions");
+                assert_eq!(events[1]["text"], patch);
+            } else {
+                assert_eq!(events[2]["fact"]["explicitError"], true);
+                let edit: Value =
+                    serde_json::from_str(events[1]["text"].as_str().unwrap()).unwrap();
+                assert_eq!(edit["new_string"], "<script>");
+            }
         }
     }
 

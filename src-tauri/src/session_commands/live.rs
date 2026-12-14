@@ -58,7 +58,7 @@ pub async fn live_conversation(
         let state = app.state::<SessionState>();
         let check = || {
             bound(
-                &crate::harness_commands::conversation_sessions()?,
+                &crate::harness_commands::conversation_sessions(&session_id)?,
                 &session_id,
                 &provider,
                 &id,

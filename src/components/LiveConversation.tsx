@@ -3,6 +3,8 @@ import { parseMarkdown } from '@lambda-house/reader';
 import type { Hosted } from '../utils/harness';
 import { conversationOf, failed, readPage, summary, timeline, type Conversation, type LiveEvent, type Page } from '../utils/liveConversation';
 import '../styles/conversation.css';
+import { ActivityDetail, ActivityHint } from './ActivityDetail';
+import { literal } from '../utils/activity';
 
 // Render the reader's HTML-disabled Markdown in an inert template. No document
 // navigation, remote or local assets, diagram scripts or reader controls.
@@ -40,25 +42,26 @@ function includes(row: Row, seq: number) {
   return row.seq === seq || ('calls' in row && row.calls.some(c => c.event.seq === seq || c.result?.seq === seq));
 }
 
-function Entry({ row, open, toggle }: { row: Row; open: boolean; toggle: () => void }) {
+function Entry({ row, open, toggle, provider, latest }: {
+  provider: Conversation['provider']; row: Row; open: boolean; toggle: () => void; latest: boolean;
+}) {
   if ('kind' in row) return <article data-seq={row.seq} className={row.kind}>
     <strong>{row.kind === 'user' ? 'You' : row.kind === 'assistant' ? 'Assistant' : 'Error'}</strong>
     <Preview event={row}/>
   </article>;
+  const last = row.calls[row.calls.length - 1];
   const failures = row.calls.filter(({ event, result }) => failed(event) || (result && failed(result)));
   return <article data-seq={row.seq}>
-    <button type="button" aria-expanded={open} onClick={toggle}>{open ? '▾' : '▸'} {summary(row)}</button>
+    <button type="button" aria-expanded={open} onClick={toggle}>{open ? '▾' : '▸'} {literal(summary(row))}</button>
+    {latest && !open && !last.result && !failed(last.event) && <ActivityHint provider={provider} event={last.event}/>}
     {failures.map(({ event, result }) => {
       const error = result && failed(result) ? result : event;
-      return <div className="error" key={event.seq}>{event.tool || 'Tool'} failed{error.fact?.exitCode ? ` (exit ${error.fact.exitCode})` : ''}
-        {error.text && <> · {error.text.slice(0, 160)}{error.text.length > 160 || error.truncated ? '… (truncated)' : ''}</>}
+      return <div className="error" key={event.seq}>{literal(event.tool || 'Tool')} failed{error.fact?.exitCode ? ` (exit ${error.fact.exitCode})` : ''}
+        {error.text && <> · {literal(error.text.slice(0, 160))}{error.text.length > 160 || error.truncated ? '… (truncated)' : ''}</>}
       </div>;
     })}
-    {open && row.calls.map(({ event, result }) => <section key={event.seq}>
-      <strong>{event.tool || (event.kind === 'result' ? 'Result' : 'Tool')}</strong>
-      <Preview event={event}/>
-      {result && <><strong>Result</strong><Preview event={result}/></>}
-    </section>)}
+    {open && row.calls.map(({ event, result }) =>
+      <ActivityDetail key={event.seq} provider={provider} event={event} result={result}/>)}
   </article>;
 }
 
@@ -201,7 +204,8 @@ function Feed({ identity, places, unavailable }: {
       }}>
       {!page ? 'Loading conversation…' : !rows.length ? 'No recorded messages yet.' : null}
       {page?.hasOlder && <button type="button" onClick={() => request.current('older')}>Load earlier</button>}
-      {rows.map(row => <Entry key={row.seq} row={row} open={[...expanded].some(seq => includes(row, seq))} toggle={() => {
+      {rows.map(row => <Entry provider={identity.provider} key={row.seq} row={row}
+        latest={!page?.hasNewer && row === rows[rows.length - 1]} open={[...expanded].some(seq => includes(row, seq))} toggle={() => {
         track(false);
         restore.current = anchor(view.current!);
         const next = new Set(expanded);

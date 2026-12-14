@@ -21,7 +21,7 @@ export interface LiveEvent {
   text: string;
   tool: string | null;
   truncated: boolean;
-  fact: { callId: string; turnId: string; explicitError: boolean | null; exitCode: number | null } | null;
+  fact: { namespace?: string; callId: string; turnId: string; explicitError: boolean | null; exitCode: number | null } | null;
 }
 
 export interface Page extends Conversation {
