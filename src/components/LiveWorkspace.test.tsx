@@ -18,7 +18,7 @@ import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -1865,7 +1865,7 @@ describe('Live workspace', () => {
 });
 
 describe('the pane beside the terminal (MCR-176)', () => {
-  beforeEach(() => { localStorage.removeItem('hs-side'); localStorage.removeItem('hs-stats'); localStorage.removeItem('hs-changes-tab'); sidePanes.length = 0; });
+  beforeEach(() => { for (const key of ['hs-side', 'hs-stats', 'hs-changes-tab', 'hs-usage']) localStorage.removeItem(key); sidePanes.length = 0; });
   const toggle = (label: string) => [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].find(b => b.textContent?.includes(label)) as HTMLButtonElement;
 
   it('opens Changes for the session the pane shows, one side pane at a time, and keeps the choice', async () => {
@@ -1878,12 +1878,13 @@ describe('the pane beside the terminal (MCR-176)', () => {
     expect(sidePanes.every(p => p === 'changes:r1:true')).toBe(true);
     expect(toggle('Changes').getAttribute('aria-pressed')).toBe('true');
     expect(localStorage.getItem('hs-side')).toBe('changes');
-    // Usage takes its place: never both
-    await act(async () => toggle('Usage').click());
+    // Profile takes its place: never both
+    await act(async () => toggle('Profile').click());
     expect(host.querySelector('[data-changes]')).toBeNull();
-    expect(host.querySelector('[data-usage]')?.getAttribute('data-usage')).toBe('r1');
-    await act(async () => toggle('Usage').click());
-    expect(host.querySelector('[data-usage], [data-changes]')).toBeNull();
+    expect(host.querySelector('[aria-label="Session profile"] [data-usage]')?.getAttribute('data-usage')).toBe('r1');
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    await act(async () => toggle('Profile').click());
+    expect(host.querySelector('[aria-label="Session profile"], [data-changes]')).toBeNull();
     expect(localStorage.getItem('hs-side')).toBe('');
   });
 
@@ -1919,8 +1920,34 @@ describe('the pane beside the terminal (MCR-176)', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
-    expect(toggle('Usage').getAttribute('aria-pressed')).toBe('true');
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
     expect(toggle('Changes').getAttribute('aria-pressed')).toBe('false');
+    // Moved once: the old key is gone (review P2)
+    expect(localStorage.getItem('hs-stats')).toBeNull();
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+  });
+
+  it('opens Profile with Usage unfolded for a viewer who had the Usage pane open, and keeps the fold (MCR-495)', async () => {
+    localStorage.setItem('hs-side', 'usage');
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
+    const usage = () => host.querySelector<HTMLButtonElement>('[aria-label="Session profile"] button[aria-expanded]')!;
+    expect(usage().getAttribute('aria-expanded')).toBe('true');
+    expect(host.querySelector('[data-usage]')?.getAttribute('data-usage')).toBe('r1');
+    await act(async () => usage().click());
+    expect(usage().getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('[data-usage]')).toBeNull();
+    expect(localStorage.getItem('hs-usage')).toBe('0');
+    // The old value was moved when it was read, so the fold outlives a new start (review P2)
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    await act(async () => root.render(<></>));
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
+    expect(usage().getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('[data-usage]')).toBeNull();
   });
 });
 
@@ -1963,6 +1990,45 @@ describe('panes on the workbench layout', () => {
     expect(shown()).toHaveLength(2);
     // Shown again, it is mounted again (and takes from the keep only what it missed)
     expect(mounts.length).toBe(before + 1);
+  });
+
+  it('presses a side pane\'s button only in the pane that shows it, and a press in the other pane moves it there (MCR-495 review P3)', async () => {
+    localStorage.removeItem('hs-side');
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => row('Shell').click()); await flush();
+    await act(async () => button('Two columns').click()); await flush();
+    expect(shown()).toEqual(['s1', 'r1']);
+    const titles = () => [...host.querySelectorAll<HTMLElement>('.hs-pane-title:not(.hs-pane-title--empty)')];
+    const tool = (pane: number, name: string) => [...titles()[pane].querySelectorAll<HTMLButtonElement>('.hs-pane-tools button')].find(b => b.textContent === name)!;
+    const pressed = (name: string) => titles().map((_, i) => tool(i, name).getAttribute('aria-pressed'));
+    // A press as the mouse makes it: pointerdown (on which the layout focuses that pane), mousedown, then the click
+    const press = async (pane: number, name: string) => {
+      await act(async () => { tool(pane, name).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
+      await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+      await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+      await flush();
+    };
+    const profileBeside = () => titles().map(t => !!t.closest('.hs-pane')?.querySelector('[aria-label="Session profile"]'));
+    await press(0, 'Profile');
+    expect(pressed('Profile')).toEqual(['true', 'false']);
+    expect(profileBeside()).toEqual([true, false]);
+    // The other pane's button opens it there: it does not close it
+    await press(1, 'Profile');
+    expect(pressed('Profile')).toEqual(['false', 'true']);
+    expect(profileBeside()).toEqual([false, true]);
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    // Changes and Memory go the same way; a press on the pressed one closes it
+    await press(0, 'Changes');
+    expect(pressed('Changes')).toEqual(['true', 'false']);
+    expect(pressed('Profile')).toEqual(['false', 'false']);
+    await press(1, 'Changes');
+    expect(pressed('Changes')).toEqual(['false', 'true']);
+    await press(1, 'Changes');
+    expect(pressed('Changes')).toEqual(['false', 'false']);
+    expect(localStorage.getItem('hs-side')).toBe('');
   });
 
   it('opens the session asked about a selection beside the one asked in, only an agent\'s offering it (MCR-125 S1)', async () => {
