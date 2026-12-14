@@ -1,0 +1,42 @@
+.hs-composer {
+  display: grid;
+  gap: 4px;
+  padding: 6px 8px;
+  border-top: 1px solid var(--line);
+  max-height: 40%;
+  overflow: auto;
+  font-size: var(--fs-12);
+  color: var(--text-muted);
+}
+.hs-composer textarea {
+  min-width: 0;
+  resize: vertical;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  background: var(--surface-1);
+  color: var(--text);
+  font: inherit;
+  font-size: var(--fs-14);
+}
+.hs-composer > div { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.hs-composer button {
+  flex: none;
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 5px;
+  color: var(--text);
+  background: var(--surface-1);
+  cursor: pointer;
+}
+.hs-composer button:hover { background: var(--selected); }
+.hs-live-session > .hs-handoff {
+  min-width: 0;
+  padding: 4px 8px;
+  color: var(--warn);
+  border: 0;
+  border-top: 1px solid var(--line);
+  background: var(--canvas);
+  text-align: left;
+  cursor: pointer;
+}

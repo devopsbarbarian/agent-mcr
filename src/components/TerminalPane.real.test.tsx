@@ -232,8 +232,10 @@ it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input 
   textarea.focus();
   await act(async () => term.input('draft', true));
   await click('.hs-view-switch button:nth-child(2)');
-  expect(document.activeElement).not.toBe(textarea);
-  expect(textarea.closest('[inert]')).toBeTruthy();
+  // A pending permission keeps the attached terminal visible, but opening
+  // Conversation must move typing away from its prompt.
+  expect(document.activeElement).toBe(host.querySelector('.hs-composer textarea'));
+  expect(textarea.closest('[inert]')).toBeNull();
   await act(async () => views[0].on.data(bytes('during\r\n')));
   await parsed();
   await click('.hs-handoff');

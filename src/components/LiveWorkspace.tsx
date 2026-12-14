@@ -3,6 +3,7 @@ import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useStat
 import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
+import type { ConversationDrafts } from './ConversationComposer';
 import { LiveSession, type ReadingPlaces } from './LiveConversation';
 import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
@@ -317,6 +318,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // The background processes are not allowed: never asked ('new'), or stopped by the person
   const [gate, setGate] = useState<'new' | 'stopped' | null>(null);
   const [hosted, setHosted] = useState<Hosted[]>([]);
+  const conversationDrafts = useRef<ConversationDrafts>(new Map());
   const readingPlaces = useRef<ReadingPlaces>(new Map());
   useEffect(() => { if (!sessionAccess) readingPlaces.current.clear(); }, [sessionAccess]);
   const metrics = useSessionMetrics(active, hosted, sessionAccess);
@@ -1747,7 +1749,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current}
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
                         {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;

@@ -1,5 +1,6 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
 import { parseMarkdown } from '@lambda-house/reader';
+import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
 import type { Hosted } from '../utils/harness';
 import { conversationOf, failed, readPage, summary, timeline, type Conversation, type LiveEvent, type Page } from '../utils/liveConversation';
 import '../styles/conversation.css';
@@ -80,7 +81,10 @@ function anchor(el: HTMLElement): Anchor | null {
   return null;
 }
 
-function Feed({ identity, places, unavailable }: {
+// Own the read loop for the whole binding, including Terminal review. The
+// visual feed can disappear while a grant or identity check is in flight.
+function ConversationBinding({ identity, places, reading, validated, unavailable }: {
+  reading: boolean; validated: () => void;
   identity: Conversation; places: ReadingPlaces; unavailable: () => void;
 }) {
   const key = JSON.stringify(identity);
@@ -124,6 +128,7 @@ function Feed({ identity, places, unavailable }: {
           older ? current?.events[0]?.seq ?? null : null,
           recent || older ? null : paused ? Math.max(last, probe) : current ? last : (saved?.seq ?? 1) - 1);
         if (!live) return;
+        if (!current) validated();
         if (next.reset || recent) {
           probe = 0;
           track(true);
@@ -168,12 +173,11 @@ function Feed({ identity, places, unavailable }: {
     }
     request.current = load;
     void load(saved ? 'poll' : 'recent');
-    const el = view.current!;
     return () => {
       live = false;
       clearTimeout(timer);
       if (!current) return;
-      const point = !follow.current && (anchor(el) ?? position.current);
+      const point = !follow.current && ((view.current && anchor(view.current)) ?? position.current);
       if (point) {
         places.set(key, { ...point, expanded: [...expandedRef.current], revision: current.revision });
       } else places.delete(key);
@@ -182,7 +186,7 @@ function Feed({ identity, places, unavailable }: {
 
   useLayoutEffect(() => {
     const el = view.current!;
-    if (!page) return;
+    if (!page || !reading) return;
     if (follow.current) el.scrollTop = el.scrollHeight;
     else if (restore.current) {
       const { seq, offset } = restore.current;
@@ -192,9 +196,14 @@ function Feed({ identity, places, unavailable }: {
     }
     position.current = follow.current ? null : anchor(el);
     restore.current = null;
-  }, [page, expanded]);
+  }, [page, expanded, reading]);
 
-  return <div className="hs-feed">
+  useLayoutEffect(() => {
+    if (!reading) restore.current = position.current;
+  }, [reading]);
+
+  if (!reading) return null;
+  return <div className="hs-conversation"><div className="hs-feed">
     <div className="hs-feed-scroll" ref={view} role="region" aria-label="Conversation" tabIndex={0}
       onScroll={e => {
         const el = e.currentTarget;
@@ -216,14 +225,18 @@ function Feed({ identity, places, unavailable }: {
       {page?.hasNewer && <button type="button" onClick={() => request.current('newer')}>Load newer</button>}
     </div>
     {!following && <button type="button" className="hs-latest" onClick={() => request.current('recent')}>Jump to latest ↓</button>}
-  </div>;
+  </div></div>;
 }
 
-export function LiveSession({ session, granted, linked, places, focusTerminal, children }: {
-  session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces;
+export function LiveSession({ session, granted, linked, places, drafts, focusTerminal, children }: {
+  session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
   focusTerminal: () => void; children: (reading: boolean) => ReactNode;
 }) {
-  const identity = conversationOf(session, granted);
+  const localDrafts = useRef<ConversationDrafts>(new Map());
+  const identity = session.exit || session.harness?.state === 'exited' ? null : conversationOf(session, granted);
+  const [reviewing, review] = useState(false);
+  const [verified, verify] = useState(false);
+  const switchButton = useRef<HTMLButtonElement>(null);
   const key = identity && JSON.stringify(identity);
   const terminalHost = useRef<HTMLDivElement>(null);
   const [selected, select] = useState<string | null>(null);
@@ -234,7 +247,19 @@ export function LiveSession({ session, granted, linked, places, focusTerminal, c
     document.addEventListener('visibilitychange', visibility);
     return () => document.removeEventListener('visibilitychange', visibility);
   }, []);
-  const reading = !!identity && selected === key && !linked;
+  const composing = !!identity && !!key && selected === key && !linked;
+  const attention = session.harness?.attention;
+  const prompt = attention?.text || (attention || session.harness?.state === 'waiting' ? 'Check Terminal' : '');
+  // The editor only mounts after validation. A terminal draft or prompt
+  // must reveal Terminal even while that first read is still pending.
+  const needsTerminal = !!prompt || !!session.harness?.draft;
+  const reading = composing && !reviewing && !needsTerminal;
+  useLayoutEffect(() => {
+    if (!composing || hidden) verify(false);
+  }, [composing, hidden]);
+  useLayoutEffect(() => {
+    if (composing && needsTerminal) review(true);
+  }, [composing, needsTerminal]);
   useLayoutEffect(() => {
     if (linked || selected !== key) select(null);
     setError(false);
@@ -243,8 +268,6 @@ export function LiveSession({ session, granted, linked, places, focusTerminal, c
     const focused = document.activeElement;
     if (reading && focused instanceof HTMLElement && terminalHost.current?.contains(focused)) focused.blur();
   }, [reading]);
-  const attention = session.harness?.attention;
-  const prompt = attention?.text || (attention || session.harness?.state === 'waiting' ? 'Check Terminal' : '');
   function terminal() {
     select(null);
     focusTerminal();
@@ -253,19 +276,25 @@ export function LiveSession({ session, granted, linked, places, focusTerminal, c
   return <div className="hs-live-session">
     {identity && <div className="hs-view-switch" role="group" aria-label="Session view">
       <button type="button" aria-pressed={!reading} onClick={terminal}>Terminal</button>
-      <button type="button" aria-pressed={reading} onClick={() => { setError(false); select(key); }}>Conversation</button>
+      <button ref={switchButton} type="button" aria-pressed={reading} onClick={e => {
+        e.currentTarget.focus();
+        setError(false);
+        review(needsTerminal);
+        select(key);
+      }}>Conversation</button>
       {error && <span role="status">Transcript unavailable</span>}
     </div>}
     <div className="hs-live-content">
       <div className="hs-live-terminal" ref={terminalHost} inert={reading}>{children(reading)}</div>
-      {reading && <div className="hs-conversation">
-        {prompt && <button type="button" className="hs-handoff" onClick={terminal} title={prompt}>
-          <strong>{attention?.kind === 'permission' ? 'Permission requested' : 'Needs attention'} · Open Terminal</strong>
-          <span>{prompt}</span>
-        </button>}
-        {!hidden && <Feed key={key} identity={identity} places={places} unavailable={() => { select(null); setError(true); }}/>}
-        <small>Read only · Check Terminal for prompts and live output</small>
-      </div>}
+      {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading}
+        validated={() => verify(true)} unavailable={() => { select(null); setError(true); }}/>}
     </div>
+    {composing && prompt && <button type="button" className="hs-handoff" onClick={terminal} title={prompt}>
+      <strong>{attention?.kind === 'permission' ? 'Permission requested' : 'Needs attention'} · Open Terminal</strong>
+      <span>{prompt}</span>
+    </button>}
+    {composing && !hidden && verified && <ConversationComposer key={key} binding={key} drafts={drafts ?? localDrafts.current}
+      reviewing={!reading} review={() => review(true)} opener={switchButton.current}
+      warning={prompt ? 'Resolve the prompt in Terminal before pasting.' : session.harness?.draft ? 'Terminal already has unsent input.' : ''}/>}
   </div>;
 }
