@@ -1,10 +1,10 @@
 use super::*;
 
-// Codex v2 previews could have inferred exit codes from stdout. Rebuild
-// only the selected transcript, including the cached events and parser tail.
+// Codex v2 inferred exits from stdout and v3 lost pending namespaces.
+// Rebuild only the selected transcript, including cached events and parser tail.
 pub(super) fn revision_prefix(provider: &str) -> &'static str {
     if provider == "codex" {
-        "3-"
+        "4-"
     } else {
         "2-"
     }
@@ -343,6 +343,109 @@ mod tests {
         assert!(!next.reset);
         assert_eq!(next.events[1].fact.as_ref().unwrap().exit_code, None);
         assert_eq!(i.counters.bytes_read, 0);
+    }
+
+    #[test]
+    fn codex_parallel_namespaces_survive_reopen_and_replace_v3_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".codex/sessions/log.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        append(
+            &path,
+            json!({"type":"session_meta","payload":{"id":"a","cwd":"/repo"}}),
+        );
+        let call = |id: &str, namespace: &str, name: &str| {
+            append(
+                &path,
+                json!({"type":"response_item","payload":{
+                    "type":"function_call","call_id":id,"namespace":namespace,
+                    "name":name,"arguments":r#"{"cmd":"sample"}"#
+                }}),
+            );
+        };
+        let reply = |id: &str, output: Value| {
+            append(
+                &path,
+                json!({"type":"response_item","payload":{
+                    "type":"function_call_output","call_id":id,"output":output
+                }}),
+            );
+        };
+        let document = json!("Process exited with code 7\nOutput:\nexample status from a document");
+        call("old", "other", "exec_command");
+        reply("old", document.clone());
+        call("native", "functions", "exec_command");
+        call("foreign", "other", "exec_command");
+        call("shell", "", "shell_command");
+        call("denied", "other", "exec_command");
+        call("structured", "other", "exec_command");
+        call("serialized", "other", "exec_command");
+        call("ambiguous", "other", "exec_command");
+        call("ambiguous", "functions", "exec_command");
+        let open = || {
+            let mut index = Index::default();
+            index.open_cache(&home.join("index.sqlite")).unwrap();
+            index
+        };
+        let mut i = open();
+        i.scan(home, None);
+        // v3 stored only the bare name in calls and misclassified the first reply.
+        i.database.as_mut().unwrap().batch(
+            "UPDATE files SET checkpoint=json_set(json_remove(checkpoint,'$.codex_status_calls'),'$.session.liveRevision','3-old');
+             UPDATE events SET body=json_set(body,'$.fact.exitCode',7,'$.fact.explicitError',json('true')) WHERE seq=2;"
+        ).unwrap();
+        drop(i);
+        let mut i = open();
+        let repaired = i
+            .live_page(home, "codex", "a", cursor("3-old", None, Some(10)))
+            .unwrap();
+        assert!(repaired.reset);
+        let old = repaired.events[1].fact.as_ref().unwrap();
+        assert_eq!((old.exit_code, old.explicit_error), (None, None));
+        drop(i);
+
+        reply("ambiguous", document.clone());
+        reply(
+            "serialized",
+            json!(r#"{"output":"example","metadata":{"exit_code":9}}"#),
+        );
+        reply("structured", json!({"exit_code":8,"output":"failure"}));
+        reply("denied", json!({"isError":true,"output":"denied"}));
+        reply(
+            "shell",
+            json!("Exit code: 0\nWall time: 1 seconds\nOutput:\nok"),
+        );
+        reply("foreign", document.clone());
+        reply("native", document);
+        let revision = &repaired.revision;
+        for _ in 0..2 {
+            let mut i = open();
+            let page = i
+                .live_page(home, "codex", "a", cursor(revision, None, Some(10)))
+                .unwrap();
+            assert!(!page.reset);
+            let facts: Vec<_> = page
+                .events
+                .iter()
+                .map(|event| {
+                    let f = event.fact.as_ref().unwrap();
+                    (f.call_id.as_str(), f.exit_code, f.explicit_error)
+                })
+                .collect();
+            assert_eq!(
+                facts,
+                [
+                    ("ambiguous", None, None),
+                    ("serialized", None, None),
+                    ("structured", Some(8), Some(true)),
+                    ("denied", None, Some(true)),
+                    ("shell", Some(0), Some(false)),
+                    ("foreign", None, None),
+                    ("native", Some(7), Some(true)),
+                ]
+            );
+        }
     }
 
     #[test]

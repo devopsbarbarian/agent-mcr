@@ -640,6 +640,10 @@ struct Indexed {
     /// Tool calls whose result hasn't been seen yet: call id → tool name
     #[serde(default)]
     calls: HashMap<String, String>,
+    /// Pending Codex calls allowed to supply a text status header. Keep the
+    /// existing name map for byte accounting. Old checkpoints grant none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    codex_status_calls: BTreeSet<String>,
     cumulative: Usage,
     has_records: bool,
     /// Codex: the session's token total at the latest `token_count` counted
@@ -711,6 +715,7 @@ impl Indexed {
             },
             records: HashMap::new(),
             calls: HashMap::new(),
+            codex_status_calls: BTreeSet::new(),
             cumulative: Usage::default(),
             has_records: false,
             codex_total: 0,
@@ -915,15 +920,29 @@ impl Indexed {
                             .unwrap_or("")
                             .to_string();
                         let fact = tool_fact(p, &args, &name, self.offset);
-                        self.called(p["call_id"].as_str().unwrap_or(""), &name, &fact);
+                        let call = p["call_id"].as_str().unwrap_or("");
+                        // Codex can repeat a call record. Keep eligibility only
+                        // when every record for the ID names the same builtin.
+                        let builtin = codex_builtin_namespace(p)
+                            && self.calls.get(call).is_none_or(|prior| {
+                                prior == &name && self.codex_status_calls.contains(call)
+                            });
+                        self.called(call, &name, &fact);
+                        if builtin && self.calls.contains_key(call) {
+                            self.codex_status_calls.insert(call.into());
+                        } else {
+                            self.codex_status_calls.remove(call);
+                        }
                         self.session.tool_event(at, "tool", args, Some(name), fact);
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let text = value_text(&p["output"]);
                         let call = p["call_id"].as_str().unwrap_or("");
                         let mut fact = tool_fact(p, &text, "", self.offset);
-                        fact.exit_code =
-                            recorded_exit(&p["output"], self.calls.get(call).map(String::as_str));
+                        let builtin =
+                            self.codex_status_calls.remove(call) && codex_builtin_namespace(p);
+                        let tool = self.calls.get(call).filter(|_| builtin).map(String::as_str);
+                        fact.exit_code = recorded_exit(&p["output"], tool);
                         self.returned(call, text.len());
                         fact.explicit_error = p["output"]["isError"]
                             .as_bool()
@@ -1229,6 +1248,7 @@ impl Indexed {
         self.session.pending_events = Vec::new();
         self.records = HashMap::new();
         self.calls = HashMap::new();
+        self.codex_status_calls.clear();
         self.parked = true;
     }
 
@@ -1380,6 +1400,13 @@ impl Indexed {
         Ok(self.offset - initial_offset)
     }
 }
+fn codex_builtin_namespace(row: &Value) -> bool {
+    match row.get("namespace") {
+        None | Some(Value::Null) => true,
+        Some(ns) => matches!(ns.as_str(), Some("" | "functions")),
+    }
+}
+
 // A Codex command reply can be an object, a serialized shell envelope,
 // or a status header followed by stdout. Never search the body for status:
 // a running command can print even an exact copy of the provider's header.
@@ -1701,7 +1728,7 @@ impl Index {
         // Project out the large parts in SQLite so fetching the rows also
         // avoids a temporary copy of all event tails and parser maps.
         for row in db.rows(
-            "SELECT path,json_remove(checkpoint,'$.session.events','$.records','$.calls') FROM files",
+            "SELECT path,json_remove(checkpoint,'$.session.events','$.records','$.calls','$.codex_status_calls') FROM files",
             &[],
         )? {
             let mut indexed: Indexed =
