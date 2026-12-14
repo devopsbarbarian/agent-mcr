@@ -153,6 +153,8 @@ pub struct Access {
     agent_workspace: bool,
     #[serde(default)]
     session_workspace: bool,
+    #[serde(skip)]
+    session_epoch: u64,
     #[serde(default)]
     session_memories: bool,
     /// Folders agent sessions work in, as the harness and the session index
@@ -1467,6 +1469,7 @@ fn main() {
             session_commands::session_details,
             session_commands::session_stats,
             session_commands::session_events,
+            session_commands::live::live_conversation,
             session_commands::session_memory_access,
             session_commands::enable_session_memories,
             session_commands::session_memories,

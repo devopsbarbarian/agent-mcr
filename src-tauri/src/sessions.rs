@@ -96,6 +96,8 @@ impl Usage {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
+    #[serde(default)]
+    pub truncated: bool,
     pub seq: u64,
     pub at: String,
     pub kind: String,
@@ -439,6 +441,14 @@ impl Context {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    // Kept with parser state, omitted from summaries. A legacy checkpoint
+    // upgrades on first Live use without reindexing all other history.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    live_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mixed_ids: bool,
     pub id: String,
     pub provider: String,
     pub parent_id: Option<String>,
@@ -476,6 +486,9 @@ pub struct Session {
 impl Session {
     fn summary(&self) -> Self {
         Self {
+            live_revision: String::new(),
+            conversation_id: None,
+            mixed_ids: false,
             id: self.id.clone(),
             provider: self.provider.clone(),
             parent_id: self.parent_id.clone(),
@@ -540,6 +553,7 @@ impl Session {
             seq: self.event_count,
             at: at.into(),
             kind: kind.into(),
+            truncated: text.chars().nth(12000).is_some(),
             text: text.chars().take(12000).collect(),
             tool,
             fact: None,
@@ -597,6 +611,7 @@ impl Session {
             seq: self.event_count,
             at: at.into(),
             kind: kind.into(),
+            truncated: text.chars().nth(12000).is_some(),
             text: text.chars().take(12000).collect(),
             tool: tool.clone(),
             fact: Some(fact),
@@ -672,6 +687,7 @@ impl Indexed {
             offset: 0,
             modified: 0,
             session: Session {
+                live_revision: digest(&format!("{path:?}:{:?}", SystemTime::now())),
                 id: stem,
                 provider: provider.into(),
                 origin: if parent.is_some() {
@@ -763,8 +779,9 @@ impl Indexed {
             match kind {
                 "session_meta" => {
                     // Forks embed their parent's metadata later: the FIRST metadata is authoritative.
-                    if self.session.cwd.is_empty() {
+                    if self.session.conversation_id.is_none() && self.session.cwd.is_empty() {
                         self.session.id = strv(p, "id");
+                        self.session.conversation_id = Some(self.session.id.clone());
                         self.session.cwd = strv(p, "cwd");
                         self.session.name = strv(p, "agent_path");
                         self.session.parent_id = p["parent_thread_id"]
@@ -914,6 +931,9 @@ impl Indexed {
             }
             if self.session.parent_id.is_none() {
                 if let Some(id) = r["sessionId"].as_str() {
+                    if self.session.conversation_id.get_or_insert_with(|| id.into()) != id {
+                        self.session.mixed_ids = true;
+                    }
                     self.session.id = id.into();
                 }
             }
@@ -1198,6 +1218,16 @@ impl Indexed {
         self.records = HashMap::new();
         self.calls = HashMap::new();
         self.parked = true;
+    }
+
+    /// Both a discovery scan and a Live poll must checkpoint a reset
+    /// even when the replacement has the same size and timestamp.
+    fn refresh(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
+        let state = |i: &Self| (i.offset, i.modified, i.observed_size, i.caught_up);
+        let old = state(self);
+        let result = self.read(path, db, counted);
+        self.dirty |= self.reset || state(self) != old;
+        result
     }
 
     /// `counted` gets the metadata calls made, the file opened and the
@@ -1585,6 +1615,9 @@ fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<Stri
         }
     }
 }
+pub mod live {
+    include!("sessions/live.rs");
+}
 impl Index {
     pub fn open_cache(&mut self, path: &Path) -> Result<(), String> {
         if self.database.is_some() {
@@ -1865,13 +1898,7 @@ impl Index {
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
             if began.elapsed() < std::time::Duration::from_millis(750) {
-                let old = (
-                    item.offset,
-                    item.modified,
-                    item.observed_size,
-                    item.caught_up,
-                );
-                match item.read(&path, self.database.as_mut(), &mut self.counters) {
+                match item.refresh(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -1880,16 +1907,6 @@ impl Index {
                     if *hooked == path {
                         hook();
                     }
-                }
-                let changed =
-                    old != (
-                        item.offset,
-                        item.modified,
-                        item.observed_size,
-                        item.caught_up,
-                    ) || item.reset;
-                if changed {
-                    item.dirty = true;
                 }
                 if item.dirty {
                     match self.checkpoint(&path) {
@@ -3356,6 +3373,9 @@ mod tests {
         reading.read(&path, None, &mut ScanCounters::default()).unwrap();
         let mut old = serde_json::to_value(&reading).unwrap();
         old["session"]["events"] = json!([]);
+        for field in ["conversationId", "mixedIds", "liveRevision"] {
+            old["session"].as_object_mut().unwrap().remove(field);
+        }
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
         {
             let mut db = Database::open(&cache, false, false).unwrap();

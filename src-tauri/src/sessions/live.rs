@@ -1,0 +1,397 @@
+use super::*;
+
+#[derive(Default)]
+pub struct Cursor {
+    pub before: Option<u64>,
+    pub after: Option<u64>,
+    pub revision: Option<String>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Page {
+    revision: String,
+    reset: bool,
+    has_older: bool,
+    has_newer: bool,
+    events: Vec<Preview>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Preview {
+    seq: u64,
+    at: String,
+    kind: String,
+    text: String,
+    tool: Option<String>,
+    truncated: bool,
+    fact: Option<Fact>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Fact {
+    call_id: String,
+    turn_id: String,
+    explicit_error: Option<bool>,
+    exit_code: Option<i64>,
+}
+
+impl From<Event> for Preview {
+    fn from(e: Event) -> Self {
+        Self {
+            seq: e.seq,
+            at: e.at,
+            kind: e.kind,
+            text: e.text,
+            tool: e.tool,
+            truncated: e.truncated,
+            fact: e.fact.map(|f| Fact {
+                call_id: f.call_id,
+                turn_id: f.turn_id,
+                explicit_error: f.explicit_error,
+                exit_code: f.exit_code,
+            }),
+        }
+    }
+}
+
+impl Index {
+    fn unique_source(&self, provider: &str, id: &str) -> Result<Option<PathBuf>, String> {
+        let mut matches = self
+            .files
+            .iter()
+            .filter(|(_, i)| i.session.provider == provider && i.session.id == id);
+        let path = matches.next().map(|(p, _)| p.clone());
+        if matches.next().is_some() {
+            return Err("Ambiguous conversation".into());
+        }
+        Ok(path)
+    }
+
+    pub fn live_page(
+        &mut self,
+        home: &Path,
+        provider: &str,
+        id: &str,
+        cursor: Cursor,
+    ) -> Result<Page, String> {
+        if cursor.before.is_some() && cursor.after.is_some() {
+            return Err("Choose one paging direction".into());
+        }
+        let root = home.join(match provider {
+            "claude" => ".claude/projects",
+            "codex" => ".codex/sessions",
+            _ => return Err("Unsupported provider".into()),
+        });
+        if self.unique_source(provider, id)?.is_none() {
+            self.scan_where(home, None, |_| false);
+        }
+        let path = self
+            .unique_source(provider, id)?
+            .ok_or("Conversation unavailable")?;
+        // A parked path may outlive a folder replaced with a symlink.
+        let relative = path
+            .strip_prefix(&root)
+            .map_err(|_| "Outside transcript root")?;
+        let mut checked = root;
+        for component in relative.components() {
+            if !matches!(component, std::path::Component::Normal(_))
+                || !fs::symlink_metadata(&checked).is_ok_and(|m| m.is_dir())
+            {
+                return Err("Transcript directory unavailable".into());
+            }
+            checked.push(component);
+        }
+        let item = self.files.get_mut(&path).ok_or("Missing transcript")?;
+        if item.session.live_revision.is_empty() {
+            *item = Indexed::new(&path, provider);
+            item.reset = true;
+        }
+        self.counters.bytes_read +=
+            item.refresh(&path, self.database.as_mut(), &mut self.counters)?;
+        if item.dirty {
+            self.checkpoint(&path)?;
+            self.counters.checkpoints += 1;
+        }
+        let item = &self.files[&path];
+        if item.session.mixed_ids
+            || item.session.id != id
+            || item.session.conversation_id.as_deref() != Some(id)
+            || item.session.origin == "subagent"
+        {
+            return Err("Unverified conversation".into());
+        }
+        let pending = !item.caught_up;
+        let revision = item.session.live_revision.clone();
+        let reset = cursor.revision.as_ref() != Some(&revision);
+        let forward = !reset && cursor.after.is_some();
+        let (op, order, bound) = if forward {
+            (">", "ASC", cursor.after.unwrap_or_default())
+        } else {
+            (
+                "<",
+                "DESC",
+                if reset { None } else { cursor.before }.unwrap_or(i64::MAX as u64),
+            )
+        };
+        let db = self.database.as_mut().ok_or("Missing index")?;
+        let key = path.to_string_lossy();
+        // Memory and compaction summaries occupy sequence numbers too.
+        let query = |op: &str, order: &str, limit: usize, column: &str| {
+            format!(
+                "SELECT {column} FROM events WHERE path=?1 AND seq{op}?2
+                 AND json_extract(body,'$.kind') IN ('user','assistant','tool','result','error')
+                 ORDER BY seq {order} LIMIT {limit}"
+            )
+        };
+        let mut rows = db.rows(&query(op, order, 51, "body"), &[&key, &bound.to_string()])?;
+        let more = rows.len() > 50;
+        rows.truncate(50);
+        if !forward {
+            rows.reverse();
+        }
+        let events = rows
+            .into_iter()
+            .map(|r| serde_json::from_str::<Event>(&r[0]).map(Preview::from))
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?;
+        let (reverse_op, reverse_order, edge) = if forward {
+            (
+                "<",
+                "DESC",
+                events.first().map_or(bound.saturating_add(1), |e| e.seq),
+            )
+        } else {
+            (
+                ">",
+                "ASC",
+                events.last().map_or(bound.saturating_sub(1), |e| e.seq),
+            )
+        };
+        let other = !db
+            .rows(
+                &query(reverse_op, reverse_order, 1, "seq"),
+                &[&key, &edge.to_string()],
+            )?
+            .is_empty();
+        Ok(Page {
+            revision,
+            reset,
+            events,
+            has_older: if forward { other } else { more },
+            has_newer: pending || if forward { more } else { other },
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::io::Write;
+
+    fn append(path: &Path, row: Value) {
+        writeln!(
+            fs::OpenOptions::new()
+                .append(true)
+                .create(true)
+                .open(path)
+                .unwrap(),
+            "{row}"
+        )
+        .unwrap();
+    }
+
+    fn cursor(rev: &str, before: Option<u64>, after: Option<u64>) -> Cursor {
+        Cursor {
+            before,
+            after,
+            revision: Some(rev.into()),
+        }
+    }
+
+    #[test]
+    fn legacy_checkpoint_upgrades_only_once_and_counts_unicode_scalars() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".claude/projects/p/a.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        for n in [11999, 12000, 12001] {
+            append(
+                &path,
+                json!({"sessionId":"a","type":"assistant","message":{"content":"界".repeat(n)}}),
+            );
+        }
+        append(
+            &path,
+            json!({"sessionId":"a","type":"assistant","message":{"id":"m","content":[
+                {"type":"tool_use","id":"c","name":"Read","input":{}}
+            ]}}),
+        );
+        append(
+            &path,
+            json!({"sessionId":"a","type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"c","is_error":true,"content":"failed"}
+            ]}}),
+        );
+        let mut i = Index::default();
+        i.open_cache(&home.join("index.sqlite")).unwrap();
+        i.scan(home, None);
+        i.files
+            .get_mut(&path)
+            .unwrap()
+            .session
+            .live_revision
+            .clear();
+        let page = i.live_page(home, "claude", "a", Cursor::default()).unwrap();
+        assert_eq!(page.events.len(), 5);
+        for (e, n) in page.events.iter().zip([11999, 12000, 12001]) {
+            assert_eq!(e.truncated, n > 12000);
+            assert_eq!(e.text.chars().count(), n.min(12000));
+        }
+        assert_eq!(page.events[3].fact.as_ref().unwrap().turn_id, "m");
+        let failure = page.events[4].fact.as_ref().unwrap();
+        assert_eq!(failure.call_id, "c");
+        assert_eq!(failure.explicit_error, Some(true));
+        let again = i
+            .live_page(home, "claude", "a", cursor(&page.revision, None, Some(5)))
+            .unwrap();
+        assert!(!again.reset && again.events.is_empty());
+    }
+
+    #[test]
+    fn claude_pages_follow_only_the_selected_file_and_reset_on_replacement() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".claude/projects/project/a.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let user =
+            |n: u64| json!({"type":"user","sessionId":"a","message":{"content":format!("u{n}")}});
+        for n in 1..=101 {
+            append(&path, user(n));
+        }
+        let cache = home.join("index.sqlite");
+        let read = |i: &mut Index, c| i.live_page(home, "claude", "a", c).unwrap();
+        let mut i = Index::default();
+        i.open_cache(&cache).unwrap();
+        let page = read(&mut i, Cursor::default());
+        let rev = page.revision;
+        assert!(page.reset && page.has_older && !page.has_newer);
+        assert_eq!((page.events.len(), page.events[0].seq), (50, 52));
+        drop(i);
+        let mut i = Index::default();
+        i.open_cache(&cache).unwrap();
+        let older = read(&mut i, cursor(&rev, Some(52), None));
+        assert!(older.has_older && older.has_newer && !older.reset);
+        assert_eq!((older.events[0].seq, older.events[49].seq), (2, 51));
+        let oldest = read(&mut i, cursor(&rev, Some(2), None));
+        assert_eq!(oldest.events.len(), 1);
+        assert!(!oldest.has_older);
+        assert!(i
+            .live_page(home, "claude", "a", cursor(&rev, Some(1), Some(2)))
+            .is_err());
+        let mut file = fs::OpenOptions::new().append(true).open(&path).unwrap();
+        write!(file, "{}", user(102)).unwrap();
+        assert!(read(&mut i, cursor(&rev, None, Some(101)))
+            .events
+            .is_empty());
+        writeln!(file).unwrap();
+        for n in 103..=402 {
+            append(&path, user(n));
+        }
+        let mut last = 101;
+        loop {
+            let page = read(&mut i, cursor(&rev, None, Some(last)));
+            assert!(!page.reset);
+            for e in page.events {
+                last += 1;
+                assert_eq!(e.seq, last);
+            }
+            if !page.has_newer {
+                break;
+            }
+        }
+        assert_eq!(last, 402);
+        let reloads = i.counters.reloads;
+        assert!(read(&mut i, cursor(&rev, None, Some(last)))
+            .events
+            .is_empty());
+        assert_eq!((i.counters.reloads, i.counters.walks), (reloads, 0));
+        drop(file);
+        fs::write(&path, format!("{}\n", user(999))).unwrap();
+        let fresh = read(&mut i, cursor(&rev, None, Some(last)));
+        assert!(fresh.reset && !fresh.has_older);
+        assert_eq!(fresh.events[0].text, "u999");
+        fs::write(&path, format!("{}\n", user(888))).unwrap();
+        let next = read(&mut i, cursor(&fresh.revision, None, Some(1)));
+        assert!(next.reset);
+        assert_eq!(next.events[0].text, "u888");
+        append(
+            &path,
+            json!({"type":"user","sessionId":"b","message":{"content":"other"}}),
+        );
+        assert!(i.live_page(home, "claude", "a", Cursor::default()).is_err());
+        assert!(i.live_page(home, "claude", "b", Cursor::default()).is_err());
+    }
+
+    #[test]
+    fn codex_parallel_calls_and_errors_are_scoped_by_provider_and_unique_source() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".codex/sessions/log.jsonl");
+        let other = home.join(".claude/projects/p/a.jsonl");
+        for p in [&path, &other] {
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+        }
+        append(
+            &other,
+            json!({"type":"user","sessionId":"a","message":{"content":"unrelated"}}),
+        );
+        append(
+            &path,
+            json!({"type":"session_meta","payload":{"id":"a","cwd":"/repo"}}),
+        );
+        let mut i = Index::default();
+        i.open_cache(&home.join("index.sqlite")).unwrap();
+        let read = |i: &mut Index, c| i.live_page(home, "codex", "a", c);
+        let empty = read(&mut i, Cursor::default()).unwrap();
+        assert!(empty.events.is_empty());
+        append(
+            &path,
+            json!({"type":"event_msg","payload":{"type":"task_started","turn_id":"turn"}}),
+        );
+        for call in ["x", "y"] {
+            append(
+                &path,
+                json!({"type":"response_item","payload":{"type":"function_call","call_id":call,"name":"exec_command","arguments":"{}"}}),
+            );
+        }
+        for (call, code) in [("y", 1), ("x", 0)] {
+            append(
+                &path,
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":call,"output":format!("Process exited with code {code}\n{}","界".repeat(12001))}}),
+            );
+        }
+        append(
+            &path,
+            json!({"type":"event_msg","payload":{"type":"error","message":"failed"}}),
+        );
+        let page = read(&mut i, cursor(&empty.revision, None, Some(0))).unwrap();
+        assert_eq!(page.events.len(), 5);
+        let wire = serde_json::to_value(page).unwrap();
+        let events = &wire["events"];
+        assert_eq!(events[0]["fact"]["turnId"], "turn");
+        assert_eq!(
+            events[2]["fact"],
+            json!({"callId":"y","turnId":"turn","explicitError":true,"exitCode":1})
+        );
+        assert_eq!(events[2]["truncated"], true);
+        assert_eq!(events[3]["fact"]["explicitError"], false);
+        assert_eq!(events[4]["kind"], "error");
+        fs::copy(&path, path.with_file_name("duplicate.jsonl")).unwrap();
+        i.scan(home, None);
+        assert!(read(&mut i, Cursor::default()).is_err());
+    }
+}
