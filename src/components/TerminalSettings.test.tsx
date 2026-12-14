@@ -1,0 +1,83 @@
+// @vitest-environment happy-dom
+import { act } from 'react';
+import { createRoot, type Root } from 'react-dom/client';
+import { afterEach, beforeEach, expect, it, vi } from 'vitest';
+import TerminalSettings from './TerminalSettings';
+import { DEFAULT_TERMINAL_FONT, useTerminalFont } from '../utils/terminalFont';
+
+let root: Root; let host: HTMLDivElement;
+const field = (label: string) => host.querySelector(`[aria-label="${label}"]`) as HTMLInputElement;
+const type = async (el: HTMLInputElement, value: string) => {
+  await act(async () => {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')!.set!.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  });
+};
+const enter = async (el: HTMLInputElement) => { await act(async () => { el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true })); }); };
+const leave = async (el: HTMLInputElement) => { await act(async () => { el.dispatchEvent(new FocusEvent('focusout', { bubbles: true })); }); };
+const font = () => ({ family: useTerminalFont.getState().family, size: useTerminalFont.getState().size });
+const reset = () => [...host.querySelectorAll('button')].find(b => b.textContent === 'Reset') as HTMLButtonElement;
+
+beforeEach(async () => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  useTerminalFont.getState().reset();
+  host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
+  await act(async () => root.render(<TerminalSettings/>));
+});
+afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); });
+
+it('takes a typed family on Enter or when the field is left, not while it is typed', async () => {
+  await type(field('Terminal font'), 'Fira');
+  expect(font().family).toBe('');
+  await type(field('Terminal font'), 'Fira Code');
+  await enter(field('Terminal font'));
+  expect(font().family).toBe('Fira Code');
+  await type(field('Terminal font'), ' Hack, serif ');
+  await leave(field('Terminal font'));
+  expect(font().family).toBe('Hack serif');
+  expect(field('Terminal font').value).toBe('Hack serif');
+});
+
+it('takes a family picked from the list at once', async () => {
+  await type(field('Terminal font'), 'Menlo');
+  expect(font().family).toBe('Menlo');
+});
+
+it('takes a size in range as it is typed, and puts one out of range inside it when the field is left', async () => {
+  await type(field('Terminal font size'), '1');
+  expect(font().size).toBe(DEFAULT_TERMINAL_FONT.size);
+  await type(field('Terminal font size'), '15');
+  expect(font().size).toBe(15);
+  await type(field('Terminal font size'), '99');
+  expect(font().size).toBe(15);
+  await leave(field('Terminal font size'));
+  expect(font().size).toBe(32);
+  expect(field('Terminal font size').value).toBe('32');
+  await type(field('Terminal font size'), '');
+  await enter(field('Terminal font size'));
+  expect(field('Terminal font size').value).toBe('32');
+});
+
+it('shows the preview in the chosen font, and Reset brings back the default', async () => {
+  expect(reset().disabled).toBe(true);
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Fira Code', size: 18 }));
+  const preview = host.querySelector('[aria-label="Terminal font preview"]') as HTMLElement;
+  expect(preview.style.fontFamily).toContain('Fira Code');
+  expect(preview.style.fontSize).toBe('18px');
+  await act(async () => reset().click());
+  expect(font()).toEqual(DEFAULT_TERMINAL_FONT);
+  expect(field('Terminal font').value).toBe('');
+  expect(field('Terminal font size').value).toBe(String(DEFAULT_TERMINAL_FONT.size));
+});
+
+it('says when the chosen family cannot be drawn here, and nothing when it cannot tell', async () => {
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Nope Mono' }));
+  expect(host.querySelector('[role="status"]')).toBeNull();
+  // No family is installed: text is as wide as the generic family that ends its list
+  const widths: Record<string, number> = { monospace: 600, serif: 520, 'sans-serif': 540 };
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    return { width: widths[this.style.fontFamily.split(',').pop()!.trim()] ?? 0 } as DOMRect;
+  });
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Nope Sans' }));
+  expect(host.querySelector('[role="status"]')?.textContent).toContain('"Nope Sans" is not installed');
+});

@@ -1,0 +1,86 @@
+import { useEffect, useMemo, useState } from 'react';
+import { Button, SettingRow } from '@lambda-house/ui';
+import { SettingsSection } from '@lambda-house/workbench';
+import { DEFAULT_TERMINAL_FONT, SUGGESTED_FONTS, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, terminalFontFamily, useTerminalFont } from '../utils/terminalFont';
+
+const PREVIEW = ['$ git log --oneline -3', '0O 1lI {}[]() -> => != <= _gjpqy', '│ ╭──╮ ✓ ✗ … ⏺'];
+
+/** Settings → Terminal: the font and size every hosted terminal draws in. */
+export default function TerminalSettings() {
+  const family = useTerminalFont((s) => s.family);
+  const size = useTerminalFont((s) => s.size);
+  const setFont = useTerminalFont((s) => s.setFont);
+  const reset = useTerminalFont((s) => s.reset);
+  // Typed text is a draft until Enter, leaving the field, or a pick from the list:
+  // a half-typed name would make every terminal measure its cells again
+  const [familyDraft, setFamilyDraft] = useState(family);
+  const [sizeDraft, setSizeDraft] = useState(String(size));
+  useEffect(() => { setFamilyDraft(family); }, [family]);
+  useEffect(() => { setSizeDraft(String(size)); }, [size]);
+  const suggestions = useMemo(() => SUGGESTED_FONTS.filter((name) => fontAvailable(name) !== false), []);
+  const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
+
+  const commitFamily = (value = familyDraft) => {
+    setFont({ family: value });
+    setFamilyDraft(cleanFamily(value));
+  };
+  const editSize = (value: string) => {
+    setSizeDraft(value);
+    const n = Number(value);
+    // Only a size in range is taken while typing: "1" on the way to "14" is not 8 for a moment
+    if (value.trim() && Number.isInteger(n) && n >= TERMINAL_FONT_SIZE.min && n <= TERMINAL_FONT_SIZE.max) setFont({ size: n });
+  };
+  const commitSize = () => {
+    const n = cleanSize(sizeDraft.trim() ? sizeDraft : size);
+    setFont({ size: n });
+    setSizeDraft(String(n));
+  };
+  const changed = family !== DEFAULT_TERMINAL_FONT.family || size !== DEFAULT_TERMINAL_FONT.size;
+
+  return (
+    <SettingsSection title="Terminal" description="How hosted terminals draw their text. Open terminals change at once.">
+      <div className="settings-card">
+        <SettingRow
+          label="Font"
+          description={<>
+            The name of a monospaced font installed on this computer. Empty for the default: SF Mono where it is installed, otherwise Menlo.
+            {missing && <><br/><span role="status" className="hs-local-error">{`"${family}" is not installed, or this window cannot draw it: terminals use the default.`}</span></>}
+          </>}
+          control={<>
+            <input
+              type="text" className="hs-local-field" aria-label="Terminal font" list="hs-terminal-fonts" placeholder="Default" spellCheck={false} maxLength={64}
+              value={familyDraft}
+              onChange={(e) => {
+                setFamilyDraft(e.target.value);
+                if (suggestions.includes(e.target.value)) commitFamily(e.target.value);
+              }}
+              onBlur={() => commitFamily()}
+              onKeyDown={(e) => { if (e.key === 'Enter') commitFamily(); }}
+            />
+            <datalist id="hs-terminal-fonts">{suggestions.map((name) => <option key={name} value={name}/>)}</datalist>
+          </>}
+        />
+        <SettingRow
+          label="Size"
+          description={`In pixels, ${TERMINAL_FONT_SIZE.min} to ${TERMINAL_FONT_SIZE.max}. The default is ${DEFAULT_TERMINAL_FONT.size}.`}
+          control={<input
+            type="number" className="hs-local-field hs-font-size" aria-label="Terminal font size"
+            min={TERMINAL_FONT_SIZE.min} max={TERMINAL_FONT_SIZE.max} step={1}
+            value={sizeDraft}
+            onChange={(e) => editSize(e.target.value)}
+            onBlur={commitSize}
+            onKeyDown={(e) => { if (e.key === 'Enter') commitSize(); }}
+          />}
+        />
+        <div className="hs-font-preview" aria-label="Terminal font preview" style={{ fontFamily: terminalFontFamily(family), fontSize: size }}>
+          {PREVIEW.map((line) => <div key={line}>{line}</div>)}
+        </div>
+        <SettingRow
+          label="Default font"
+          description={`${DEFAULT_TERMINAL_FONT.size} pixels in SF Mono where it is installed, otherwise Menlo.`}
+          control={<Button size="sm" disabled={!changed} onClick={reset}>Reset</Button>}
+        />
+      </div>
+    </SettingsSection>
+  );
+}
