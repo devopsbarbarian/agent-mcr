@@ -4,7 +4,7 @@ name: Release
 # installer (MCR-278) and the Linux .deb and, once the owner approves it in the GitHub
 # environment `release`, signs the macOS app with the Developer ID, has Apple
 # notarize it (MCR-9), publishes its disk image, the installer and the .deb
-# as one GitHub pre-release and updates the cask in lambda-house/homebrew-tap
+# as one GitHub release, marked latest, and updates the cask in lambda-house/homebrew-tap
 # (MCR-251; design in Jira MCR-251 comments 17701, 17705 and 17707, review
 # 17714). Nothing here runs on a branch push or a pull request.
 #
@@ -505,7 +505,7 @@ jobs:
             out/Agent-MCR_*_amd64.deb
             out/SHA256SUMS
 
-      - name: Publish the pre-release
+      - name: Publish the release
         if: steps.release.outputs.published != 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -552,8 +552,10 @@ jobs:
 
           \`SHA256SUMS\` lists every file's checksum (on Linux, \`sha256sum --check --ignore-missing SHA256SUMS\` checks the ones you downloaded; on Windows, \`Get-FileHash Agent-MCR_${version}_x64-setup.exe\` in PowerShell shows the installer's), and \`gh attestation verify <file> --repo lambda-house/agent-mcr --signer-workflow lambda-house/agent-mcr/.github/workflows/release.yml\` checks that this repository's release workflow built it. What changed is in [CHANGELOG.md](https://github.com/lambda-house/agent-mcr/blob/v${version}/CHANGELOG.md).
           EOF
-          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease \
-            --title "Agent MCR $version (preview)" --notes-file notes.md
+          # A full release, marked latest, from 202612.13.1 on (owner, 14 Dec
+          # 2026); the earlier ones were pre-releases titled "(preview)"
+          gh release create "$TAG" out/* --repo "$GITHUB_REPOSITORY" --verify-tag --latest \
+            --title "Agent MCR $version" --notes-file notes.md
 
       - name: Update Casks/agent-mcr.rb in lambda-house/homebrew-tap
         env:
