@@ -7,6 +7,7 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import type { Terminal as Headless } from '@xterm/headless';
 import LiveWorkspace from './LiveWorkspace';
+import * as conversation from '../utils/liveConversation';
 import TerminalPane, { keep } from './TerminalPane';
 import { harnessApi, type Hosted } from '../utils/harness';
 import { MAX_KEPT } from '../utils/terminalKeep';
@@ -201,6 +202,48 @@ it('keeps the selected terminal focused when a different pane mounts', async () 
   await frame();
   expect(host.querySelectorAll('textarea')).toHaveLength(2);
   expect(document.activeElement).toBe(selected);
+});
+
+it.each(['claude', 'codex'] as const)('keeps the %s terminal attached and input intact through Conversation and prompt handoff', async provider => {
+  const session: Hosted = { id: 'reading', pid: 7, argv: [], cwd: '/work/repo', started: 1, cols: 80, rows: 24,
+    title: 'Reading', exit: null, meta: { profile: provider },
+    harness: { profile: provider, name: '', state: 'waiting', since: 1, precise: true, agentSession: 'chat',
+      attention: { kind: 'permission', text: 'Allow?', since: 1 }, lastMessage: null } };
+  vi.mocked(harnessApi.status).mockResolvedValue({ runner: { protocol: 1, pid: 8, version: 'test', exe: '/x' }, profiles: [], home: '/work' });
+  vi.mocked(harnessApi.listSince).mockResolvedValue({ stamp: 'reading', sessions: [session] });
+  vi.mocked(harnessApi.resumable).mockResolvedValue([]);
+  vi.mocked(harnessApi.detach).mockClear();
+  vi.spyOn(conversation, 'readPage').mockResolvedValue({ sessionId: 'reading', provider, id: 'chat', revision: 'r',
+    reset: true, events: [], hasNewer: false, hasOlder: false });
+  vi.stubGlobal('IntersectionObserver', class {
+    constructor(private callback: (entries: Partial<IntersectionObserverEntry>[]) => void) {}
+    observe() { this.callback([{ isIntersecting: true, intersectionRect: new DOMRect(0, 0, 640, 400) }]); }
+    unobserve() {}
+    disconnect() {}
+    takeRecords() { return []; }
+  });
+  await act(async () => root.render(<LiveWorkspace active sessionAccess recentDirectories={[]}/>));
+  const click = async (selector: string) => { await act(async () => host.querySelector<HTMLButtonElement>(selector)!.click()); };
+  await click('button.hs-item');
+  await frame();
+  await answer('before\r\n', 0);
+  const term = last();
+  const textarea = host.querySelector('textarea')!;
+  textarea.focus();
+  await act(async () => term.input('draft', true));
+  await click('.hs-view-switch button:nth-child(2)');
+  expect(document.activeElement).not.toBe(textarea);
+  expect(textarea.closest('[inert]')).toBeTruthy();
+  await act(async () => views[0].on.data(bytes('during\r\n')));
+  await parsed();
+  await click('.hs-handoff');
+  await frame();
+  expect(document.activeElement).toBe(textarea);
+  expect(lines(term)).toEqual(['before', 'during']);
+  expect(views).toHaveLength(1);
+  expect(made.terms).toEqual([term]);
+  expect(harnessApi.detach).not.toHaveBeenCalled();
+  expect(harnessApi.input).toHaveBeenCalledExactlyOnceWith(1, 'draft');
 });
 
 it('detaches zero-height and clipped panes, drops late frames, and reuses the xterm', async () => {

@@ -258,7 +258,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
       refocus.current = false;
       requestAnimationFrame(() => {
         const focused = document.activeElement;
-        if (shown.current && !document.hidden && term.current === t && (!focused || focused === document.body || !focused.isConnected)) t.focus();
+        if (shown.current && !element.closest('[inert]') && !document.hidden && term.current === t && (!focused || focused === document.body || !focused.isConnected)) t.focus();
       });
     }
     // The command panel's key is the app's: xterm would send Ctrl+Shift+P to the agent as Ctrl+P.
@@ -283,7 +283,7 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
     // the wheel does not seem to type. Set at every mount, because a kept terminal outlives its pane
     t.attachCustomWheelEventHandler(() => !(useBannerHold.getState().held && (t.buffer.active.type === 'alternate' || t.modes.mouseTrackingMode !== 'none')));
     // The terminal that last had the keyboard answers the app's Copy as task command, while it is shown
-    const mine: TerminalTask = { hasSelection: () => shown.current && t.hasSelection() && !!t.getSelection().trim(), open: () => opener.current(t.getSelection()) };
+    const mine: TerminalTask = { hasSelection: () => shown.current && !element.closest('[inert]') && t.hasSelection() && !!t.getSelection().trim(), open: () => opener.current(t.getSelection()) };
     const claim = () => { terminalTask.current = mine; };
     t.textarea?.addEventListener('focus', claim);
     term.current = t; fit.current = f;

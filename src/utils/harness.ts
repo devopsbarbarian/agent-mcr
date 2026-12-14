@@ -155,6 +155,8 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
+  /** Another conversation is open in this terminal (MCR-179), even under a permission notice. */
+  foreign?: string | null;
   /** The ids it had before a restart or a resume from Past (MCR-403): a pointer to one leads here */
   formerIds?: string[];
   /**
