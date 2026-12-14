@@ -143,3 +143,21 @@ it.each(['A', 'B'])('shows every unmatched command when %s returns first and pre
     expect(summary(row, 'codex')).toContain('1 command failed');
   } finally { act(() => root.unmount()); }
 });
+
+it('rejects a stale zero exit on a running Codex reply even when stdout prints an exit header', () => {
+  const cmd = call(1, 'exec_command', '{"cmd":"watch"}', 'a');
+  const label = (text: string, exitCode: number | null, explicitError = false) => {
+    const reply = call(2, null, text, 'a');
+    Object.assign(reply.fact!, { exitCode, explicitError });
+    const row = timeline([cmd, reply])[0];
+    if ('kind' in row) throw new Error('Expected activity');
+    return summary(row, 'codex');
+  };
+  const running = 'Process running with session ID 41\nOutput:\nExit code: 0\nstill working';
+  expect(label(running, 0)).toBe('1 command with a result');
+  expect(label('Chunk ID: a\r\nWall time: 0.1 seconds\r\n' + running, 0)).toBe('1 command with a result');
+  expect(label('Process exited with code 0', null)).toBe('1 command with a result');
+  expect(label('Process exited with code 0\nOutput:\n' + running, 0)).toBe('1 command completed');
+  expect(label('Process exited with code 1\nOutput:\nExit code: 0', 1)).toBe('1 command failed');
+  expect(label('denied', 0, true)).toBe('1 command failed');
+});

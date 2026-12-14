@@ -687,7 +687,11 @@ impl Indexed {
             offset: 0,
             modified: 0,
             session: Session {
-                live_revision: format!("2-{}", digest(&format!("{path:?}:{:?}", SystemTime::now()))),
+                live_revision: format!(
+                    "{}{}",
+                    live::revision_prefix(provider),
+                    digest(&format!("{path:?}:{:?}", SystemTime::now()))
+                ),
                 id: stem,
                 provider: provider.into(),
                 origin: if parent.is_some() {
@@ -916,11 +920,11 @@ impl Indexed {
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let text = value_text(&p["output"]);
-                        self.returned(p["call_id"].as_str().unwrap_or(""), text.len());
+                        let call = p["call_id"].as_str().unwrap_or("");
                         let mut fact = tool_fact(p, &text, "", self.offset);
-                        fact.exit_code = p["output"]["exit_code"]
-                            .as_i64()
-                            .or_else(|| recorded_exit(&text));
+                        fact.exit_code =
+                            recorded_exit(&p["output"], self.calls.get(call).map(String::as_str));
+                        self.returned(call, text.len());
                         fact.explicit_error = p["output"]["isError"]
                             .as_bool()
                             .or_else(|| fact.exit_code.map(|v| v != 0));
@@ -1376,20 +1380,45 @@ impl Indexed {
         Ok(self.offset - initial_offset)
     }
 }
-fn recorded_exit(text: &str) -> Option<i64> {
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        if let Some(n) = v["exit_code"]
+// A Codex command reply can be an object, a serialized shell envelope,
+// or a status header followed by stdout. Never search the body for status:
+// a running command can print even an exact copy of the provider's header.
+fn recorded_exit(output: &Value, tool: Option<&str>) -> Option<i64> {
+    if output.is_object() {
+        return output["exit_code"]
             .as_i64()
-            .or(v["metadata"]["exit_code"].as_i64())
-        {
-            return Some(n);
-        }
+            .or_else(|| output["metadata"]["exit_code"].as_i64());
     }
-    text.lines().find_map(|l| {
-        l.strip_prefix("Process exited with code ")
-            .or_else(|| l.strip_prefix("Exit code: "))
-            .and_then(|v| v.trim().parse().ok())
-    })
+    if !matches!(
+        tool,
+        Some("exec_command" | "write_stdin" | "shell" | "shell_command" | "apply_patch")
+    ) {
+        return None;
+    }
+    let text = output.as_str()?;
+    if text.starts_with('{') {
+        let envelope = serde_json::from_str::<Value>(text).ok()?;
+        envelope["output"].as_str()?;
+        return envelope["metadata"]["exit_code"].as_i64();
+    }
+    let mut lines = text.lines();
+    let mut status = lines.next()?;
+    if status.starts_with("Chunk ID: ") {
+        status = lines.next()?;
+    }
+    if status.starts_with("Wall time: ") {
+        status = lines.next()?;
+    }
+    if let Some(code) = status.strip_prefix("Process exited with code ") {
+        return code.trim().parse().ok();
+    }
+    // Older shell replies begin with Exit code, then timing and Output.
+    let code = status.strip_prefix("Exit code: ")?;
+    let mut next = lines.next()?;
+    if next.starts_with("Wall time: ") {
+        next = lines.next()?;
+    }
+    (next == "Output:").then(|| code.trim().parse().ok())?
 }
 fn tool_fact(v: &Value, text: &str, name: &str, offset: u64) -> ToolFact {
     let args = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);

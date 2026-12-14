@@ -81,6 +81,14 @@ export function timeline(events: LiveEvent[]) {
   return rows;
 }
 
+// Legacy facts could mistake stdout for a zero exit. A running header
+// contradicts that fact. Never infer a successful exit from the preview.
+function completed(provider: Conversation['provider'], result: LiveEvent) {
+  if (result.fact?.exitCode !== 0) return false;
+  return provider !== 'codex' ||
+    !/^(?:Chunk ID: [^\r\n]*\r?\n)?(?:Wall time: [^\r\n]*\r?\n)?Process running with session ID /.test(result.text);
+}
+
 export function summary(group: Activity, provider: Conversation['provider']) {
   const commands = new Map<string, number>();
   const tools = new Map<string, number>();
@@ -89,7 +97,7 @@ export function summary(group: Activity, provider: Conversation['provider']) {
       // A paired tool reply can report a background process or a refusal.
       // Neither a request nor an arbitrary reply establishes a completed run.
       const state = failed(event) || (result && failed(result)) ? 'failed'
-        : !result ? 'requested' : result.fact?.exitCode === 0 ? 'completed' : 'with a result';
+        : !result ? 'requested' : completed(provider, result) ? 'completed' : 'with a result';
       commands.set(state, (commands.get(state) ?? 0) + 1);
     } else {
       const prefix = event.fact?.namespace ? event.fact.namespace + '.' : '';

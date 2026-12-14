@@ -1,5 +1,15 @@
 use super::*;
 
+// Codex v2 previews could have inferred exit codes from stdout. Rebuild
+// only the selected transcript, including the cached events and parser tail.
+pub(super) fn revision_prefix(provider: &str) -> &'static str {
+    if provider == "codex" {
+        "3-"
+    } else {
+        "2-"
+    }
+}
+
 #[derive(Default)]
 pub struct Cursor {
     pub before: Option<u64>,
@@ -109,7 +119,11 @@ impl Index {
         }
         let item = self.files.get_mut(&path).ok_or("Missing transcript")?;
         // Earlier checkpoints did not validate later Codex metadata.
-        if !item.session.live_revision.starts_with("2-") {
+        if !item
+            .session
+            .live_revision
+            .starts_with(revision_prefix(provider))
+        {
             *item = Indexed::new(&path, provider);
             item.reset = true;
         }
@@ -214,6 +228,121 @@ mod tests {
             after,
             revision: Some(rev.into()),
         }
+    }
+
+    #[test]
+    fn codex_exit_is_only_taken_from_status_metadata() {
+        let exit = |output: Value| recorded_exit(&output, Some("exec_command"));
+        for body in [
+            "Process running with session ID 41\nOutput:\nExit code: 0\nstill working",
+            "Chunk ID: abcd\nWall time: 0.1 seconds\nProcess running with session ID 41\nOutput:\nProcess exited with code 7",
+            "Output:\nExit code: 1\nOutput:",
+            "hello\nProcess exited with code 0",
+            "Exit code: 0",
+            r#"{"exit_code":0}"#,
+        ] {
+            assert_eq!(exit(json!(body)), None, "{body}");
+        }
+        assert_eq!(exit(json!([{"text":"Process exited with code 0"}])), None);
+        assert_eq!(
+            recorded_exit(&json!("Process exited with code 0"), Some("other")),
+            None
+        );
+        assert_eq!(
+            exit(json!({"exit_code":7,"output":"Exit code: 0"})),
+            Some(7)
+        );
+        assert_eq!(exit(json!({"metadata":{"exit_code":0}})), Some(0));
+        assert_eq!(
+            exit(json!(
+                r#"{"metadata":{"exit_code":3},"output":"Exit code: 0"}"#
+            )),
+            Some(3)
+        );
+        assert_eq!(exit(json!("Chunk ID: abc\nWall time: 0.1 seconds\nProcess exited with code 2\nOutput:\nExit code: 0")), Some(2));
+        assert_eq!(
+            exit(json!(
+                "Exit code: 0\r\nWall time: 1 seconds\r\nOutput:\r\nExit code: 7"
+            )),
+            Some(0)
+        );
+    }
+
+    #[test]
+    fn codex_live_replaces_cached_stdout_status_and_keeps_real_failures() {
+        let tmp = tempfile::tempdir().unwrap();
+        let home = tmp.path();
+        let path = home.join(".codex/sessions/log.jsonl");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        append(
+            &path,
+            json!({"type":"session_meta","payload":{"id":"a","cwd":"/repo"}}),
+        );
+        for (call, output) in [
+            (
+                "running",
+                json!("Process running with session ID 41\nOutput:\nExit code: 0\nstill working"),
+            ),
+            (
+                "failed",
+                json!("Process exited with code 9\nOutput:\nExit code: 0"),
+            ),
+            ("denied", json!({"isError":true,"output":"denied"})),
+        ] {
+            append(
+                &path,
+                json!({"type":"response_item","payload":{"type":"function_call","call_id":call,"name":"exec_command","arguments":"{}"}}),
+            );
+            append(
+                &path,
+                json!({"type":"response_item","payload":{"type":"function_call_output","call_id":call,"output":output}}),
+            );
+        }
+        let cache = home.join("index.sqlite");
+        let open = || {
+            let mut index = Index::default();
+            index.open_cache(&cache).unwrap();
+            index
+        };
+        let mut i = open();
+        i.scan(home, None);
+        i.database.as_mut().unwrap().batch(
+            "UPDATE files SET checkpoint=json_set(checkpoint,'$.session.liveRevision','2-old');
+             UPDATE events SET body=json_set(body,'$.fact.exitCode',0,'$.fact.explicitError',json('false')) WHERE seq=2;"
+        ).unwrap();
+        drop(i);
+        let mut i = open();
+        assert_eq!(
+            i.analysis_events("codex", "a", 0, 6).unwrap()[1]
+                .fact
+                .as_ref()
+                .unwrap()
+                .exit_code,
+            Some(0)
+        );
+        let page = i
+            .live_page(home, "codex", "a", cursor("2-old", None, Some(6)))
+            .unwrap();
+        assert!(page.reset);
+        let running = page.events[1].fact.as_ref().unwrap();
+        assert_eq!((running.exit_code, running.explicit_error), (None, None));
+        let failed = page.events[3].fact.as_ref().unwrap();
+        assert_eq!(
+            (failed.exit_code, failed.explicit_error),
+            (Some(9), Some(true))
+        );
+        assert_eq!(
+            page.events[5].fact.as_ref().unwrap().explicit_error,
+            Some(true)
+        );
+        drop(i);
+        let mut i = open();
+        let next = i
+            .live_page(home, "codex", "a", cursor(&page.revision, None, Some(0)))
+            .unwrap();
+        assert!(!next.reset);
+        assert_eq!(next.events[1].fact.as_ref().unwrap().exit_code, None);
+        assert_eq!(i.counters.bytes_read, 0);
     }
 
     #[test]
