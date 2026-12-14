@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import { expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { Hosted } from '../utils/harness';
-import type { LiveEvent } from '../utils/liveConversation';
+import { summary, timeline, type LiveEvent } from '../utils/liveConversation';
 import { commandOutput, detail } from '../utils/activity';
 import { LiveSession } from './LiveConversation';
 
@@ -49,11 +49,13 @@ it.each(['claude', 'codex'] as const)('expands inert %s activity with independen
     expect(host.textContent).toContain('failed · denied');
     expect(host.querySelector('section')).toBeNull();
     expect(host.textContent).toContain('No result shown · inspect');
-    await click('Ran 3 commands');
+    expect(host.textContent).toContain('1 command requested');
+    await click('2 commands with a result');
     const sections = host.querySelectorAll('section');
-    expect(sections[0].textContent).toContain('oneOutputfirst\nnewPreview truncated');
+    expect(sections[0].textContent).toContain('oneOutputfirst\nnew');
+    expect(sections[0].textContent).toContain('Preview truncated');
     expect(sections[1].textContent).toContain('twoOutputdone\n<img');
-    expect(sections[1].textContent).not.toContain('2%');
+    expect(sections[1].querySelector('pre')?.textContent).not.toContain('2%');
     sections[0].querySelector('summary')!.click();
     expect(sections[0].querySelector('details')!.open).toBe(false);
     expect(sections[1].querySelector('details')!.open).toBe(true);
@@ -64,7 +66,7 @@ it.each(['claude', 'codex'] as const)('expands inert %s activity with independen
     expect(host.textContent).toContain('\\u202e');
     expect(host.querySelector('img, a, script, iframe')).toBeNull();
     expect(invoke).toHaveBeenCalledTimes(1);
-    await click('Ran 3 commands');
+    await click('2 commands with a result');
     expect(host.querySelector('section')).toBeNull();
     expect(host.textContent).toContain('denied');
   } finally { act(() => root.unmount()); }
@@ -86,4 +88,58 @@ it('does not infer edits from tool output, shell scripts, namespaced calls or in
 it('limits redraws to one line, keeps Unicode and strips terminal links and styles', () => {
   expect(commandOutput('a\r\nb\r10%\r100%\r')).toBe('a\n100%');
   expect(commandOutput('🌱x\b\x1b[31mred\x1b[0m\x1b]8;;file:///x\x07link\x1b]8;;\x07')).toBe('🌱redlink');
+});
+
+it('uses the same provider, namespace and complete arguments for command summaries and details', () => {
+  const cmd = call(1, 'exec_command', '{"cmd":"anything"}', '1');
+  const label = (event: LiveEvent, provider: 'claude' | 'codex' = 'codex') => {
+    const row = timeline([event])[0];
+    if ('kind' in row) throw new Error('Expected activity');
+    return summary(row, provider);
+  };
+  const foreign = { ...cmd, fact: { ...cmd.fact!, namespace: 'other' } };
+  expect(detail('codex', foreign)).toBeNull();
+  expect(label(foreign)).toBe('other.exec_command requested');
+  expect(label(cmd, 'claude')).toBe('exec_command requested');
+  expect(label({ ...cmd, fact: { ...cmd.fact!, namespace: 'functions' } })).toBe('1 command requested');
+  for (const event of [{ ...cmd, fact: null }, { ...cmd, truncated: true }, { ...cmd, text: '{}' }]) {
+    expect(label(event)).toBe('exec_command requested');
+  }
+  expect(label(call(1, 'Read', '{}', '1'), 'claude')).toBe('Read requested');
+});
+
+it.each(['A', 'B'])('shows every unmatched command when %s returns first and preserves redrawn evidence', async first => {
+  Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
+  const host = document.createElement('div');
+  const root = createRoot(host);
+  const other = first === 'A' ? 'B' : 'A';
+  const reply = call(3, null, 'Exit code: 1\rOK\x1b[0m<img>', first);
+  const events = [call(1, 'exec_command', '{"cmd":"A"}', 'A'), call(2, 'exec_command', '{"cmd":"B"}', 'B'), reply];
+  const session = { id: 'pty', harness: { profile: 'codex', agentSession: 'a' } } as Hosted;
+  vi.mocked(invoke).mockReset().mockResolvedValue({
+    sessionId: 'pty', id: 'a', provider: 'codex', revision: 'r', reset: true, events,
+  });
+  try {
+    act(() => root.render(<LiveSession session={session} granted linked={false} places={new Map()} focusTerminal={vi.fn()}>
+      {() => null}
+    </LiveSession>));
+    await act(async () => host.querySelectorAll('button').forEach(b => {
+      if (b.textContent === 'Conversation') b.click();
+    }));
+    expect(host.textContent).toContain('1 command requested');
+    expect(host.textContent).toContain('1 command with a result');
+    expect(host.querySelector('.hs-activity-hint')?.textContent).toBe('No result shown · ' + other);
+    act(() => host.querySelector<HTMLButtonElement>('article button')!.click());
+    const raw = host.querySelector('details details pre');
+    expect(raw?.textContent).toBe('Exit code: 1\\u000dOK\\u001b[0m<img>');
+    expect(host.querySelector('img')).toBeNull();
+
+    const second = call(4, null, 'denied', other);
+    second.fact!.explicitError = true;
+    reply.fact!.exitCode = 0;
+    const row = timeline([...events, second])[0];
+    if ('kind' in row) throw new Error('Expected activity');
+    expect(summary(row, 'codex')).toContain('1 command completed');
+    expect(summary(row, 'codex')).toContain('1 command failed');
+  } finally { act(() => root.unmount()); }
 });

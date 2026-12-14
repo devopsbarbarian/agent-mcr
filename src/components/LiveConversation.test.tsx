@@ -63,7 +63,7 @@ it('pairs parallel results across pages, keeps orphan and standalone errors visi
   expect(host.textContent).toContain('Read failed');
   expect(host.textContent).toContain('agent failed');
   expect(host.textContent).not.toContain('success');
-  await click('Read 2 files');
+  await click('Read × 2');
   expect([...host.querySelectorAll('section')].map(e => e.textContent)).toEqual(['ReadaResultsuccess', 'ReadbResultdenied']);
   expect(timeline([call(1, 'a'), call(2, 'b', 'two')])).toHaveLength(2);
 });
@@ -174,17 +174,17 @@ it('keeps a scrolled anchor on prepend and reloads that place without caching te
 it('preserves an expanded orphan on prepend, shows nonzero exits and bounds a long preview', async () => {
   const result = { ...event(2, 'result', '界'.repeat(12000)), fact: { ...fact('cmd'), exitCode: 7 }, truncated: true };
   read.mockResolvedValueOnce(page([result], { hasOlder: true }))
-    .mockResolvedValueOnce(page([{ ...event(1, 'tool', 'command'), tool: 'Bash', fact: fact('cmd') }], { reset: false, hasNewer: true }));
+    .mockResolvedValueOnce(page([{ ...event(1, 'tool', '{"command":"ls"}'), tool: 'Bash', fact: fact('cmd') }], { reset: false, hasNewer: true }));
   show();
   await click('Conversation');
   expect(host.textContent).toContain('exit 7');
   expect(host.textContent!.length).toBeLessThan(500);
   await click('Result');
   await click('Load earlier');
-  expect(host.textContent).toContain('Ran 1 command');
+  expect(host.textContent).toContain('1 command failed');
   expect(host.textContent).toContain('界'.repeat(12000));
   expect(host.textContent).toContain('Preview truncated');
-  await click('Ran 1 command');
+  await click('1 command failed');
   expect(host.textContent).toContain('Bash failed (exit 7)');
   expect(host.querySelector('section')).toBeNull();
 });

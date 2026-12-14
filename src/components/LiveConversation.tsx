@@ -49,11 +49,11 @@ function Entry({ row, open, toggle, provider, latest }: {
     <strong>{row.kind === 'user' ? 'You' : row.kind === 'assistant' ? 'Assistant' : 'Error'}</strong>
     <Preview event={row}/>
   </article>;
-  const last = row.calls[row.calls.length - 1];
   const failures = row.calls.filter(({ event, result }) => failed(event) || (result && failed(result)));
   return <article data-seq={row.seq}>
-    <button type="button" aria-expanded={open} onClick={toggle}>{open ? '▾' : '▸'} {literal(summary(row))}</button>
-    {latest && !open && !last.result && !failed(last.event) && <ActivityHint provider={provider} event={last.event}/>}
+    <button type="button" aria-expanded={open} onClick={toggle}>{open ? '▾' : '▸'} {literal(summary(row, provider))}</button>
+    {latest && !open && row.calls.map(({ event, result }) =>
+      event.kind === 'tool' && !result && !failed(event) && <ActivityHint key={event.seq} provider={provider} event={event}/>)}
     {failures.map(({ event, result }) => {
       const error = result && failed(result) ? result : event;
       return <div className="error" key={event.seq}>{literal(event.tool || 'Tool')} failed{error.fact?.exitCode ? ` (exit ${error.fact.exitCode})` : ''}

@@ -28,13 +28,15 @@ export function commandOutput(text: string) {
   return literal([...lines, line.join('')].join('\n'));
 }
 
+type Command = { kind: 'command'; command: string | null };
+
 type Detail =
-  | { kind: 'command'; command: string | null }
+  | Command
   | { kind: 'diff'; lines: string[] }
   | { kind: 'fallback'; reason: string };
 
 const noDiff: Detail = { kind: 'fallback', reason: 'Diff unavailable' };
-const noCommand: Detail = { kind: 'command', command: null };
+const noCommand: Command = { kind: 'command', command: null };
 const maxLines = 300;
 
 // Validate the complete envelope before coloring any part of a Codex patch.
@@ -71,10 +73,28 @@ function argumentsOf(text: string): Record<string, unknown> {
   return {};
 }
 
+function builtin(provider: Conversation['provider'], event: LiveEvent) {
+  const { fact } = event;
+  return event.kind === 'tool' && fact && (!fact.namespace || (provider === 'codex' && fact.namespace === 'functions'))
+    ? event.tool : null;
+}
+
+export function commandDetail(provider: Conversation['provider'], event: LiveEvent): Command | null {
+  const tool = builtin(provider, event);
+  if (!tool || (provider === 'claude' ? tool !== 'Bash' : !['exec_command', 'shell_command', 'shell'].includes(tool))) return null;
+  const { truncated, text } = event;
+  if (truncated) return noCommand;
+  const args = argumentsOf(text);
+  const command = tool === 'exec_command' ? args.cmd : args.command;
+  if (tool === 'shell' && Array.isArray(command) && command.length && command.every(c => typeof c === 'string')) {
+    return { kind: 'command', command: JSON.stringify(command) };
+  }
+  return typeof command === 'string' && command.trim() ? { kind: 'command', command } : noCommand;
+}
+
 export function detail(provider: Conversation['provider'], event: LiveEvent): Detail | null {
-  const { tool, text, fact, truncated } = event;
-  if (event.kind !== 'tool' || !tool || !fact) return null;
-  if (fact.namespace && !(provider === 'codex' && fact.namespace === 'functions')) return null;
+  const tool = builtin(provider, event);
+  const { text, truncated } = event;
   const claude = provider === 'claude';
   if (!claude && tool === 'apply_patch') {
     if (truncated) return noDiff;
@@ -92,12 +112,5 @@ export function detail(provider: Conversation['provider'], event: LiveEvent): De
       ...block(old, '-'), ...block(next, '+')]);
   }
   if ((claude && tool === 'Write') || (!claude && tool === 'write_file')) return noDiff;
-  if (claude ? tool !== 'Bash' : !['exec_command', 'shell_command', 'shell'].includes(tool)) return null;
-  if (truncated) return noCommand;
-  const args = argumentsOf(text);
-  const command = tool === 'exec_command' ? args.cmd : args.command;
-  if (tool === 'shell' && Array.isArray(command) && command.length && command.every(c => typeof c === 'string')) {
-    return { kind: 'command', command: JSON.stringify(command) };
-  }
-  return typeof command === 'string' && command.trim() ? { kind: 'command', command } : noCommand;
+  return commandDetail(provider, event);
 }

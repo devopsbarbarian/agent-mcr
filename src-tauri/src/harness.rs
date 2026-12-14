@@ -9757,13 +9757,18 @@ impl Harness {
             "sessions" if req["conversationFor"].is_string() => {
                 let wanted = req["conversationFor"].as_str().unwrap();
                 let rows = self.runner_sessions()?;
-                let row = rows.iter().find(|r| r["id"] == wanted).ok_or("Missing session")?;
+                let row = rows
+                    .iter()
+                    .find(|r| r["id"] == wanted)
+                    .ok_or("Missing session")?;
                 let store = lock(&self.store);
                 let t = store.sessions.get(wanted).ok_or("Missing agent")?;
-                Ok(json!({"sessions": [{"id": wanted, "exit": row["exit"], "harness": {
-                    "profile": t.profile, "agentSession": t.agent_session,
-                    "foreign": t.foreign, "endpointHome": t.endpoint_home
-                }}]}))
+                Ok(
+                    json!({"sessions": [{"id": wanted, "exit": row["exit"], "harness": {
+                        "profile": t.profile, "agentSession": t.agent_session,
+                        "foreign": t.foreign, "endpointHome": t.endpoint_home
+                    }}]}),
+                )
             }
             "sessions" => Ok(json!({ "sessions": self.sessions()? })),
             "create" => self.create(req, Origin::Operator, under),
@@ -25426,9 +25431,16 @@ mod tests {
         let rows = Arc::new(Mutex::new(vec![json!({"id":"a"}), json!({"id":"b"})]));
         let (_, server) = list_runner(&dir, rows.clone(), b"");
         let h = Harness::open(&dir);
-        h.update(|s| { s.sessions.insert("a".into(), Tracked {
-            profile: "codex".into(), agent_session: Some("first".into()), ..Tracked::default()
-        }); });
+        h.update(|s| {
+            s.sessions.insert(
+                "a".into(),
+                Tracked {
+                    profile: "codex".into(),
+                    agent_session: Some("first".into()),
+                    ..Tracked::default()
+                },
+            );
+        });
         let before = builds_and_ps(&h);
         let read = || h.control(&json!({"op":"sessions","conversationFor":"a"}));
         let first = read().unwrap();
@@ -25440,15 +25452,19 @@ mod tests {
             t.foreign = Some("other".into());
             t.endpoint_home = Some("remote".into());
         });
-        assert_eq!(read().unwrap()["sessions"][0]["harness"], json!({
-            "profile":"codex","agentSession":"second","foreign":"other","endpointHome":"remote"
-        }));
+        assert_eq!(
+            read().unwrap()["sessions"][0]["harness"],
+            json!({
+                "profile":"codex","agentSession":"second","foreign":"other","endpointHome":"remote"
+            })
+        );
         rows.lock().unwrap()[0]["exit"] = json!({"code":1});
         assert_eq!(read().unwrap()["sessions"][0]["exit"]["code"], 1);
         rows.lock().unwrap().clear();
         assert!(read().is_err());
         assert_eq!(builds_and_ps(&h), before);
-        let _ = Client::connect(&dir.join("runner.sock")).and_then(|mut c| c.call(json!({"op":"stop-test"})));
+        let _ = Client::connect(&dir.join("runner.sock"))
+            .and_then(|mut c| c.call(json!({"op":"stop-test"})));
         server.join().unwrap();
         let _ = std::fs::remove_dir_all(&dir);
     }

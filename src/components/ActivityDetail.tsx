@@ -18,6 +18,10 @@ function Plain({ event, command = false }: { event: LiveEvent; command?: boolean
   const text = command ? commandOutput(event.text) : literal(event.text);
   return <>
     <pre>{text || (event.kind === 'result' ? 'No output recorded' : 'Input unavailable')}</pre>
+    {command && /\r(?!\n)|[\b\x1b\x9b]/.test(event.text) && <details>
+      <summary>Original output with controls shown</summary>
+      <pre>{literal(event.text)}</pre>
+    </details>}
     {event.truncated && <small>Preview truncated</small>}
   </>;
 }

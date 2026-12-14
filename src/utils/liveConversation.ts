@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { commandDetail } from './activity';
 import type { Hosted } from './harness';
 
 export interface Conversation {
@@ -80,15 +81,25 @@ export function timeline(events: LiveEvent[]) {
   return rows;
 }
 
-export function summary(group: Activity) {
-  const counts = new Map<string, number>();
-  for (const { event } of group.calls) {
-    const name = event.tool || (event.kind === 'result' ? 'Result' : 'Tool');
-    counts.set(name, (counts.get(name) ?? 0) + 1);
+export function summary(group: Activity, provider: Conversation['provider']) {
+  const commands = new Map<string, number>();
+  const tools = new Map<string, number>();
+  for (const { event, result } of group.calls) {
+    if (commandDetail(provider, event)?.command) {
+      // A paired tool reply can report a background process or a refusal.
+      // Neither a request nor an arbitrary reply establishes a completed run.
+      const state = failed(event) || (result && failed(result)) ? 'failed'
+        : !result ? 'requested' : result.fact?.exitCode === 0 ? 'completed' : 'with a result';
+      commands.set(state, (commands.get(state) ?? 0) + 1);
+    } else {
+      const prefix = event.fact?.namespace ? event.fact.namespace + '.' : '';
+      const name = event.kind === 'result' ? 'Result' : prefix + (event.tool || 'Tool');
+      const label = event.kind === 'tool' && !result && !failed(event) ? name + ' requested' : name;
+      tools.set(label, (tools.get(label) ?? 0) + 1);
+    }
   }
-  return Array.from(counts, ([name, n]) => {
-    if (name === 'Read') return `Read ${n} file${n === 1 ? '' : 's'}`;
-    if (['Bash', 'exec_command', 'shell', 'shell_command'].includes(name)) return `Ran ${n} command${n === 1 ? '' : 's'}`;
-    return n === 1 ? name : `${name} × ${n}`;
-  }).join(' · ');
+  return [
+    ...Array.from(commands, ([state, n]) => `${n} command${n === 1 ? '' : 's'} ${state}`),
+    ...Array.from(tools, ([name, n]) => n === 1 ? name : `${name} × ${n}`),
+  ].join(' · ');
 }
