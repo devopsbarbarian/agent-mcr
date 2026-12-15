@@ -100,8 +100,8 @@ it('shows no speaker label but Error, and names the speaker for a screen reader 
   expect(host.querySelector('article [aria-hidden], article [hidden]')).toBeNull();
 });
 
-async function message(text: string, kind: LiveEvent['kind'] = 'assistant') {
-  read.mockResolvedValue(page([event(1, kind, text)]));
+async function message(text: string, kind: LiveEvent['kind'] = 'assistant', truncated = false) {
+  read.mockResolvedValue(page([{ ...event(1, kind, text), truncated }]));
   show();
   await click('Conversation');
   return [...host.querySelectorAll<HTMLElement>('.markdown-body a')];
@@ -234,6 +234,71 @@ it('holds a click back only for a selection that touches its link', async () => 
     expect(open, `${start}-${end} ${selection}`).toHaveBeenCalledTimes(opens);
   }
   selection.removeAllRanges();
+});
+
+// The service cuts a message at 12,000 characters, wherever that falls
+const DOCS = '[docs]: https://old.test/\n\n';
+it.each([
+  // [the text, the addresses it links whole, those it links cut]
+  ['a definition used above', '[notes][r]\n\ntext\n\n[r]: https://docs.example.com', ['https://docs.example.com/'], []],
+  ['a definition on two lines', '[notes][r]\n\n[r]:\nhttps://docs.example.com', ['https://docs.example.com/'], []],
+  ['a definition that may not be one', '[notes][r]\n\n[r]: https://a.test/ mor', ['https://a.test/'], []],
+  ['a definition in brackets', '[notes][r]\n\n[r]: <https://a.test/a b', ['https://a.test/a'], []],
+  ['a definition in its title', '[notes][r]\n\n[r]: https://a.test/?a&amp;b "some tit', ['https://a.test/?a&amp;b'], []],
+  ['a definition after a whole one', '[notes][r]\n\n[r]: https://a.test/\n[s]: https://b.te', ['https://a.test/'], ['https://a.test/']],
+  ['an address', 'see https://docs.example.com', ['https://docs.example.com/'], []],
+  ['an address with a no-break space', '[notes][r]\n\n[r]: https://a.test/a\u00a0b', ['https://a.test/a%C2%A0b'], []],
+  ['a mail address', 'mail support@example.com', ['mailto:support@example.com'], []],
+  ['a ticket key', 'see MCR-41', ['https://jira.test/browse/MCR-41'], []],
+  ['an issue', 'see #8', ['https://github.test/o/r/issues/8'], []],
+  ['a link in its address', '[my web](https://a.test/a', ['https://a.test/a'], []],
+  ['a link in brackets', '[web](<https://a.test/a b', ['https://a.test/a'], []],
+  ['a link in its title', '[web](https://a.test/?a&amp;b "some tit', ['https://a.test/?a&amp;b'], []],
+  ['a link after its title', '[web](https://a.test/ "title" ', ['https://a.test/'], []],
+  ['a link in the title of a link', '[web](https://a.test/?a&amp;b "see [x](https://b.test/ "ti', ['https://a.test/?a&amp;b', 'https://b.test/'], []],
+  ['a link in a quote', '> [web](https://a.test/?a&amp;b\n> "some tit', ['https://a.test/?a&amp;b'], []],
+  // The label alone would be a link to another definition
+  ['a label', DOCS + '[docs][new na', ['https://old.test/'], []],
+  ['a label before an address', DOCS + '[docs](<https://a.test/a b', ['https://old.test/', 'https://a.test/a'], []],
+  ['a label before a label', DOCS + '[docs][my web](<https://a.test/a b', ['https://a.test/a'], []],
+  ['an address that goes on in a label', 'https://a.test/x[y][my web', ['https://a.test/x%5By%5D'], []],
+  ['a long row of them', 'see MCR-417\n\n' + '[x](a '.repeat(30) + 'b', ['https://jira.test/browse/MCR-417'], ['https://jira.test/browse/MCR-417']],
+  ['whole links before the cut', 'https://a.test/ [web](https://b.test/ "t"), MCR-417 [docs][] "quoted te\n\n' + DOCS + 'and MCR-4',
+    ['https://a.test/', 'https://b.test/', 'https://jira.test/browse/MCR-417', 'https://old.test/', 'https://jira.test/browse/MCR-4'],
+    ['https://a.test/', 'https://b.test/', 'https://jira.test/browse/MCR-417', 'https://old.test/']],
+  ['whole links in the last paragraph', '[web](https://b.test/), "quoted MCR-417 te', ['https://b.test/', 'https://jira.test/browse/MCR-417'], ['https://b.test/', 'https://jira.test/browse/MCR-417']],
+  ['a link before a blank', 'see MCR-417 ', ['https://jira.test/browse/MCR-417'], ['https://jira.test/browse/MCR-417']],
+] as const)('links nothing that the cut may have shortened: %s', async (_, text, whole, cut) => {
+  references = rules('/hub');
+  for (const [truncated, titles] of [[false, whole], [true, cut]] as const) {
+    expect((await message(text, 'assistant', truncated)).map(a => a.title), String(truncated)).toEqual(titles);
+    await click('Terminal');
+  }
+});
+
+it('shows all the text of a cut message, its end as plain text', async () => {
+  for (const [text, shown] of [
+    ['长'.repeat(12000), '长'.repeat(12000)],
+    ['https://a.test/' + 'a'.repeat(500), 'https://a.test/' + 'a'.repeat(500)],
+    ['**bold** and **cu', 'bold and **cu'],
+    ['one\n\n- two\n- **three** [web](<https://a.test/a b', 'one two three [web](<https://a.test/a b'],
+    ['[r]: <https://a.test/a <b', '[r]: <https://a.test/a <b'],
+    ['one\n\n<b>tw', 'one <b>tw'],
+    ['```\nlet a = m[0][b c', 'text let a = m[0][b c'],
+    ['```mermaid\ngraph TD\nA --', 'graph TD A --'],
+    ['- ```\n  code\n  ```\n- three fo', 'text code three fo'],
+  ]) {
+    expect(await message(text, 'user', true)).toEqual([]);
+    expect(host.querySelector('.markdown-body')!.textContent!.replace(/\s+/g, ' ').trim()).toBe(shown);
+    expect(host.querySelector('.markdown-body b')).toBeNull();
+    await click('Terminal');
+  }
+  // In the paragraph or the list item it ends, not below it
+  await message('one\n\n- two\n- three fo', 'user', true);
+  expect(host.querySelector('.markdown-body li:last-child')!.textContent).toBe('three fo');
+  await click('Terminal');
+  await message('```\nlet a = 1\nlet b', 'user', true);
+  expect(host.querySelector('.markdown-body code')!.textContent).toBe('let a = 1\nlet b');
 });
 
 it('opens nothing on the click that ends a drag which selected nothing, and holds no later click back', async () => {
