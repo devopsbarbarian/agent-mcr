@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Settings → Terminal sets the font and size of hosted terminals: any monospaced font installed on the computer, including ones in `~/Library/Fonts` such as Fira Code or a Nerd Font, or the JetBrains Mono that comes with Agent MCR, at 8 to 32 pixels (13 by default). Open terminals change at once and are fitted to their pane again once the setting stops changing. A preview shows the font, and Settings says when the font named is not installed. Reset goes back to the default: SF Mono where it is installed, otherwise Menlo, at 13.
+- Settings → Terminal sets the font and size of hosted terminals: any monospaced font installed on the computer, including ones in `~/Library/Fonts` such as Fira Code or a Nerd Font, or the JetBrains Mono that comes with Agent MCR, at 8 to 32 pixels (13 by default). The list offers every monospaced font Agent MCR finds installed; any other installed font can be typed by name. Open terminals change at once and are fitted to their pane again once the setting stops changing. A preview shows the font, and Settings says when the font named is not installed. Reset goes back to the default: SF Mono where it is installed, otherwise Menlo, at 13.
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 

@@ -4,6 +4,11 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import TerminalSettings, { oneKeyApart } from './TerminalSettings';
 import { DEFAULT_TERMINAL_FONT, useTerminalFont } from '../utils/terminalFont';
+import { installedMonospaceFonts } from '../utils/tauri';
+
+// What the system's font folders have, as the app's command would answer
+vi.mock('../utils/tauri', async importOriginal => ({ ...await importOriginal<object>(), installedMonospaceFonts: vi.fn() }));
+const INSTALLED = ['Monaco', 'Hack Nerd Font Mono', 'Menlo', 'Hack', 'Fira Code', 'Bad, Font'];
 
 let root: Root; let host: HTMLDivElement;
 const field = (label: string) => host.querySelector(`[aria-label="${label}"]`) as HTMLInputElement;
@@ -21,8 +26,11 @@ const reset = () => [...host.querySelectorAll('button')].find(b => b.textContent
 beforeEach(async () => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   useTerminalFont.getState().reset();
+  vi.mocked(installedMonospaceFonts).mockResolvedValue(INSTALLED);
   host = document.createElement('div'); document.body.appendChild(host); root = createRoot(host);
   await act(async () => root.render(<TerminalSettings/>));
+  // The list comes when the command answers
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
 });
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); });
 
@@ -37,6 +45,23 @@ it('takes a typed family on Enter or when the field is left, not while it is typ
   await leave(field('Terminal font'));
   expect(font().family).toBe('Hack serif');
   expect(field('Terminal font').value).toBe('Hack serif');
+});
+
+it('offers the installed monospaced fonts, sorted, and only names that survive as typed', () => {
+  const options = [...host.querySelectorAll('#hs-terminal-fonts option')].map(o => o.getAttribute('value'));
+  expect(options).toEqual(['Fira Code', 'Hack', 'Hack Nerd Font Mono', 'Menlo', 'Monaco']);
+});
+
+it('offers nothing, and still takes a typed name, when the fonts cannot be listed', async () => {
+  act(() => root.unmount());
+  vi.mocked(installedMonospaceFonts).mockRejectedValue(new Error('no command'));
+  root = createRoot(host);
+  await act(async () => root.render(<TerminalSettings/>));
+  await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+  expect(host.querySelectorAll('#hs-terminal-fonts option')).toHaveLength(0);
+  await type(field('Terminal font'), 'Menlo');
+  await enter(field('Terminal font'));
+  expect(font().family).toBe('Menlo');
 });
 
 it('takes a family picked from the list at once', async () => {

@@ -114,6 +114,11 @@ export async function openInExplorer(path: string): Promise<void> {
   return invoke('open_in_explorer', { path });
 }
 
+/** The monospaced font families installed on this computer (`fonts.rs`); none outside the app. */
+export async function installedMonospaceFonts(): Promise<string[]> {
+  return isTauri() ? invoke<string[]>('terminal_fonts') : [];
+}
+
 /** The public release label; null outside the app. */
 export async function getAppVersion(): Promise<string | null> {
   return isTauri() ? releaseVersion.trim() : null;

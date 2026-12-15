@@ -15,14 +15,6 @@ export const DEFAULT_TERMINAL_FONT: TerminalFont = { family: '', size: 13 };
 export const TERMINAL_FONT_FALLBACK = '"SF Mono", Menlo, Monaco, monospace';
 const MAX_FAMILY = 64;
 
-/** Monospaced families offered in Settings, those this window can draw. */
-export const SUGGESTED_FONTS = [
-  'SF Mono', 'Menlo', 'Monaco', 'Courier New', 'Andale Mono', 'PT Mono',
-  'JetBrains Mono', 'Fira Code', 'Fira Mono', 'Cascadia Code', 'Cascadia Mono', 'Consolas', 'Lucida Console',
-  'Hack', 'Hack Nerd Font Mono', 'MesloLGS NF', 'Source Code Pro', 'IBM Plex Mono', 'Ubuntu Mono',
-  'DejaVu Sans Mono', 'Liberation Mono', 'Noto Sans Mono', 'Roboto Mono', 'Inconsolata', 'Iosevka', 'Victor Mono',
-];
-
 /**
  * A family name as one CSS name. Everything but letters, digits, spaces and
  * `._+-` goes: a quote, comma or backslash would end the name the terminal
@@ -62,50 +54,75 @@ function webFaces(name: string): FontFace[] {
   return faces;
 }
 
+/** Runs `measure` with a hidden span whose text width it reads; null without layout. */
+function withProbe<T>(measure: (width: (text: string, font: string) => number) => T): T | null {
+  if (typeof document === 'undefined' || !document.body) return null;
+  const probe = document.createElement('span');
+  probe.setAttribute('aria-hidden', 'true');
+  Object.assign(probe.style, { position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', whiteSpace: 'pre', fontSize: '72px' });
+  document.body.appendChild(probe);
+  try {
+    return measure((text, font) => {
+      probe.textContent = text;
+      probe.style.fontFamily = font;
+      return probe.getBoundingClientRect().width;
+    });
+  } finally {
+    probe.remove();
+  }
+}
+
 /**
- * Whether this window can draw each family, or null where it cannot tell (no
+ * Whether this window can draw `family`, or null when it cannot tell (no
  * layout). Text in a missing family falls back to the generic one, so its
  * width matches that of the generic family alone for each of three.
  *
  * Measured as page text, never on a canvas: WebKit's canvas does not draw a
  * user-installed font (~/Library/Fonts) even where the page does.
  */
-export function fontsAvailable(families: readonly string[]): Map<string, boolean | null> {
-  const found = new Map<string, boolean | null>();
-  const unknown: string[] = [];
-  for (const family of families) {
-    const name = cleanFamily(family);
-    if (!name || webFaces(name).length) found.set(family, true);
-    else unknown.push(family);
-  }
-  if (!unknown.length) return found;
-  if (typeof document === 'undefined' || !document.body) {
-    for (const family of unknown) found.set(family, null);
-    return found;
-  }
-  const probe = document.createElement('span');
-  probe.setAttribute('aria-hidden', 'true');
-  probe.textContent = 'mmmmmmmmmmlli10OQ@#';
-  Object.assign(probe.style, { position: 'absolute', left: '-9999px', top: '0', visibility: 'hidden', whiteSpace: 'pre', fontSize: '72px' });
-  document.body.appendChild(probe);
-  try {
-    const width = (font: string) => { probe.style.fontFamily = font; return probe.getBoundingClientRect().width; };
+export function fontAvailable(family: string): boolean | null {
+  const name = cleanFamily(family);
+  if (!name || webFaces(name).length) return true;
+  return withProbe((width) => {
+    const sample = 'mmmmmmmmmmlli10OQ@#';
     const generics = ['monospace', 'serif', 'sans-serif'];
-    const alone = generics.map(width);
-    const laidOut = alone.some((w) => w > 0);
-    for (const family of unknown) {
-      const name = cleanFamily(family);
-      found.set(family, laidOut ? generics.some((generic, i) => width(`"${name}", ${generic}`) !== alone[i]) : null);
-    }
-  } finally {
-    probe.remove();
+    const alone = generics.map((generic) => width(sample, generic));
+    if (alone.every((w) => !w)) return null;
+    return generics.some((generic, i) => width(sample, `"${name}", ${generic}`) !== alone[i]);
+  });
+}
+
+/**
+ * The page's web font families that draw monospaced text, such as the
+ * JetBrains Mono the app bundles: each is loaded, then its narrow and wide
+ * letters are measured.
+ */
+export async function webMonospaceFamilies(): Promise<string[]> {
+  const fonts = typeof document === 'undefined' ? undefined : document.fonts;
+  if (!fonts || typeof fonts.forEach !== 'function') return [];
+  const names = new Set<string>();
+  fonts.forEach((face) => { names.add(face.family.replace(/^["']|["']$/g, '')); });
+  const found: string[] = [];
+  for (const name of names) {
+    if (!name || cleanFamily(name) !== name) continue;
+    try { await fonts.load(`16px "${name}"`); } catch { continue; }
+    // A face that did not load falls back to serif, which is not monospaced
+    const even = withProbe((width) => {
+      const narrow = width('iiiiiiiiii', `"${name}", serif`);
+      return narrow > 0 && narrow === width('WWWWWWWWWW', `"${name}", serif`);
+    });
+    if (even) found.push(name);
   }
   return found;
 }
 
-/** One family's answer from `fontsAvailable`. */
-export function fontAvailable(family: string): boolean | null {
-  return fontsAvailable([family]).get(family) ?? null;
+/** The names Settings offers: each a name `cleanFamily` keeps as it is, once whatever its case, sorted. */
+export function offeredFamilies(names: readonly string[]): string[] {
+  const offered: string[] = [];
+  for (const name of names) {
+    if (name && cleanFamily(name) === name && !offered.some((known) => known.toLowerCase() === name.toLowerCase())) offered.push(name);
+  }
+  return offered.sort((a, b) => a.localeCompare(b, undefined, { sensitivity: 'base' }));
 }
 
 /**

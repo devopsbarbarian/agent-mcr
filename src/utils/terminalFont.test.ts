@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, fontsAvailable, normalizeTerminalFont, terminalFontFamily, useTerminalFont, whenFontLoads } from './terminalFont';
+import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, normalizeTerminalFont, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies, whenFontLoads } from './terminalFont';
 
 describe('the terminal font setting', () => {
   beforeEach(() => { useTerminalFont.getState().reset(); });
@@ -77,12 +77,39 @@ describe('whether a font can be drawn', () => {
     expect(fontAvailable('')).toBe(true);
   });
 
-  it('measures the generic families once for a whole list', () => {
-    layout(['Fira Code', 'Menlo']);
-    const found = fontsAvailable(['Fira Code', 'Menlo', 'Nope Mono']);
-    expect([...found]).toEqual([['Fira Code', true], ['Menlo', true], ['Nope Mono', false]]);
-    // Three generic widths, then at most three per name
-    expect(vi.mocked(HTMLElement.prototype.getBoundingClientRect).mock.calls.length).toBeLessThanOrEqual(3 + 3 * 3);
+});
+
+describe('the names Settings offers', () => {
+  it('keeps each name once whatever its case, sorted, and none that would not survive as typed', () => {
+    expect(offeredFamilies(['Menlo', 'fira code', 'Fira Code', 'Andale Mono', 'Bad, Font', '"Quoted"', '', 'Hack Nerd Font Mono', 'menlo']))
+      .toEqual(['Andale Mono', 'fira code', 'Hack Nerd Font Mono', 'Menlo']);
+  });
+});
+
+describe("the page's monospaced web fonts", () => {
+  afterEach(() => { Reflect.deleteProperty(document, 'fonts'); vi.restoreAllMocks(); });
+
+  it('offers a web font whose narrow and wide letters are as wide, once it has loaded, and no other', async () => {
+    const loaded = new Set<string>();
+    const families = ['"JetBrains Mono"', 'JetBrains Mono', 'Inter', 'Broken'];
+    Object.defineProperty(document, 'fonts', { configurable: true, value: {
+      forEach: (f: (face: { family: string }) => void) => families.forEach(family => f({ family })),
+      load: (font: string) => font.includes('Broken') ? Promise.reject(new Error('no')) : (loaded.add(font), Promise.resolve([])),
+    } });
+    // JetBrains Mono draws every letter 6 wide; Inter draws i narrower than W
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const text = this.textContent ?? '';
+      const each = this.style.fontFamily.includes('JetBrains Mono') ? 6 : text.startsWith('i') ? 3 : 9;
+      return { width: text.length * each } as DOMRect;
+    });
+    expect(await webMonospaceFamilies()).toEqual(['JetBrains Mono']);
+    expect([...loaded]).toEqual(['16px "JetBrains Mono"', '16px "Inter"']);
+  });
+
+  it('offers none without web fonts or without layout', async () => {
+    expect(await webMonospaceFamilies()).toEqual([]);
+    Object.defineProperty(document, 'fonts', { configurable: true, value: { forEach: (f: (face: { family: string }) => void) => f({ family: 'JetBrains Mono' }), load: () => Promise.resolve([]) } });
+    expect(await webMonospaceFamilies()).toEqual([]);
   });
 });
 

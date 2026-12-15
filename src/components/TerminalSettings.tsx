@@ -1,7 +1,8 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { DEFAULT_TERMINAL_FONT, SUGGESTED_FONTS, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, fontsAvailable, terminalFontFamily, useTerminalFont } from '../utils/terminalFont';
+import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies } from '../utils/terminalFont';
+import { installedMonospaceFonts } from '../utils/tauri';
 
 const PREVIEW = ['$ git log --oneline -3', '0O 1lI {}[]() -> => != <= _gjpqy', '│ ╭──╮ ✓ ✗ … ⏺'];
 
@@ -27,7 +28,14 @@ export default function TerminalSettings() {
   const [sizeDraft, setSizeDraft] = useState(String(size));
   useEffect(() => { setFamilyDraft(family); }, [family]);
   useEffect(() => { setSizeDraft(String(size)); }, [size]);
-  const suggestions = useMemo(() => { const found = fontsAvailable(SUGGESTED_FONTS); return SUGGESTED_FONTS.filter((name) => found.get(name) !== false); }, []);
+  // The list: the monospaced fonts installed here, as the system's font folders have them, and the page's own
+  const [suggestions, setSuggestions] = useState<string[]>([]);
+  useEffect(() => {
+    let live = true;
+    void Promise.all([installedMonospaceFonts().catch(() => []), webMonospaceFamilies().catch(() => [])])
+      .then(([installed, web]) => { if (live) setSuggestions(offeredFamilies([...installed, ...web])); });
+    return () => { live = false; };
+  }, []);
   const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
 
   const commitFamily = (value = familyDraft) => {
