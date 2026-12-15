@@ -1909,6 +1909,10 @@ const STILL_LAUNCHING: &str = "Refused: Agent MCR has not recorded this session 
 /// True of a session with no row and of one with a row of an earlier build:
 /// without a recorded conversation no restart continues it (`restart_plan`)
 const NO_RECORD: &str = "Refused: Agent MCR has no record of this session's start, so it cannot tell when the session is ready or which conversation a task would reach. Nothing was queued, and trying again does not help. End the session and start a new one, which begins a new conversation; a restart would not continue this one either.";
+/// Why a session at a permission prompt is given no task (D6)
+fn at_prompt(text: &str) -> String {
+    format!("Refused: the session is waiting for the operator ({text}). Only the human answers permission prompts.")
+}
 /// What becomes of a task an earlier build queued for such a session (`Store::end_unrecorded`)
 const UNRECORDED_TASK: &str = "Not typed into the session: Agent MCR has no record of the session's start. Give the task to a new session";
 
@@ -2741,17 +2745,33 @@ impl Store {
     /// At open (MCR-465): a row without a profile, which an earlier build's
     /// `task_assign` made, says nothing of its agent, so a task queued there
     /// would be typed unproven and count as delivered. It ends as failed, and
-    /// its assigner is told as of any (`told` stays as it is). The row stays:
+    /// its assigner is told as of any (`told` stays as it is). One without an
+    /// inbox (the root Supervisor, or a session whose row is gone) cannot be:
+    /// for its tasks the operator gets one `needs_human` report on the
+    /// session, by the tasks' ids and never with their text. The row stays:
     /// it holds what the session's hooks, waits and supervisor gave it, and
     /// takes no new task (`registered`). A task already typed (working) stays
-    /// too: nothing types it again, and the turn's or the session's end ends it
-    fn end_unrecorded(&mut self) {
+    /// too: nothing types it again, and the turn's or the session's end ends it.
+    /// Returns whether a task ended: the caller writes that and the report at
+    /// once, so the next open finds neither to do again
+    fn end_unrecorded(&mut self) -> bool {
         let sessions = &self.sessions;
+        let mut any = false;
+        let mut untold: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for task in self.tasks.values_mut().filter(|t| t.state == "queued" && sessions.get(&t.session).is_some_and(|s| !registered(s))) {
             task.state = "failed".into();
             task.finished = now_ms();
             task.result = Some(UNRECORDED_TASK.into());
+            any = true;
+            if !sessions.contains_key(&task.by) {
+                untold.entry(task.session.clone()).or_default().push(task.id.clone());
+            }
         }
+        for (session, tasks) in untold {
+            let text: String = format!("Tasks queued for this session that were not typed into it: {}. Agent MCR has no record of the session's start, so it takes no task. Have the work given to a new session (task ids: {}).", tasks.len(), tasks.join(", ")).chars().take(MAX_NOTE_TEXT).collect();
+            let _ = self.record_report(&session, "needs_human", &text);
+        }
+        any
     }
 
     /// A queued task for a session, for tests.
@@ -3174,17 +3194,24 @@ impl Store {
     /// session already waits on a prompt. A `status` report is recorded only:
     /// it marks nothing, and the Board shows the session's latest one.
     fn report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
-        let now = now_ms();
         let status = kind == "status";
         // Counted apart, so that a status never takes the room of a needs_human
         // A plan is the harness's record, not a report the session sent
-        if self.reports.iter().filter(|r| r.session == session && r.kind != "plan" && (r.kind == "status") == status && r.created >= now.saturating_sub(600_000)).count() >= MAX_REPORTS_SENT {
+        if self.reports.iter().filter(|r| r.session == session && r.kind != "plan" && (r.kind == "status") == status && r.created >= now_ms().saturating_sub(600_000)).count() >= MAX_REPORTS_SENT {
             return Err(if status {
                 format!("Refused: this session reported its status {MAX_REPORTS_SENT} times in ten minutes. A status report is for an assessment or the end of a review round, not for every step.")
             } else {
                 format!("Refused: this session reported {MAX_REPORTS_SENT} times in ten minutes. Progress that needs nobody belongs in set_status.")
             });
         }
+        self.record_report(session, kind, text)
+    }
+
+    /// `report` without its limit, which is for what an agent sends: also the
+    /// harness's own report on a session (`end_unrecorded`)
+    fn record_report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
+        let now = now_ms();
+        let status = kind == "status";
         let executors = if status { self.executor_lines(session) } else { Vec::new() };
         let tracked = self.sessions.get_mut(session).ok_or("This session is not tracked")?;
         let report = Report {
@@ -5464,7 +5491,7 @@ impl Harness {
         // (D3); the mark is the only file written here
         seq::open(dir, &mut store, read, clean, frozen);
         // After the numbers took the file as it was, so the change is numbered like any other
-        store.end_unrecorded();
+        let ended = store.end_unrecorded();
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
@@ -5490,6 +5517,9 @@ impl Harness {
             // and without the parts left out: the next start finds a file it
             // reads whole, keeps no second copy, and still says what
             // happened. `write` does nothing in a run that kept no file
+            harness.write(&mut lock(&harness.store));
+        } else if ended {
+            // The ended tasks and the report of them, in one write (MCR-465)
             harness.write(&mut lock(&harness.store));
         }
         harness
@@ -9259,7 +9289,7 @@ impl Harness {
     /// Whether a session, as the list shows it, may be given a task
     fn may_take_task(s: &Value) -> Result<(), String> {
         if s["harness"]["attention"]["kind"] == "permission" {
-            return Err(format!("Refused: the session is waiting for the operator ({}). Only the human answers permission prompts.", s["harness"]["attention"]["text"].as_str().unwrap_or("a prompt")));
+            return Err(at_prompt(s["harness"]["attention"]["text"].as_str().unwrap_or("a prompt")));
         }
         // A row of an earlier build without a profile: the runner knows it (MCR-465)
         let profile = s["harness"]["profile"].as_str().filter(|p| !p.is_empty()).or(s["meta"]["profile"].as_str()).unwrap_or("");
@@ -9330,9 +9360,19 @@ impl Harness {
             // For a session this service registered only, decided here again
             // (MCR-465): a row that went since the session was looked up is
             // not made anew, as the runner no longer lists the session
+            let restarting = s.restarting.contains(session);
             let tracked = s.sessions.get_mut(session).ok_or("The session has ended")?;
             if !registered(tracked) {
                 return Err(NO_RECORD.to_string());
+            }
+            // And as it is now: a prompt may have come since the lookup (D6),
+            // or the exit, which swept the open tasks already. A restart
+            // keeps the queue for the new process
+            if let Some(a) = tracked.attention.as_ref().filter(|a| a.kind == "permission") {
+                return Err(at_prompt(&a.text));
+            }
+            if tracked.state == ENDED && !restarting {
+                return Err("The session has ended".into());
             }
             // A task that names what it is about is what the session works on now (MCR-427)
             declare_refs(tracked, &declared);
@@ -19685,6 +19725,112 @@ mod tests {
         assert!(lock(&h.typed).as_ref().unwrap().iter().all(|(id, _)| id != "lead"), "not an Enter either");
         assert_eq!(lock(&h.store).sessions["lead"].state, "idle");
         assert_eq!(lock(&h.store).tasks.len(), 2);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: the root Supervisor (`by` empty) has no inbox, and an
+    /// assigner whose row is gone has none either. The operator is told of
+    /// their tasks by one report on the session, which the next opens neither
+    /// repeat nor lose, also when nothing else was written between them
+    #[cfg(unix)]
+    #[test]
+    fn a_task_of_the_supervisor_ended_at_open_is_reported_once() {
+        const TEXT: &str = "rotate the demo key";
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        let task = |id: &str, state: &str, by: &str| Task { id: id.into(), session: "lead".into(), text: TEXT.into(), state: state.into(), created: 1, started: 0, finished: 0, result: None, by: by.into(), told: false, refs: Vec::new() };
+        h.update(|s| {
+            s.sessions.insert("boss".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
+            s.sessions.insert("lead".into(), Tracked { state: "working".into(), supervisor: Some("boss".into()), cwd: cwd.clone(), ..Tracked::default() });
+            for t in [task("t1", "queued", ""), task("t2", "queued", "gone"), task("t3", "queued", "boss"), task("t4", "working", "")] {
+                s.tasks.insert(t.id.clone(), t);
+            }
+        });
+        drop(h);
+        let mut first = None;
+        for open in 1..=3 {
+            let h = Harness::open(&dir);
+            let store = lock(&h.store);
+            let of = |id: &str| { let t = &store.tasks[id]; (t.state.clone(), t.result.clone()) };
+            for id in ["t1", "t2", "t3"] {
+                assert_eq!(of(id), ("failed".to_string(), Some(UNRECORDED_TASK.to_string())), "open {open}");
+            }
+            assert_eq!(of("t4").0, "working");
+            let [told] = &store.reports[..] else { panic!("open {open}: {:?}", store.reports) };
+            assert_eq!((told.session.as_str(), told.kind.as_str(), told.cwd.as_str()), ("lead", "needs_human", cwd.as_str()));
+            assert!(["t1", "t2"].iter().all(|id| told.text.contains(id)) && !told.text.contains("t3") && !told.text.contains("t4"), "{}", told.text);
+            assert!(!told.text.contains(TEXT) && !store.sessions["lead"].attention.as_ref().unwrap().text.contains(TEXT));
+            assert_eq!(store.open_report("lead").map(|r| &r.id), Some(&told.id));
+            assert_eq!(first.get_or_insert_with(|| told.id.clone()), &told.id, "open {open}");
+            drop(store);
+            // Between the second and the third open the service also works and writes
+            if open == 2 {
+                h.tell_assigners();
+                h.update(|s| s.sessions.get_mut("lead").unwrap().state = "idle".into());
+                assert_eq!(lock(&h.store).messages.values().filter(|m| m.to == "boss").count(), 1);
+            }
+        }
+        // What the Supervisor gets when it asks
+        let h = Harness::open(&dir);
+        let seen = h.tool("task_status", &json!({"task": "t1"})).unwrap();
+        assert_eq!((seen["state"].as_str(), seen["result"].as_str()), (Some("failed"), Some(UNRECORDED_TASK)));
+        let listed = h.tool("reports_list", &json!({"open": true})).unwrap();
+        assert!(matches!(listed["reports"].as_array().map(Vec::as_slice), Some([one]) if one["session"] == "lead"), "{listed}");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: what came between the last look at the session and the
+    /// write that queues. An exit swept the open tasks already, so a task
+    /// queued after it would stay open for good; at a permission prompt none
+    /// is taken (D6). Both are refused as the checks before are. A session
+    /// being restarted keeps its queue for the new process
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_ended_or_asks_before_the_task_is_queued_gets_none() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        let prompt = || Attention { kind: "permission".into(), text: "Bash: ls".into(), since: 1, ..Attention::default() };
+        let asks = "Refused: the session is waiting for the operator (Bash: ls). Only the human answers permission prompts.";
+        for (what, refused) in [("ended", Some("The session has ended")), ("asks", Some(asks)), ("restarts", None)] {
+            for refs in [json!([]), json!(["demo/w-2"])] {
+                h.update(|s| {
+                    s.tasks.clear();
+                    s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "working".into(), cwd: cwd.clone(), ..Tracked::default() })
+                });
+                let (came, go) = runner.hold_after("list", 2);
+                let given = std::thread::scope(|scope| {
+                    let go = go;
+                    let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": refs})));
+                    came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    match what {
+                        "asks" => h.update(|s| s.sessions.get_mut("lead").unwrap().attention = Some(prompt())),
+                        _ => {
+                            if what == "restarts" {
+                                h.update(|s| s.restarting.insert("lead".into()));
+                            }
+                            h.runner_event(&json!({"id": "lead", "event": "exited"}));
+                        }
+                    }
+                    go.send(()).unwrap();
+                    given.join().unwrap()
+                });
+                let store = lock(&h.store);
+                match refused {
+                    Some(why) => {
+                        assert_eq!(given.unwrap_err(), why, "{what}");
+                        assert!(store.tasks.is_empty() && store.sessions["lead"].refs.is_empty(), "{what}: {:?}", store.tasks);
+                    }
+                    None => {
+                        assert_eq!(given.unwrap()["state"], "queued", "{what}");
+                        assert_eq!(store.tasks.len(), 1, "{what}");
+                    }
+                }
+                drop(store);
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+            }
+        }
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
