@@ -272,7 +272,7 @@ it('opens nothing on the click that ends a drag which selected nothing, and hold
 
 it('follows a press over the whole document, and leaves no listener behind', async () => {
   // The mouse listeners on the document; adding the same one twice is one
-  const listeners: Record<string, Set<unknown>> = { mousemove: new Set(), mouseup: new Set() };
+  const listeners: Record<string, Set<unknown>> = { mousemove: new Set(), mouseup: new Set(), dragend: new Set() };
   const listening = () => Object.values(listeners).map(set => set.size);
   for (const [name, change] of [['addEventListener', 'add'], ['removeEventListener', 'delete']] as const) {
     const real = document[name].bind(document) as (...args: unknown[]) => void;
@@ -301,16 +301,35 @@ it('follows a press over the whole document, and leaves no listener behind', asy
     [29, 28, 27, 26, 16, 26, 28].forEach(y => at(el, 'mousemove', y, { buttons }));
     at(label, 'mousemove', 30, { buttons });
     at(label, 'mouseup', 30);
-    expect(listening()).toEqual([0, 0]);
+    expect(listening()).toEqual([0, 0, 0]);
     expect(at(label, 'click', 30)).toBe(false);
     opens(0);
   }
-  // The press ends outside: a later click opens, also one that no press began
-  for (const presses of [true, false]) {
+  // Another button changes nothing: pressed in this message or another one, released before the primary one or after it
+  for (const [el, y] of [[label, 30], [other, 80]] as const) for (const first of [0, 1]) {
     at(label, 'mousedown', 30);
     at(outside, 'mousemove', 10, { buttons: 1 });
-    at(outside, 'mouseup', 10);
-    expect(listening()).toEqual([0, 0]);
+    at(el, 'mousemove', y, { buttons: 1 });
+    at(el, 'mousedown', y, { button: 1, buttons: 5 });
+    at(label, 'mousemove', 30, { buttons: 5 });
+    if (first === 1) at(label, 'mouseup', 30, { button: 1, buttons: 1 });
+    at(label, 'mouseup', 30, { buttons: first ? 0 : 4 });
+    expect(at(label, 'click', 30), `${y} ${first}`).toBe(false);
+    if (first === 0) at(label, 'mouseup', 30, { button: 1 });
+    expect(listening()).toEqual([0, 0, 0]);
+    ['mousedown', 'mouseup', 'click'].forEach(type => at(label, type, 30));
+    expect(open, `${y} ${first}`).toHaveBeenCalledOnce();
+    open.mockClear();
+  }
+  at(label, 'mousedown', 30, { button: 1, buttons: 4 });
+  expect(listening()).toEqual([0, 0, 0]);
+  at(label, 'mouseup', 30, { button: 1 });
+  // The press ends outside, or as a drag of selected text (no mouseup): a later click opens, also one that no press began
+  for (const [el, end] of [[outside, 'mouseup'], [label, 'dragend']] as const) for (const presses of [true, false]) {
+    at(label, 'mousedown', 30);
+    at(outside, 'mousemove', 10, { buttons: 1 });
+    at(el, end, 10);
+    expect(listening()).toEqual([0, 0, 0]);
     if (presses) ['mousedown', 'mouseup'].forEach(type => at(label, type, 30));
     expect(at(label, 'click', 30)).toBe(true);
     opens(1);
@@ -324,10 +343,10 @@ it('follows a press over the whole document, and leaves no listener behind', asy
   }
   // A press whose end was not seen adds no second pair, also in another message, and none is left when they go
   at(other, 'mousedown', 30);
-  expect(listening()).toEqual([1, 1]);
+  expect(listening()).toEqual([1, 1, 1]);
   act(() => root.render(null));
   expect(body.isConnected).toBe(false);
-  expect(listening()).toEqual([0, 0]);
+  expect(listening()).toEqual([0, 0, 0]);
 });
 
 const SETTINGS: ReferenceSettings = {

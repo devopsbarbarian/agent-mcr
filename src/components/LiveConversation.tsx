@@ -93,7 +93,7 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
 // How far, in CSS pixels, the pointer may move in a click that is no drag
 const JITTER = 3;
 
-// The last press in a message, one for all messages: where it was, whether the
+// The last press of the primary button in a message, one for all messages: where it was, whether the
 // pointer has left that place, and whether the click after it ends a drag
 const press = { body: null as Element | null, x: 0, y: 0, moved: false, drag: false };
 
@@ -102,7 +102,7 @@ const press = { body: null as Element | null, x: 0, y: 0, moved: false, drag: fa
 // mouse's state of now, so it can be 0 in a drag that is handled late.
 function track(e: MouseEvent) {
   if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > JITTER) press.moved = true;
-  if (e.type !== 'mouseup') return;
+  if (e.type !== 'mouseup' || e.button) return;
   untrack();
   // Released outside, the press has no click here and holds no later one back
   press.drag = press.moved && !!press.body?.contains(e.target as Node);
@@ -110,6 +110,7 @@ function track(e: MouseEvent) {
 function untrack() {
   document.removeEventListener('mousemove', track, true);
   document.removeEventListener('mouseup', track, true);
+  document.removeEventListener('dragend', untrack, true);
 }
 // The same function at every render, so React runs the cleanup at unmount only
 const untrackAtUnmount = (body: Element | null) => () => {
@@ -162,10 +163,13 @@ const Message = memo(function Message({ text, references }: { text: string; refe
   }, [text, references]);
   return <div className="markdown-body" ref={untrackAtUnmount} dangerouslySetInnerHTML={{ __html: html }}
     onMouseDown={e => {
+      if (e.button) return;
       Object.assign(press, { body: e.currentTarget, x: e.clientX, y: e.clientY, moved: false, drag: false });
       // The same listeners again after a press whose end was not seen: no second pair
       document.addEventListener('mousemove', track, true);
       document.addEventListener('mouseup', track, true);
+      // A drag of selected text ends with this, and no mouseup or click
+      document.addEventListener('dragend', untrack, true);
     }}
     onClick={e => {
       // The browser may leave nothing selected after a drag (Chromium, from just
