@@ -4160,6 +4160,15 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     if all.get("notice").is_some_and(|n| !n.is_null() && StoreNotice::deserialize(n).is_err()) {
         all.remove("notice");
     }
+    // Asked here, where a profile this build cannot read still differs from
+    // none (`lenient_ref`): no bare session is made of it (D6, MCR-518)
+    for session in all.get_mut("sessions").and_then(Value::as_object_mut).into_iter().flat_map(|all| all.values_mut()) {
+        let profile = &session["agentProfile"];
+        if !profile.is_null() && !crate::profiles::ProfileRef::deserialize(profile).is_ok_and(|p| p.allows_auto_review()) {
+            session["reviewCeilingAllows"] = json!(false);
+            session["delegatesAutoReview"] = json!(false);
+        }
+    }
     let schema = all.get("schema").and_then(Value::as_u64).unwrap_or(0);
     if schema > u64::from(STORE_SCHEMA) {
         lost.push(format!("schema {schema} is later than this build's {STORE_SCHEMA}: what this build does not know of it is not carried over"));
@@ -6809,7 +6818,10 @@ impl Harness {
             Some(pending) => pending.worktree().path.clone(),
             None => original_dir.expect("unmanaged working folder"),
         };
+        // Recorded with the ceiling, so a restart, a resume, a fork and a bind
+        // keep to it also when the profile is not known by then (D6, MCR-518)
         let codex_review_ceiling_allows = !supervisor && agent.envelope().surface.uses_auto_root()
+            && chosen.as_ref().is_none_or(|c| c.reference().allows_auto_review())
             && lock(&self.store).review_ceiling_allows(&profile, above.as_deref(), replacing, resume);
         // The inference endpoint (Settings → Inference, MCR-408): the
         // profile's, else the agent's default; read here, with no lock held.
@@ -6997,7 +7009,9 @@ impl Harness {
             below_delivering_lead,
         };
         if install.is_none() && root.is_some() && review_candidate {
-            launch.codex_review = Some(if !codex_review_ceiling_allows {
+            launch.codex_review = Some(if chosen.as_ref().is_some_and(|c| c.profile.role == crate::profiles::Role::Implementer) {
+                Err("implementers always ask the operator")
+            } else if !codex_review_ceiling_allows {
                 Err("the session's permission ceiling requires operator review")
             } else if !launch.codex_review_cwd_supported(self.launch_os()) {
                 Err("Codex cannot pin the reviewer to this folder")
@@ -27500,6 +27514,239 @@ mod tests {
         });
         assert!(!fork(&h, &auto, None));
         stop_test_runner(&dir, server);
+    }
+
+    /// Sessions under a root with the seed's roles and three of the
+    /// operator's: `builder` and `builder-claude` follow the implementer
+    /// rules, `implementer-notes` only sounds like it
+    #[cfg(unix)]
+    struct UnderRoot {
+        h: Harness,
+        home: PathBuf,
+        spawned: Arc<Mutex<Vec<Value>>>,
+        dir: PathBuf,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl UnderRoot {
+        fn new(prefix: &str) -> UnderRoot {
+            let dir = socket_test_dir(prefix);
+            let home = dir.join("home");
+            std::fs::create_dir_all(home.join("work/repo")).unwrap();
+            std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+            let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+            for (name, yaml) in [
+                ("builder", "rules: implementer\nagent: codex\npermissions:\n  mode: workspace-write\n"),
+                ("builder-claude", "rules: implementer\nagent: claude\npermissions:\n  mode: acceptEdits\n"),
+                ("implementer-notes", "agent: codex\npermissions:\n  mode: workspace-write\n"),
+            ] {
+                roles.roles.insert(name.into(), serde_yaml::from_str(yaml).unwrap());
+            }
+            std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
+            let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(home.clone());
+            h.launch_os = Some("linux");
+            UnderRoot { h, home, spawned, dir, server }
+        }
+
+        /// The operator's start of `profile`, with `more` in the request
+        fn start(&self, profile: &str, more: Value) -> String {
+            let mut req = json!({"op": "create", "profile": profile, "cwd": self.home.join("work/repo")});
+            req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            self.h.control(&req).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn executor(&self, under: &str, profile: &str) -> String {
+            self.h.agent_tool(under, "executor_create", &json!({"profile": profile})).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn restart(&self, id: &str) -> String {
+            self.h.tool("session_restart", &json!({"session": id, "force": true})).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn row(&self, id: &str) -> Tracked {
+            lock(&self.h.store).sessions[id].clone()
+        }
+
+        /// Its conversation, with a transcript a resume or a fork finds
+        fn converses(&self, id: &str, conversation: &str) {
+            let day = self.home.join(".codex/sessions/2026/12/10");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join(format!("rollout-2026-12-10T10-00-00-{conversation}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": conversation, "cwd": self.home.join("work/repo"), "thread_source": "user"}}))).unwrap();
+            self.h.update(|s| s.sessions.get_mut(id).unwrap().agent_session = Some(conversation.into()));
+        }
+
+        /// It ended and left the list: only Past knows its conversation
+        fn past(&self, id: &str) {
+            self.h.runner(json!({"op": "forget", "id": id})).unwrap();
+            self.h.update(|s| {
+                s.remember_ended(id, now_ms());
+                s.sessions.remove(id);
+                for t in s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
+                    t.supervisor = None;
+                }
+            });
+        }
+
+        /// Whether a Codex session's line has automatic review; its row says the same
+        fn auto(&self, id: &str) -> bool {
+            let line = session_line(lock(&self.spawned).iter().find(|r| r["id"] == id).unwrap());
+            assert_eq!(line.matches("approvals_reviewer").count(), 1, "{line}");
+            let (auto, t) = (line.contains("auto_review"), self.row(id));
+            let mode = t.effective_mode.unwrap();
+            assert_eq!((t.codex_auto_review, mode.contains("automatic approval review"), mode.contains("operator review requested")), (auto, auto, !auto), "{line}: {mode}");
+            auto
+        }
+
+        /// It asks the operator, and nothing it starts or becomes later is promoted
+        fn asks(&self, id: &str) -> bool {
+            let t = self.row(id);
+            !self.auto(id) && !t.review_ceiling_allows && !t.delegates_auto_review
+        }
+
+        fn stop(self) {
+            drop(self.h);
+            stop_test_runner(&self.dir, self.server);
+        }
+    }
+
+    /// D6 (owner, 15 Dec 2026, MCR-518): the role of the agent profile keeps
+    /// an implementer's requests with the operator, whatever the profile is
+    /// called; every other role, and no role, keeps automatic review
+    #[test]
+    #[cfg(unix)]
+    fn a_codex_implementer_always_asks_the_operator() {
+        let t = UnderRoot::new("mcr-518-own-");
+        for (i, profile) in ["implementer@codex", "implementer@builder"].into_iter().enumerate() {
+            let id = t.start(profile, json!({}));
+            assert!(t.asks(&id), "{profile}");
+            let mode = t.row(&id).effective_mode.unwrap();
+            assert!(mode.contains("implementers always ask the operator"), "{mode}");
+            // A restart of its pin, with a conversation and then without its profile's record
+            let conversation = format!("7b2f6a10-4c3d-4e5f-8a9b-0c1d2e3f4a5{i}");
+            t.converses(&id, &conversation);
+            let id = t.restart(&id);
+            assert!(t.asks(&id), "{profile} restarted");
+            // A fork, and a resume from Past, start with no profile
+            assert!(t.asks(&t.start("codex", json!({"fork": id, "quiet": true, "task": "Why?"}))), "{profile} forked");
+            t.h.update(|s| s.sessions.get_mut(&id).unwrap().agent_profile = None);
+            let id = t.restart(&id);
+            assert!(t.asks(&id), "{profile} restarted bare");
+            t.past(&id);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "{profile} resumed");
+        }
+        for (i, profile) in ["validator@codex", "custom@implementer-notes", "codex"].into_iter().enumerate() {
+            let id = t.start(profile, json!({"role": "implementer"}));
+            assert!(t.auto(&id) && t.row(&id).delegates_auto_review, "{profile}");
+            let conversation = format!("8c3a7b21-5d4e-4f60-9bac-1d2e3f4a5b6{i}");
+            t.converses(&id, &conversation);
+            let id = t.restart(&id);
+            assert!(t.auto(&id), "{profile} restarted");
+            assert!(t.auto(&t.start("codex", json!({"fork": id, "quiet": true, "task": "Why?"}))), "{profile} forked");
+            t.past(&id);
+            let id = t.start("codex", json!({"resume": conversation}));
+            assert!(t.auto(&id), "{profile} resumed");
+            // Resumed as an implementer it asks, and so does what resumes that run
+            t.past(&id);
+            let id = t.start("implementer@codex", json!({"resume": conversation}));
+            assert!(t.asks(&id), "{profile} resumed as an implementer");
+            t.past(&id);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "{profile} resumed after that");
+        }
+        // A lead that delivers keeps its own and passes none on, as before
+        let lead = t.start("lead@codex", json!({}));
+        assert!(t.auto(&lead) && !t.row(&lead).delegates_auto_review);
+        assert!(t.auto(&t.restart(&lead)));
+        t.stop();
+    }
+
+    /// D6 (MCR-518), the second half: a Claude implementer runs no reviewer of
+    /// Codex's, and could start a Codex executor that has one
+    #[test]
+    #[cfg(unix)]
+    fn nothing_below_an_implementer_has_automatic_review() {
+        let t = UnderRoot::new("mcr-518-below-");
+        for profile in ["implementer@claude-opus", "implementer@builder-claude"] {
+            let implementer = t.start(profile, json!({}));
+            assert!(!t.row(&implementer).delegates_auto_review && !t.row(&implementer).review_ceiling_allows, "{profile}");
+            let codex = t.executor(&implementer, "codex");
+            assert!(t.asks(&codex), "{profile}");
+            // Below an executor of its own too, and after its restart
+            let claude = t.executor(&implementer, "claude");
+            let implementer = t.restart(&implementer);
+            assert!(t.asks(&t.executor(&claude, "codex")), "{profile}");
+            let codex = t.restart(&codex);
+            assert!(t.asks(&codex), "{profile} restarted");
+            // Its supervisor gone, or the operator's bind to one that may, promotes nothing
+            let plain = t.start("claude", json!({}));
+            assert!(t.row(&plain).delegates_auto_review);
+            t.h.control(&json!({"op": "bind", "id": codex, "supervisor": plain})).unwrap();
+            let codex = t.restart(&codex);
+            assert!(t.asks(&codex), "{profile}: bound elsewhere");
+            t.past(&implementer);
+            assert!(t.row(&claude).supervisor.is_none());
+            assert!(t.asks(&t.executor(&claude, "codex")), "{profile}: independent");
+        }
+        // A bind below an implementer: refused while the session has automatic
+        // review, else it holds for what that session starts and restarts
+        let implementer = t.start("implementer@claude-opus", json!({}));
+        for profile in ["codex", "validator@codex"] {
+            let id = t.start(profile, json!({}));
+            let refused = t.h.control(&json!({"op": "bind", "id": id, "supervisor": implementer})).unwrap_err();
+            assert!(refused.contains("automatic approval review"), "{refused}");
+            assert!(t.row(&id).supervisor.is_none());
+        }
+        let claude = t.start("claude", json!({}));
+        assert!(t.auto(&t.executor(&claude, "codex")));
+        let claude = t.start("claude", json!({}));
+        t.h.control(&json!({"op": "bind", "id": claude, "supervisor": implementer})).unwrap();
+        assert!(t.asks(&t.executor(&claude, "codex")));
+        assert!(t.asks(&t.executor(&t.restart(&claude), "codex")));
+        t.stop();
+    }
+
+    /// D6 (MCR-518): what a state file says of a session's profile decides
+    /// again when it is read, since this build may not know what wrote it. An
+    /// unreadable record would otherwise read as none, a bare session
+    #[test]
+    fn a_stored_role_this_build_cannot_place_grants_no_automatic_review() {
+        let kept = |profile: Value| {
+            let row = json!({"profile": "codex", "state": "idle", "agentSession": "c", "launched": 5, "agentProfile": profile, "reviewCeilingAllows": true, "delegatesAutoReview": true, "codexAutoReview": true});
+            let (mut store, lost) = read_store(&serde_json::to_vec(&json!({"sessions": {"s": row}})).unwrap()).unwrap();
+            assert!(lost.is_empty(), "{lost:?}");
+            assert!(store.sessions["s"].codex_auto_review, "what the process runs with is a fact");
+            let all = |store: &Store| [store.review_ceiling_allows("codex", Some("s"), None, None), store.review_ceiling_allows("codex", None, Some("s"), None), store.review_ceiling_allows("codex", None, None, Some("c"))];
+            let mut said = all(&store).to_vec();
+            // Written back and read again, when an unreadable record is gone; then from Past
+            store = read_store(&saved(&store).unwrap()).unwrap().0;
+            said.extend(all(&store));
+            store.remember_ended("s", 6);
+            store.sessions.clear();
+            said.push(store.review_ceiling_allows("codex", None, None, Some("c")));
+            assert!(said.iter().all(|s| *s == said[0]), "{said:?}");
+            said[0]
+        };
+        assert!(kept(Value::Null), "a bare session");
+        for role in ["validator", "lead", "custom", "sre", "backlog"] {
+            assert!(kept(json!({"id": "x@y", "role": role})), "{role}");
+        }
+        assert!(kept(json!({"id": "x@y", "role": "validator", "ceiling": {"id": "lead@lead", "role": "lead"}})));
+        for profile in [
+            json!({"id": "implementer@x", "role": "implementer"}),
+            json!({"id": "implementer@x", "role": "implementer", "lowered": true, "ceiling": {"id": "lead@lead", "role": "lead"}}),
+            // Started under one, whose own row may be gone
+            json!({"id": "validator@x", "role": "validator", "ceiling": {"id": "implementer@x", "role": "implementer"}}),
+            json!({"id": "validator@x", "role": "validator", "ceiling": {"id": "custom@y", "role": "custom", "ceiling": {"id": "implementer@x", "role": "implementer"}}}),
+            // A role of a later build, none, and records this build cannot read
+            json!({"id": "builder@x", "role": "builder"}),
+            json!({"id": "x@y"}),
+            json!({"id": "x@y", "role": 7}),
+            json!("implementer@x"),
+        ] {
+            assert!(!kept(profile.clone()), "{profile}");
+        }
     }
 
     #[test]
