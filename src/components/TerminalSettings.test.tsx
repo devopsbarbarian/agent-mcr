@@ -2,7 +2,7 @@
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
-import TerminalSettings from './TerminalSettings';
+import TerminalSettings, { oneKeyApart } from './TerminalSettings';
 import { DEFAULT_TERMINAL_FONT, useTerminalFont } from '../utils/terminalFont';
 
 let root: Root; let host: HTMLDivElement;
@@ -27,11 +27,12 @@ beforeEach(async () => {
 afterEach(() => { act(() => root.unmount()); host.remove(); vi.restoreAllMocks(); });
 
 it('takes a typed family on Enter or when the field is left, not while it is typed', async () => {
-  await type(field('Terminal font'), 'Fira');
+  await type(field('Terminal font'), 'My');
   expect(font().family).toBe('');
-  await type(field('Terminal font'), 'Fira Code');
+  await type(field('Terminal font'), 'My Mono');
+  expect(font().family).toBe('');
   await enter(field('Terminal font'));
-  expect(font().family).toBe('Fira Code');
+  expect(font().family).toBe('My Mono');
   await type(field('Terminal font'), ' Hack, serif ');
   await leave(field('Terminal font'));
   expect(font().family).toBe('Hack serif');
@@ -41,6 +42,30 @@ it('takes a typed family on Enter or when the field is left, not while it is typ
 it('takes a family picked from the list at once', async () => {
   await type(field('Terminal font'), 'Menlo');
   expect(font().family).toBe('Menlo');
+  // From one name in the list to another of the same length but one: still a pick
+  await type(field('Terminal font'), 'Monaco');
+  expect(font().family).toBe('Monaco');
+});
+
+it('takes no name in the list that is passed while typing a longer one', async () => {
+  for (const typed of ['H', 'Ha', 'Hac', 'Hack', 'Hack ', 'Hack N']) await type(field('Terminal font'), typed);
+  expect(font().family).toBe('');
+  // Deleting back down to a listed name is typing too
+  for (const typed of ['Hack ', 'Hack']) await type(field('Terminal font'), typed);
+  expect(font().family).toBe('');
+  await leave(field('Terminal font'));
+  expect(font().family).toBe('Hack');
+});
+
+it('tells one typed or deleted character from a replaced text', () => {
+  expect(oneKeyApart('Hac', 'Hack')).toBe(true);
+  expect(oneKeyApart('Hack', 'Hac')).toBe(true);
+  expect(oneKeyApart('Hck', 'Hack')).toBe(true);
+  expect(oneKeyApart('', 'M')).toBe(true);
+  expect(oneKeyApart('', 'Menlo')).toBe(false);
+  expect(oneKeyApart('Menlo', 'Monaco')).toBe(false);
+  expect(oneKeyApart('Hack', 'Hack')).toBe(false);
+  expect(oneKeyApart('Hacx', 'Hack')).toBe(false);
 });
 
 it('takes a size in range as it is typed, and puts one out of range inside it when the field is left', async () => {

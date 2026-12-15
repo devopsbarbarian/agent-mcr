@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, normalizeTerminalFont, terminalFontFamily, useTerminalFont } from './terminalFont';
+import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, fontsAvailable, normalizeTerminalFont, terminalFontFamily, useTerminalFont, whenFontLoads } from './terminalFont';
 
 describe('the terminal font setting', () => {
   beforeEach(() => { useTerminalFont.getState().reset(); });
@@ -11,6 +11,9 @@ describe('the terminal font setting', () => {
     expect(cleanFamily('Evil", serif; } body { color: red')).toBe('Evil serif body color red');
     expect(cleanFamily('a\\b,c\'d')).toBe('abcd');
     expect(cleanFamily('Font+One_2.0-x')).toBe('Font+One_2.0-x');
+    expect(cleanFamily('Fira\u00a0Code')).toBe('Fira Code');
+    expect(cleanFamily('Fira\tCode\n')).toBe('Fira Code');
+    expect(cleanFamily('Fira "Code"')).toBe('Fira Code');
     expect(cleanFamily('x'.repeat(80))).toHaveLength(64);
     expect(cleanFamily(42)).toBe('');
     expect(cleanFamily(undefined)).toBe('');
@@ -72,5 +75,60 @@ describe('whether a font can be drawn', () => {
   it('cannot tell without layout, and the default list is always there', () => {
     expect(fontAvailable('Fira Code')).toBeNull();
     expect(fontAvailable('')).toBe(true);
+  });
+
+  it('measures the generic families once for a whole list', () => {
+    layout(['Fira Code', 'Menlo']);
+    const found = fontsAvailable(['Fira Code', 'Menlo', 'Nope Mono']);
+    expect([...found]).toEqual([['Fira Code', true], ['Menlo', true], ['Nope Mono', false]]);
+    // Three generic widths, then at most three per name
+    expect(vi.mocked(HTMLElement.prototype.getBoundingClientRect).mock.calls.length).toBeLessThanOrEqual(3 + 3 * 3);
+  });
+});
+
+describe('a web font of the page', () => {
+  // Two faces of the family; a load of the regular one resolves with the faces it loaded
+  type Face = { family: string; weight: string; status: string };
+  let faces: Face[] = [];
+  let resolve: (faces: Face[]) => void = () => {};
+  const load = vi.fn((font: string) => { void font; return new Promise<Face[]>(r => { resolve = r; }); });
+  beforeEach(() => {
+    faces = [{ family: '"JetBrains Mono"', weight: '400', status: 'unloaded' }, { family: '"JetBrains Mono"', weight: '600', status: 'unloaded' }];
+    load.mockClear();
+    // check() says true before a load, as WebKit does: it must not be what decides
+    Object.defineProperty(document, 'fonts', { configurable: true, value: { forEach: (f: (face: Face) => void) => faces.forEach(f), check: () => true, load } });
+  });
+  afterEach(() => { Reflect.deleteProperty(document, 'fonts'); });
+
+  it('counts as available before it has loaded', () => {
+    expect(fontAvailable('JetBrains Mono')).toBe(true);
+  });
+
+  it('calls back once a face that was not loaded has loaded', async () => {
+    const then = vi.fn();
+    whenFontLoads('JetBrains Mono', 14, then);
+    expect(load).toHaveBeenCalledWith('14px "JetBrains Mono"');
+    faces[0].status = 'loaded';
+    resolve([faces[0]]);
+    await Promise.resolve();
+    expect(then).toHaveBeenCalledTimes(1);
+  });
+
+  it('calls nothing when the face asked for was loaded already, though another face is not', async () => {
+    faces[0].status = 'loaded';
+    const then = vi.fn();
+    whenFontLoads('JetBrains Mono', 14, then);
+    resolve([faces[0]]);
+    await Promise.resolve();
+    expect(then).not.toHaveBeenCalled();
+  });
+
+  it('asks nothing for a family whose faces have all loaded, or that is no web font', () => {
+    faces.forEach(face => { face.status = 'loaded'; });
+    const then = vi.fn();
+    whenFontLoads('JetBrains Mono', 14, then);
+    whenFontLoads('Fira Code', 14, then);
+    whenFontLoads('', 14, then);
+    expect(load).not.toHaveBeenCalled();
   });
 });

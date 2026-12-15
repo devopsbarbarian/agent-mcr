@@ -30,7 +30,7 @@ export const SUGGESTED_FONTS = [
  */
 export function cleanFamily(raw: unknown): string {
   if (typeof raw !== 'string') return '';
-  return raw.replace(/[^\p{L}\p{N} ._+-]/gu, '').replace(/\s+/g, ' ').trim().slice(0, MAX_FAMILY).trim();
+  return raw.replace(/\s+/gu, ' ').replace(/[^\p{L}\p{N} ._+-]/gu, '').replace(/ +/g, ' ').trim().slice(0, MAX_FAMILY).trim();
 }
 
 /** A whole number of pixels inside the allowed range; the default for anything that is not a number. */
@@ -52,18 +52,36 @@ export function terminalFontFamily(family: string): string {
   return name ? `"${name}", ${TERMINAL_FONT_FALLBACK}` : TERMINAL_FONT_FALLBACK;
 }
 
+/** The page's web font faces of a family, such as the JetBrains Mono the app bundles. */
+function webFaces(name: string): FontFace[] {
+  const fonts = typeof document === 'undefined' ? undefined : document.fonts;
+  const faces: FontFace[] = [];
+  if (!name || !fonts || typeof fonts.forEach !== 'function') return faces;
+  fonts.forEach((face) => { if (face.family.replace(/^["']|["']$/g, '') === name) faces.push(face); });
+  return faces;
+}
+
 /**
- * Whether this window can draw `family`, or null when it cannot tell (no
+ * Whether this window can draw each family, or null where it cannot tell (no
  * layout). Text in a missing family falls back to the generic one, so its
  * width matches that of the generic family alone for each of three.
  *
  * Measured as page text, never on a canvas: WebKit's canvas does not draw a
  * user-installed font (~/Library/Fonts) even where the page does.
  */
-export function fontAvailable(family: string): boolean | null {
-  const name = cleanFamily(family);
-  if (!name) return true;
-  if (typeof document === 'undefined' || !document.body) return null;
+export function fontsAvailable(families: readonly string[]): Map<string, boolean | null> {
+  const found = new Map<string, boolean | null>();
+  const unknown: string[] = [];
+  for (const family of families) {
+    const name = cleanFamily(family);
+    if (!name || webFaces(name).length) found.set(family, true);
+    else unknown.push(family);
+  }
+  if (!unknown.length) return found;
+  if (typeof document === 'undefined' || !document.body) {
+    for (const family of unknown) found.set(family, null);
+    return found;
+  }
   const probe = document.createElement('span');
   probe.setAttribute('aria-hidden', 'true');
   probe.textContent = 'mmmmmmmmmmlli10OQ@#';
@@ -73,11 +91,35 @@ export function fontAvailable(family: string): boolean | null {
     const width = (font: string) => { probe.style.fontFamily = font; return probe.getBoundingClientRect().width; };
     const generics = ['monospace', 'serif', 'sans-serif'];
     const alone = generics.map(width);
-    if (alone.every(w => !w)) return null;
-    return generics.some((generic, i) => width(`"${name}", ${generic}`) !== alone[i]);
+    const laidOut = alone.some((w) => w > 0);
+    for (const family of unknown) {
+      const name = cleanFamily(family);
+      found.set(family, laidOut ? generics.some((generic, i) => width(`"${name}", ${generic}`) !== alone[i]) : null);
+    }
   } finally {
     probe.remove();
   }
+  return found;
+}
+
+/** One family's answer from `fontsAvailable`. */
+export function fontAvailable(family: string): boolean | null {
+  return fontsAvailable([family]).get(family) ?? null;
+}
+
+/**
+ * Calls `then` when a web font of `family` has finished loading a face that
+ * was not loaded yet. xterm measures its cells when the font is set, so a web
+ * font that loads later would leave it with the fallback's cells.
+ *
+ * Asks each face's status, not `document.fonts.check`: WebKit answers true
+ * for a web font that has not loaded.
+ */
+export function whenFontLoads(family: string, size: number, then: () => void): void {
+  const name = cleanFamily(family);
+  const pending = new Set(webFaces(name).filter((face) => face.status !== 'loaded'));
+  if (!pending.size) return;
+  document.fonts.load(`${size}px "${name}"`).then((loaded) => { if (loaded.some((face) => pending.has(face))) then(); }, () => {});
 }
 
 interface TerminalFontState extends TerminalFont {

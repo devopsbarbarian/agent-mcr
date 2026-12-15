@@ -1,9 +1,18 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { DEFAULT_TERMINAL_FONT, SUGGESTED_FONTS, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, terminalFontFamily, useTerminalFont } from '../utils/terminalFont';
+import { DEFAULT_TERMINAL_FONT, SUGGESTED_FONTS, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, fontsAvailable, terminalFontFamily, useTerminalFont } from '../utils/terminalFont';
 
 const PREVIEW = ['$ git log --oneline -3', '0O 1lI {}[]() -> => != <= _gjpqy', '│ ╭──╮ ✓ ✗ … ⏺'];
+
+/** Whether `next` is `before` with one character typed or deleted, as typing changes a field. */
+export function oneKeyApart(before: string, next: string): boolean {
+  if (Math.abs(before.length - next.length) !== 1) return false;
+  const [long, short] = before.length > next.length ? [before, next] : [next, before];
+  let i = 0;
+  while (i < short.length && long[i] === short[i]) i++;
+  return long.slice(i + 1) === short.slice(i);
+}
 
 /** Settings → Terminal: the font and size every hosted terminal draws in. */
 export default function TerminalSettings() {
@@ -12,12 +21,13 @@ export default function TerminalSettings() {
   const setFont = useTerminalFont((s) => s.setFont);
   const reset = useTerminalFont((s) => s.reset);
   // Typed text is a draft until Enter, leaving the field, or a pick from the list:
-  // a half-typed name would make every terminal measure its cells again
+  // a half-typed name would make every terminal measure its cells again. A pick replaces
+  // the text at once, so "Hack" typed on the way to "Hack Nerd Font Mono" is no pick
   const [familyDraft, setFamilyDraft] = useState(family);
   const [sizeDraft, setSizeDraft] = useState(String(size));
   useEffect(() => { setFamilyDraft(family); }, [family]);
   useEffect(() => { setSizeDraft(String(size)); }, [size]);
-  const suggestions = useMemo(() => SUGGESTED_FONTS.filter((name) => fontAvailable(name) !== false), []);
+  const suggestions = useMemo(() => { const found = fontsAvailable(SUGGESTED_FONTS); return SUGGESTED_FONTS.filter((name) => found.get(name) !== false); }, []);
   const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
 
   const commitFamily = (value = familyDraft) => {
@@ -51,8 +61,10 @@ export default function TerminalSettings() {
               type="text" className="hs-local-field" aria-label="Terminal font" list="hs-terminal-fonts" placeholder="Default" spellCheck={false} maxLength={64}
               value={familyDraft}
               onChange={(e) => {
-                setFamilyDraft(e.target.value);
-                if (suggestions.includes(e.target.value)) commitFamily(e.target.value);
+                const value = e.target.value;
+                const picked = suggestions.includes(value) && !oneKeyApart(familyDraft, value);
+                setFamilyDraft(value);
+                if (picked) commitFamily(value);
               }}
               onBlur={() => commitFamily()}
               onKeyDown={(e) => { if (e.key === 'Enter') commitFamily(); }}
@@ -72,7 +84,7 @@ export default function TerminalSettings() {
             onKeyDown={(e) => { if (e.key === 'Enter') commitSize(); }}
           />}
         />
-        <div className="hs-font-preview" aria-label="Terminal font preview" style={{ fontFamily: terminalFontFamily(family), fontSize: size }}>
+        <div className="hs-font-preview" role="figure" aria-label="Terminal font preview" style={{ fontFamily: terminalFontFamily(family), fontSize: size }}>
           {PREVIEW.map((line) => <div key={line}>{line}</div>)}
         </div>
         <SettingRow

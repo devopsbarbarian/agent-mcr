@@ -19,6 +19,7 @@ import AgentsSettings from './AgentsSettings';
 import FeaturesSettings, { FeatureGate } from './FeaturesSettings';
 import TerminalSettings from './TerminalSettings';
 import { FEATURE } from '../utils/features';
+import { documentWindowPath } from '../utils/documentWindow';
 
 // Agent MCR's own tabs in the workbench's Settings dialog: about, the
 // terminal font, the harnesses, the roles, the local model server, the plugins to switch. The reader, the journal, the workbench
@@ -88,7 +89,8 @@ export function appSettingsTabs(): SettingsTab[] {
     { id: 'roles', label: 'Roles', icon: <Users size={15} />, group: 'Workspace & Agent', order: 71, render: () => <FeatureGate id={FEATURE.supervision}><RolesSettings /></FeatureGate> },
     { id: 'inference', label: 'Inference', icon: <Server size={15} />, group: 'Workspace & Agent', order: 72, render: () => <FeatureGate id={FEATURE.localModel}><InferenceSettingsPage /></FeatureGate> },
     { id: 'links', label: 'Links', icon: <Link2 size={15} />, group: 'Workspace & Agent', order: 73, render: () => <FeatureGate id={FEATURE.referenceLinks}><ReferenceLinksSettings /></FeatureGate> },
-    { id: 'terminal', label: 'Terminal', icon: <SquareTerminal size={15} />, group: 'Application', order: 15, render: () => <TerminalSettings /> },
+    // A memory window has no terminals, and the main window would not see a change made there
+    ...(documentWindowPath ? [] : [{ id: 'terminal', label: 'Terminal', icon: <SquareTerminal size={15} />, group: 'Application', order: 15, render: () => <TerminalSettings /> }]),
     { id: 'features', label: 'Features', icon: <FlaskConical size={15} />, group: 'Application', order: 80, render: () => <FeaturesSettings /> },
     pluginsTab(pluginRegistry.workbench, <>Plugins are auto-discovered from <code>src/plugins/*/index.ts(x)</code>.</>),
   ];
