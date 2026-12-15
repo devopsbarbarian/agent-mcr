@@ -688,7 +688,8 @@ describe('the terminal font (Settings → Terminal)', () => {
       Object.defineProperty(document, 'fonts', { configurable: true, value: {
         forEach: (f: (face: { family: string; status: string }) => void) => f(face),
         check: () => true,
-        load: () => new Promise(resolve => { loaded = () => { face.status = 'loaded'; resolve([face]); }; }),
+        // Only the regular face is asked to load here; the bold one never comes
+        load: (font: string) => new Promise(resolve => { if (!font.startsWith('bold')) loaded = () => { face.status = 'loaded'; resolve([face]); }; }),
       } });
       // Every family set on the terminal, in order
       writes = [];
@@ -715,6 +716,16 @@ describe('the terminal font (Settings → Terminal)', () => {
       await act(async () => { loaded(); });
       expect(writes).toEqual([]);
       await act(async () => root.render(<TerminalPane id="font-web-kept" active={false}/>));
+      expect(writes).toEqual([TERMINAL_FONT_FALLBACK, list]);
+    });
+
+    it('measures a kept terminal on its next mount though the setting moved away and back while the font loaded', async () => {
+      await act(async () => root.render(<TerminalPane id="font-web-back" active={false}/>));
+      await act(async () => root.render(<div/>));
+      useTerminalFont.getState().setFont({ family: 'Menlo' });
+      await act(async () => { loaded(); });
+      useTerminalFont.getState().setFont({ family: 'JetBrains Mono' });
+      await act(async () => root.render(<TerminalPane id="font-web-back" active={false}/>));
       expect(writes).toEqual([TERMINAL_FONT_FALLBACK, list]);
     });
 

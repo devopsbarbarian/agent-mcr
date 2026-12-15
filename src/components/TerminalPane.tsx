@@ -189,8 +189,9 @@ export default function TerminalPane({ id, name, active, focusOnMount = false, o
   const refitSoon = useRef<() => void>(() => {});
   // A web font set before it loaded (the app's own JetBrains Mono) left xterm with the fallback's cells
   const measureOnLoad = (t: Terminal, font: TerminalFont) => whenFontLoads(font.family, font.size, () => {
-    if (useTerminalFont.getState().family !== font.family) return;
-    if (term.current === t) { remeasure(t); refitSoon.current(); } else unmeasured.add(t);
+    // Kept, it is measured when shown, whatever the setting is then: it may come back to this font
+    if (term.current !== t) unmeasured.add(t);
+    else if (useTerminalFont.getState().family === font.family) { remeasure(t); refitSoon.current(); }
   });
   const [ended, setEnded] = useState(false);
   // A kept terminal the runner could not go on with is let go, and the pane mounts a new one (review 17088)

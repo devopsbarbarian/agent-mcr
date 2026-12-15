@@ -90,35 +90,42 @@ describe('a web font of the page', () => {
   // Two faces of the family; a load of the regular one resolves with the faces it loaded
   type Face = { family: string; weight: string; status: string };
   let faces: Face[] = [];
-  let resolve: (faces: Face[]) => void = () => {};
-  const load = vi.fn((font: string) => { void font; return new Promise<Face[]>(r => { resolve = r; }); });
+  const resolvers = new Map<string, (faces: Face[]) => void>();
+  const resolve = (font: string, loaded: Face[]) => resolvers.get(font)!(loaded);
+  const load = vi.fn((font: string) => new Promise<Face[]>(r => { resolvers.set(font, r); }));
   beforeEach(() => {
     faces = [{ family: '"JetBrains Mono"', weight: '400', status: 'unloaded' }, { family: '"JetBrains Mono"', weight: '600', status: 'unloaded' }];
-    load.mockClear();
+    load.mockClear(); resolvers.clear();
     // check() says true before a load, as WebKit does: it must not be what decides
     Object.defineProperty(document, 'fonts', { configurable: true, value: { forEach: (f: (face: Face) => void) => faces.forEach(f), check: () => true, load } });
   });
   afterEach(() => { Reflect.deleteProperty(document, 'fonts'); });
 
-  it('counts as available before it has loaded', () => {
+  it('counts as available before it has loaded, in any case of letters, as CSS matches it', () => {
     expect(fontAvailable('JetBrains Mono')).toBe(true);
+    expect(fontAvailable('jetbrains mono')).toBe(true);
   });
 
   it('calls back once a face that was not loaded has loaded', async () => {
     const then = vi.fn();
-    whenFontLoads('JetBrains Mono', 14, then);
-    expect(load).toHaveBeenCalledWith('14px "JetBrains Mono"');
+    whenFontLoads('jetbrains mono', 14, then);
+    expect(load.mock.calls.map(([font]) => font)).toEqual(['14px "jetbrains mono"', 'bold 14px "jetbrains mono"']);
     faces[0].status = 'loaded';
-    resolve([faces[0]]);
+    resolve('14px "jetbrains mono"', [faces[0]]);
     await Promise.resolve();
     expect(then).toHaveBeenCalledTimes(1);
+    // The bold face, which xterm's bold text uses, loads later: measured again
+    faces[1].status = 'loaded';
+    resolve('bold 14px "jetbrains mono"', [faces[1]]);
+    await Promise.resolve();
+    expect(then).toHaveBeenCalledTimes(2);
   });
 
   it('calls nothing when the face asked for was loaded already, though another face is not', async () => {
     faces[0].status = 'loaded';
     const then = vi.fn();
     whenFontLoads('JetBrains Mono', 14, then);
-    resolve([faces[0]]);
+    resolve('14px "JetBrains Mono"', [faces[0]]);
     await Promise.resolve();
     expect(then).not.toHaveBeenCalled();
   });

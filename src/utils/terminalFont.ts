@@ -57,7 +57,8 @@ function webFaces(name: string): FontFace[] {
   const fonts = typeof document === 'undefined' ? undefined : document.fonts;
   const faces: FontFace[] = [];
   if (!name || !fonts || typeof fonts.forEach !== 'function') return faces;
-  fonts.forEach((face) => { if (face.family.replace(/^["']|["']$/g, '') === name) faces.push(face); });
+  const wanted = name.toLowerCase();
+  fonts.forEach((face) => { if (face.family.replace(/^["']|["']$/g, '').toLowerCase() === wanted) faces.push(face); });
   return faces;
 }
 
@@ -108,9 +109,10 @@ export function fontAvailable(family: string): boolean | null {
 }
 
 /**
- * Calls `then` when a web font of `family` has finished loading a face that
- * was not loaded yet. xterm measures its cells when the font is set, so a web
- * font that loads later would leave it with the fallback's cells.
+ * Calls `then` each time a web font of `family` finishes loading a face that
+ * was not loaded yet, regular or bold. xterm measures its cells when the font
+ * is set, so a web font that loads later would leave it with the fallback's
+ * cells.
  *
  * Asks each face's status, not `document.fonts.check`: WebKit answers true
  * for a web font that has not loaded.
@@ -119,7 +121,9 @@ export function whenFontLoads(family: string, size: number, then: () => void): v
   const name = cleanFamily(family);
   const pending = new Set(webFaces(name).filter((face) => face.status !== 'loaded'));
   if (!pending.size) return;
-  document.fonts.load(`${size}px "${name}"`).then((loaded) => { if (loaded.some((face) => pending.has(face))) then(); }, () => {});
+  for (const weight of ['', 'bold ']) {
+    document.fonts.load(`${weight}${size}px "${name}"`).then((loaded) => { if (loaded.some((face) => pending.has(face))) then(); }, () => {});
+  }
 }
 
 interface TerminalFontState extends TerminalFont {
