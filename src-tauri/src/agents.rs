@@ -1344,12 +1344,16 @@ impl Adapter for Claude {
 /// a rule cannot carry refuses the launch (MCR-407 P1-3): the guard is
 /// never dropped in silence
 pub fn config_guard(config_dir: &Path) -> Result<Vec<String>, String> {
-    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code", false)?.map(|dir| deny_rules(&dir)).unwrap_or_default())
+    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code", false)?.map(|dir| deny_rule(&dir)).into_iter().collect())
 }
 
-/// The guard's two rules, in Claude Code's syntax for absolute paths
-fn deny_rules(dir: &str) -> Vec<String> {
-    ["Edit", "Write"].map(|tool| format!("{tool}(/{dir}/**)")).to_vec()
+/// The guard's one rule, in Claude Code's syntax for absolute paths. An
+/// `Edit` rule with a path covers every file tool that writes, `Write` and
+/// `NotebookEdit` too. Claude Code never matches a `Write` rule with a path
+/// and warns of one at each start (MCR-494); Qwen Code 0.29.4 matches one,
+/// but its `Edit` covers the same tools (`EDIT_TOOLS`, `rule-parser.ts`)
+fn deny_rule(dir: &str) -> String {
+    format!("Edit(/{dir}/**)")
 }
 
 /// What Claude Code's rule syntax would read as more than a path: the
@@ -2019,13 +2023,12 @@ impl Qwen {
         };
         // The profile's rules, its creator's among them, are checked in `profile_words`
         let mut w = self.profile_words(&p)?;
-        let guard = qwen_guard_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")))?.map(|d| deny_rules(&d)).unwrap_or_default();
-        let guard: Vec<String> = guard.into_iter().filter(|r| !p.tools.deny.contains(r)).collect();
+        let guard = qwen_guard_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")))?.map(|d| deny_rule(&d)).filter(|r| !p.tools.deny.contains(r));
         // The whole list as Qwen Code will read it (review round 2, P1-6)
-        if let Some(fault) = guard.iter().find_map(|r| qwen_rule_fault(r)) {
+        if let Some(fault) = guard.as_deref().and_then(qwen_rule_fault) {
             return Err(fault);
         }
-        w.extend(guard.into_iter().map(|r| format!("--exclude-tools={r}")));
+        w.extend(guard.map(|r| format!("--exclude-tools={r}")));
         Ok(w)
     }
 
@@ -3516,7 +3519,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--exclude-tools=Write(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );
@@ -3671,7 +3674,7 @@ mod tests {
         let l = Launch { agent: Some(&denies), settings: "/cfg/qwen-hooks.json", ..qwen_launch() };
         let unix = shell_words(&with_host_os("macos", || command_line(&l)).unwrap());
         let at = unix.iter().position(|w| w == "qwen").unwrap();
-        assert_eq!(unix[at + 1..at + 6], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)", "--exclude-tools=Edit(//cfg/**)", "--exclude-tools=Write(//cfg/**)"]);
+        assert_eq!(unix[at + 1..at + 6], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)", "--exclude-tools=Edit(//cfg/**)", "--mcp-config"]);
         // On Windows the guard is not passed (`config_guard`), the profile's own rule is
         assert_eq!(with_host_os("windows", || windows_args(&l)).unwrap()[1..4], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)"]);
         // `auto` is its Auto rung, which `check` refuses; `yolo` is none
@@ -3862,9 +3865,9 @@ mod tests {
     fn role_sessions_are_kept_out_of_the_config_folder() {
         with_host_os("macos", || {
             let guard = config_guard(Path::new("/Users/me/Library/Application Support/agent-mcr/")).unwrap();
-            assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)", "Write(//Users/me/Library/Application Support/agent-mcr/**)"]);
+            assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)"]);
             // `%` is a plain character in a rule, and the line is shell-quoted (MCR-407 P1-3)
-            assert_eq!(config_guard(Path::new("/home/me/.config 100%/agent-mcr")).unwrap(), ["Edit(//home/me/.config 100%/agent-mcr/**)", "Write(//home/me/.config 100%/agent-mcr/**)"]);
+            assert_eq!(config_guard(Path::new("/home/me/.config 100%/agent-mcr")).unwrap(), ["Edit(//home/me/.config 100%/agent-mcr/**)"]);
             // A path a rule cannot carry refuses, rather than a broken rule or none
             for dir in ["/Users/o'neil/cfg", "/c[f]g", "/a*b", "/a(b)", "relative", "/a\nb"] {
                 assert!(config_guard(Path::new(dir)).unwrap_err().contains("cannot be written as a deny rule"), "{dir}");
@@ -3874,7 +3877,12 @@ mod tests {
             // A bare launch carries the guard too, as every launch goes through a profile (MCR-407)
             let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
             let words = shell_words(&command_line(&bare).unwrap());
-            assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "Write(//cfg/**)"]), "{words:?}");
+            assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "--allowedTools"]), "{words:?}");
+            // An operator's own `Write` rule stays as written, before the guard (MCR-494)
+            let mut own = full_claude();
+            own.tools.deny = vec!["Write(//cfg/**)".into()];
+            let words = shell_words(&command_line(&Launch { agent: Some(&own), ..bare }).unwrap());
+            assert!(words.windows(4).any(|w| w == ["--disallowedTools", "Write(//cfg/**)", "Edit(//cfg/**)", "--allowedTools"]), "{words:?}");
         });
         // On Windows no path rule is passed (a documented limit), and nothing is refused for it
         assert_eq!(with_host_os("windows", || config_guard(Path::new("C:\\Users\\me\\agent-mcr"))).unwrap(), Vec::<String>::new());
@@ -3928,12 +3936,10 @@ mod tests {
                     }
                 }
             }
-            // Qwen Code launches in a folder with a literal `@`, with both rules naming it as it is
+            // Qwen Code launches in a folder with a literal `@`, with its rule naming it as it is
             let l = bare_of("qwen", "/home/team@work/.config/agent-mcr/qwen-settings.json", "/home/team@work/.config/agent-mcr/qwen-mcp.json");
             let line = command_line(&l).unwrap();
-            for tool in ["Edit", "Write"] {
-                assert!(line.contains(&format!("'--exclude-tools={tool}(//home/team@work/.config/agent-mcr/**)'")), "{line}");
-            }
+            assert!(line.contains("'--exclude-tools=Edit(//home/team@work/.config/agent-mcr/**)'"), "{line}");
             // Where no deny can be written, OpenCode's edit rung asks
             let l = Launch { profile: "opencode", exe: "/x/mcr", ..Default::default() };
             assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
@@ -4117,7 +4123,7 @@ mod tests {
         // A bare launch is its adapter's bare profile with the harness rules
         // (MCR-414) and the guard (MCR-407)
         let bare = with_host_os("macos", || command_line(&Launch { profile: "claude", settings: "/cfg/s", ..Default::default() })).unwrap();
-        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' 'Write(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
+        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 
@@ -4331,7 +4337,8 @@ mod tests {
 
     /// MCR-407: every agent's bare launch carries the guard its envelope
     /// declares, on Unix; and an agent with deny lists carries them on a
-    /// supervised or root launch too
+    /// supervised or root launch too. The deny is the one `Edit` rule, which
+    /// covers every file tool: Claude Code warns of a `Write` one (MCR-494)
     #[test]
     fn every_bare_launch_carries_its_guard() {
         with_host_os("macos", || {
@@ -4348,9 +4355,12 @@ mod tests {
                             "qwen" => format!("--exclude-tools={r}"),
                             _ => r.to_string(),
                         };
-                        assert!(words.contains(&flag("Edit(//cfg/**)")) && words.contains(&flag("Write(//cfg/**)")), "{}: {line}", a.id());
-                        for root in [Launch { auto_root: Some("~/work"), ..bare_of(a.id(), &settings, &mcp) }, Launch { plan_first: true, ..bare_of(a.id(), &settings, &mcp) }] {
-                            assert!(shell_words(&command_line(&root).unwrap()).contains(&flag("Edit(//cfg/**)")), "{}", a.id());
+                        let id = Some("11111111-2222-3333-4444-555555555555");
+                        let bare = || bare_of(a.id(), &settings, &mcp);
+                        for l in [bare(), Launch { auto_root: Some("~/work"), ..bare() }, Launch { plan_first: true, ..bare() }, Launch { agent_session: None, resume: id, ..bare() }] {
+                            let words = shell_words(&command_line(&l).unwrap());
+                            let guard: Vec<_> = words.iter().filter(|w| w.contains("(//cfg/**)")).collect();
+                            assert_eq!(guard, [&flag("Edit(//cfg/**)")], "{}: {words:?}", a.id());
                         }
                     }
                     Guard::Sandbox => assert_eq!(words[2..4], ["--sandbox", "workspace-write"], "{}", a.id()),
