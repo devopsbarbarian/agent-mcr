@@ -270,6 +270,66 @@ it('opens nothing on the click that ends a drag which selected nothing, and hold
   opens(1);
 });
 
+it('follows a press over the whole document, and leaves no listener behind', async () => {
+  // The mouse listeners on the document; adding the same one twice is one
+  const listeners: Record<string, Set<unknown>> = { mousemove: new Set(), mouseup: new Set() };
+  const listening = () => Object.values(listeners).map(set => set.size);
+  for (const [name, change] of [['addEventListener', 'add'], ['removeEventListener', 'delete']] as const) {
+    const real = document[name].bind(document) as (...args: unknown[]) => void;
+    vi.spyOn(document, name).mockImplementation((...args: unknown[]) => {
+      listeners[args[0] as string]?.[change](args[1]);
+      real(...args);
+    });
+  }
+  const text = 'before [**web**](https://example.test/) after';
+  read.mockResolvedValue(page([event(1, 'assistant', text), event(2, 'user', text)]));
+  show();
+  await click('Conversation');
+  const [link, other] = host.querySelectorAll('.markdown-body a');
+  const label = link.querySelector('strong')!, body = link.closest('.markdown-body')!, outside = body.parentElement!;
+  const at = (el: Element | Document, type: string, y: number, init: MouseEventInit = {}) =>
+    fire(el as Element, mouse(type, { clientX: 100, clientY: y, detail: 1, ...init }));
+  const opens = (times: number) => { expect(open).toHaveBeenCalledTimes(times); open.mockClear(); };
+  document.getSelection()!.removeAllRanges();
+  // Out of the message within 3 px of the press, and back to the same place. WebKit
+  // may give no button in a drag it handles late.
+  for (const [el, buttons] of [[outside, 1], [document, 1], [outside, 0]] as const) {
+    at(label, 'mousedown', 30);
+    // The message may render again while the button is down
+    references = rules('/hub');
+    show();
+    [29, 28, 27, 26, 16, 26, 28].forEach(y => at(el, 'mousemove', y, { buttons }));
+    at(label, 'mousemove', 30, { buttons });
+    at(label, 'mouseup', 30);
+    expect(listening()).toEqual([0, 0]);
+    expect(at(label, 'click', 30)).toBe(false);
+    opens(0);
+  }
+  // The press ends outside: a later click opens, also one that no press began
+  for (const presses of [true, false]) {
+    at(label, 'mousedown', 30);
+    at(outside, 'mousemove', 10, { buttons: 1 });
+    at(outside, 'mouseup', 10);
+    expect(listening()).toEqual([0, 0]);
+    if (presses) ['mousedown', 'mouseup'].forEach(type => at(label, type, 30));
+    expect(at(label, 'click', 30)).toBe(true);
+    opens(1);
+  }
+  // No more does a move without a button, with no press or after one whose end the page never saw
+  for (const lost of [false, true]) {
+    if (lost) at(label, 'mousedown', 30);
+    at(label, 'mousemove', 60);
+    at(label, 'click', 60);
+    opens(1);
+  }
+  // A press whose end was not seen adds no second pair, also in another message, and none is left when they go
+  at(other, 'mousedown', 30);
+  expect(listening()).toEqual([1, 1]);
+  act(() => root.render(null));
+  expect(body.isConnected).toBe(false);
+  expect(listening()).toEqual([0, 0]);
+});
+
 const SETTINGS: ReferenceSettings = {
   jira: [{ site: 'https://jira.test', projects: ['MCR'] }],
   repos: [{ folder: '/hub', kind: 'github', url: 'https://github.test/o/r' }, { folder: '/lab', kind: 'gitlab', url: 'https://gitlab.test/g/p' }],

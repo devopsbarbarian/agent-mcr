@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import MarkdownIt from 'markdown-it';
 import { parseMarkdown } from '@lambda-house/reader';
 import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
@@ -93,6 +93,31 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
 // How far, in CSS pixels, the pointer may move in a click that is no drag
 const JITTER = 3;
 
+// The last press in a message, one for all messages: where it was, whether the
+// pointer has left that place, and whether the click after it ends a drag
+const press = { body: null as Element | null, x: 0, y: 0, moved: false, drag: false };
+
+// Follow the pointer over the whole document until the button is up: it may leave
+// the message and come back. `buttons` is not asked: WebKit fills it with the
+// mouse's state of now, so it can be 0 in a drag that is handled late.
+function track(e: MouseEvent) {
+  if (Math.hypot(e.clientX - press.x, e.clientY - press.y) > JITTER) press.moved = true;
+  if (e.type !== 'mouseup') return;
+  untrack();
+  // Released outside, the press has no click here and holds no later one back
+  press.drag = press.moved && !!press.body?.contains(e.target as Node);
+}
+function untrack() {
+  document.removeEventListener('mousemove', track, true);
+  document.removeEventListener('mouseup', track, true);
+}
+// The same function at every render, so React runs the cleanup at unmount only
+const untrackAtUnmount = (body: Element | null) => () => {
+  if (press.body !== body) return;
+  untrack();
+  press.body = null;
+};
+
 // A failed open is dropped, as in WorkPane: the title still has the address.
 function follow(e: SyntheticEvent) {
   const link = (e.target as Element).closest('a');
@@ -109,12 +134,6 @@ function follow(e: SyntheticEvent) {
 // navigation, remote or local assets, diagram scripts or reader controls. Web
 // and mail links and the short forms of the person's setting open outside the app.
 const Message = memo(function Message({ text, references }: { text: string; references: ReferenceMatcher | null }) {
-  // Where the mouse button went down, and whether the pointer has left that place
-  const press = useRef({ x: 0, y: 0, drag: false });
-  const move = (e: MouseEvent) => {
-    const p = press.current;
-    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > JITTER) p.drag = true;
-  };
   const html = useMemo(() => {
     const template = document.createElement('template');
     template.innerHTML = parseMarkdown(text);
@@ -141,14 +160,18 @@ const Message = memo(function Message({ text, references }: { text: string; refe
     refused.forEach(el => el.replaceWith(...el.childNodes));
     return template.innerHTML;
   }, [text, references]);
-  return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}
-    onMouseDown={e => { press.current = { x: e.clientX, y: e.clientY, drag: false }; }}
-    onMouseMove={move}
+  return <div className="markdown-body" ref={untrackAtUnmount} dangerouslySetInnerHTML={{ __html: html }}
+    onMouseDown={e => {
+      Object.assign(press, { body: e.currentTarget, x: e.clientX, y: e.clientY, moved: false, drag: false });
+      // The same listeners again after a press whose end was not seen: no second pair
+      document.addEventListener('mousemove', track, true);
+      document.addEventListener('mouseup', track, true);
+    }}
     onClick={e => {
       // The browser may leave nothing selected after a drag (Chromium, from just
       // inside a bold link). A click without a press (detail 0) is no drag's end.
-      move(e);
-      if (!e.detail || !press.current.drag) follow(e);
+      if (e.detail && press.drag) press.drag = false;
+      else follow(e);
     }}
     onKeyDown={e => { if (e.key === 'Enter' && !e.repeat) follow(e); }}/>;
 });
