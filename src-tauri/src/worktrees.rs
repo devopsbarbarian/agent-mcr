@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const OWNER_FILE: &str = "agent-mcr-owner";
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+/// What a `worktree` that is no `Request` is refused with
+pub const NOT_A_REQUEST: &str = "worktree must be {repo, branch, base} or {repo, commit}, with string values";
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum Request {
@@ -286,6 +289,12 @@ pub fn allowed(path: &Path, within: Option<&Path>, home: &Path) -> Result<(), St
     Ok(())
 }
 
+/// The path of a session's folder as the runner gets it. One that is not text
+/// is refused: its text names another folder (MCR-447)
+pub fn folder_text(dir: &Path) -> Result<&str, String> {
+    dir.to_str().ok_or_else(|| format!("{} has a name that is not text, so no session is started there", dir.display()))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -321,6 +330,9 @@ pub fn create(
             .to_path_buf(),
     };
     allowed(&track)?;
+    // Before the branch and the checkout are made: the rollback reads Git's
+    // answers as text, so it could not undo a checkout there
+    folder_text(&track)?;
     let root = track.join("wt");
     allowed(&root)?;
     if root.starts_with(&common) {
