@@ -318,12 +318,18 @@ pub struct Launch<'a> {
     /// Set only by the harness after matching an operator-configured root
     /// (MCR-152 for Claude, MCR-162 for Codex).
     pub auto_root: Option<&'a str>,
+    /// The verdict for this launch under a matched root, after checking the
+    /// executor's ceiling and Codex's reviewer support. Only fixed reasons
+    /// from the harness go into the session's effective mode.
+    pub codex_review: Option<Result<(), &'a str>>,
     /// Why the Codex socket profile is not passed although a root matched:
     /// the harness's launch check (`codex_sockets::check`) could not
     /// establish its policy, so the session gets plain workspace-write with
     /// its network explicitly off (MCR-162 reviews 17269 P1, 17282 P1). A
     /// fixed message, never text from the check
     pub sockets_refused: Option<&'a str>,
+    /// A positive check for this launch, independent of review under the root.
+    pub codex_socket_granted: bool,
     /// With the socket profile: commands may also listen on TCP, because
     /// the macOS firewall was on at the check (owner's decision 17284)
     pub codex_ports: bool,
@@ -461,9 +467,26 @@ pub(crate) const KEPT: [&str; 23] = [
     "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
 ];
 
+/// Words that run the program after them in the checked folder `cwd`, after
+/// the login shell's startup files: for an endpoint session, for a Codex
+/// session with automatic review and for the check of that review's config.
+/// `\builtin cd` goes past a `cd` function or alias of theirs (bash, zsh),
+/// `\command cd` where there is no `builtin` (dash; in zsh it runs
+/// `/usr/bin/cd`, which changes nothing), and a folder that cannot be entered
+/// runs nothing (`&&`). Then a `/bin/sh`, started by `env` (empty, or
+/// `/usr/bin/env -i ` for one with no variables, so none of the shell's
+/// functions), runs the program only from that folder, asked of
+/// `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
+#[cfg(any(unix, test))]
+pub(crate) fn in_folder(cwd: &str, env: &str) -> String {
+    let q = sh(cwd);
+    format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec {env}/bin/sh -c {} {q} ", sh(IN_FOLDER))
+}
+
 /// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
-/// as it was. An endpoint launch runs it under `/usr/bin/env -i`, after the
-/// login shell's files, with what `KEPT` names that is set and the
+/// as it was, and from the checked folder (`in_folder`) with automatic
+/// review, whose config was read there. An endpoint launch runs it under
+/// `/usr/bin/env -i`, after the login shell's files, with what `KEPT` names that is set and the
 /// adapter's own variables (`set`, its `env` for the launch: the endpoint and
 /// the home); a variable `set` names is not kept, and an empty one is left
 /// out. So nothing of the person's environment reaches the agent but what
@@ -471,37 +494,18 @@ pub(crate) const KEPT: [&str; 23] = [
 #[cfg(any(unix, test))]
 pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
     if l.inference.is_none() {
-        return Ok("exec ".into());
+        return Ok(l.cwd.filter(|_| l.codex_uses_auto_review()).map_or_else(|| "exec ".into(), |cwd| in_folder(cwd, "")));
     }
-    // Into the folder that was checked, after the startup files: `\builtin
-    // cd` past a `cd` function or alias of theirs (bash, zsh), `\command cd`
-    // where there is no `builtin` (dash), and one that cannot be entered
-    // runs nothing (`&&`). Then a `/bin/sh` with no variables, so none of
-    // the shell's functions, starts the agent only from that folder, asked
-    // of `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
     let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
-    let q = sh(cwd);
-    let mut w = vec![
-        format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}"),
-        "&&".into(),
-        "exec".into(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-        "/bin/sh".into(),
-        "-c".into(),
-        sh(IN_FOLDER),
-        q.clone(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-    ];
+    let mut w = vec![in_folder(cwd, "/usr/bin/env -i ") + "/usr/bin/env -i"];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
     Ok(w.join(" ") + " ")
 }
 
-/// What starts an endpoint session's agent once its folder is entered
-/// (`exec_words`): only when the process is in the checked folder (`$0`)
+/// What starts the program once its folder is entered (`in_folder`): only
+/// when the process is in the checked folder (`$0`)
 #[cfg(any(unix, test))]
 const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 
@@ -632,7 +636,39 @@ impl Launch<'_> {
     /// A Codex session under a root in workspace-write gets Unix sockets
     /// (MCR-162) unless the launch check refused them; read-only keeps its mode
     pub fn codex_sockets(&self) -> bool {
-        self.takes_sockets() && self.auto_root.is_some() && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+        self.takes_sockets() && self.auto_root.is_some() && self.codex_socket_granted && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+    }
+
+    /// Before reading the roots or probing Codex, check what the launch can
+    /// use. A custom endpoint has no verified reviewer. Codex cannot enforce
+    /// the delivery tool denies below a delivering lead.
+    pub fn codex_could_auto_review(&self) -> bool {
+        self.takes_sockets()
+            && self.codex_mode() == "workspace-write"
+            && !self.supervisor
+            && !self.plan_first
+            && self.inference.is_none()
+            && !self.below_delivering_lead
+            && (self.sockets_refused.is_none() || self.network_off_checked)
+    }
+
+    /// The reviewed thread starts or resumes in the checked folder. cmd.exe
+    /// can only pass paths accepted by the Windows launch line.
+    pub fn codex_review_cwd_supported(&self, os: &str) -> bool {
+        self.cwd.is_some_and(|p| !p.is_empty() && !p.contains('\0') && (os != "windows" || !p.chars().any(unsupported_cmd_char)))
+    }
+
+    /// The same decision controls the command, its label and what an executor
+    /// can inherit from this session.
+    pub fn codex_uses_auto_review(&self) -> bool {
+        self.auto_root.is_some() && self.codex_review == Some(Ok(())) && self.codex_could_auto_review() && self.codex_review_cwd_supported(host_os())
+    }
+
+    /// Pin the reviewer in both directions. The CLI or the person's config
+    /// may otherwise select auto-review for a session outside the root or
+    /// above the executor's ceiling. Single-quoted TOML works on Windows.
+    fn codex_reviewer_word(&self) -> &'static str {
+        if self.codex_uses_auto_review() { "approvals_reviewer='auto_review'" } else { "approvals_reviewer='user'" }
     }
 
     fn codex_mode(&self) -> &str {
@@ -670,6 +706,7 @@ impl Launch<'_> {
             Some(root) if self.codex_sockets_on(os) && self.codex_ports => format!("root {root}, macOS firewall on at launch"),
             Some(root) if self.codex_sockets_on(os) => format!("root {root}, no ports: {}", self.ports_refused.unwrap_or("not checked")),
             Some(root) if self.claude_uses_auto() => format!("root {root}"),
+            Some(root) if self.codex_review.is_some() && self.sockets_refused.is_none() => format!("root {root}"),
             Some(root) if self.codex_sockets() => format!("root {root}, unix sockets are passed on {CODEX_SOCKETS_OS} only"),
             Some(root) if self.takes_sockets() && self.codex_mode() == "workspace-write" && self.sockets_refused.is_some() => {
                 let network = if self.network_off_checked { CODEX_OFF_CHECKED } else { CODEX_OFF_UNCHECKED };
@@ -686,6 +723,14 @@ impl Launch<'_> {
         for note in notes {
             reason.push_str(", ");
             reason.push_str(note);
+        }
+        if self.codex_uses_auto_review() {
+            return Some(format!("{mode} · automatic approval review ({reason})"));
+        }
+        if let Some(Err(why)) = self.codex_review {
+            reason.push_str(", ");
+            reason.push_str(why);
+            return Some(format!("{mode} · operator review requested ({reason}, managed policy applies)"));
         }
         Some(format!("{mode} ({reason})"))
     }
@@ -1634,6 +1679,10 @@ impl Adapter for Codex {
             args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
             args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
         }
+        args.extend(["-c".into(), l.codex_reviewer_word().into()]);
+        if l.codex_uses_auto_review() {
+            args.extend(["--cd".into(), l.cwd.unwrap().into()]);
+        }
         if l.supervisor {
             args.extend(["-c".into(), format!("mcp_servers.supervisor.command={exe_lit}")]);
             args.extend(["-c".into(), "mcp_servers.supervisor.args=['--supervise']".into()]);
@@ -1673,7 +1722,10 @@ impl Adapter for Codex {
         if l.resume.is_some() {
             cmd += if l.fork { " fork" } else { " resume" };
         }
-        cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools}", sh(&notify));
+        cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools} -c {}", sh(&notify), sh(l.codex_reviewer_word()));
+        if l.codex_uses_auto_review() {
+            cmd += &format!(" --cd {}", sh(l.cwd.unwrap()));
+        }
         for word in codex_endpoint_words(l) {
             cmd += &format!(" {}", sh(&word));
         }
@@ -1846,10 +1898,8 @@ impl Adapter for Codex {
     /// of codex-cli 0.170, and the operator's own config.toml sets it): one
     /// word without `"` or `%`, so it is the same on Windows
     ///
-    /// Delivery keeps `on-request` (MCR-143). Codex's `prefix_rule` allows
-    /// commands outside the sandbox through shared config layers. The
-    /// harness's `PermissionRequest` hook reports the prompt. Only the
-    /// operator decides it (D6 in docs/AGENT_HARNESS_DESIGN.md).
+    /// Delivery keeps `on-request` (MCR-143). The launcher chooses the
+    /// reviewer for a request. The harness hook only reports a prompt.
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
         if p.inference.fallback_model.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
             return Err("codex takes no fallback model and no tool lists".into());
@@ -2596,7 +2646,7 @@ pub fn cmd_line(args: &[String]) -> Result<String, String> {
     }
     let mut inner = String::new();
     for (i, arg) in args.iter().enumerate() {
-        if arg.chars().any(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0')) {
+        if arg.chars().any(unsupported_cmd_char) {
             return Err("Launch argument contains an unsupported character for cmd.exe".into());
         }
         if i > 0 {
@@ -2619,6 +2669,10 @@ pub fn cmd_line(args: &[String]) -> Result<String, String> {
         inner.push('"');
     }
     Ok(inner)
+}
+
+fn unsupported_cmd_char(c: char) -> bool {
+    matches!(c, '"' | '%' | '\r' | '\n' | '\0')
 }
 
 /// Raw argument vector for a Windows launch (without `exec` and without free-text tasks).
@@ -4165,6 +4219,66 @@ mod tests {
         check(&loaded.get("implementer@claude-opus").unwrap().profile, "claude", true);
     }
 
+    #[test]
+    fn codex_automatic_review_keeps_the_sandbox_on_new_and_resumed_launches() {
+        let implementer = crate::profiles::bare("codex").unwrap().profile;
+        let mut read_only = implementer.clone();
+        read_only.permissions.mode = Some("read-only".into());
+        let id = "019a3c48-7d0e-7d61-b1f5-6a1f0c6d2b3e";
+        let base = Launch { profile: "codex", exe: "/app/mcr", auto_root: Some("~/work"), cwd: Some("/work/two words"), codex_review: Some(Ok(())), codex_socket_granted: true, ..Default::default() };
+        // New, resumed and forked (MCR-125 S1)
+        for (resume, fork) in [(None, false), (Some(id), false), (Some(id), true)] {
+            for agent in [None, Some(&implementer)] {
+                let launch = Launch { resume, fork, agent, ..base };
+                for os in ["macos", "linux", "windows"] {
+                    let argv = if os == "windows" {
+                        windows_args(&launch).unwrap()
+                    } else {
+                        with_host_os(os, || shell_words(&command_line(&launch).unwrap()))
+                    };
+                    assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='auto_review'"]), "{argv:?}");
+                    assert!(argv.windows(2).any(|w| w == ["--ask-for-approval", "on-request"]), "{argv:?}");
+                    assert_eq!(argv.iter().any(|w| w == "resume"), resume.is_some() && !fork);
+                    assert_eq!(argv.iter().any(|w| w == "fork"), fork);
+                    assert!(argv.windows(2).any(|w| w == ["--cd", "/work/two words"]));
+                    assert_eq!(argv.iter().any(|w| w == "network_proxy"), os == "macos");
+                    assert_eq!(argv.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), os != "macos");
+                    assert!(launch.effective_mode_on(&[], os).unwrap().contains("automatic approval review"));
+                }
+            }
+        }
+        let unusual_folder = Launch { cwd: Some("/work/with%sign"), ..base };
+        assert!(!unusual_folder.codex_review_cwd_supported("windows"));
+        assert!(unusual_folder.codex_review_cwd_supported("linux"));
+        let supervisor = Launch { supervisor: true, ..base };
+        assert!(!supervisor.codex_uses_auto_review());
+        assert!(command_line(&supervisor).is_err());
+        assert!(windows_args(&supervisor).is_err());
+        let refused = Launch { codex_review: Some(Err("policy refused")), ..base };
+        assert!(!refused.codex_uses_auto_review());
+        assert!(refused.effective_mode(&[]).unwrap().contains("policy refused"));
+        for ineligible in [
+            Launch { auto_root: None, ..base },
+            Launch { plan_first: true, ..base },
+            Launch { below_delivering_lead: true, ..base },
+            Launch { sockets_refused: Some("no proxy"), network_off_checked: false, ..base },
+            Launch { agent: Some(&read_only), ..base },
+            Launch { resume: Some(id), fork: true, ..refused },
+            // Nobody decided: operator review
+            Launch { resume: Some(id), fork: true, codex_review: None, ..base },
+            refused,
+        ] {
+            assert!(!ineligible.codex_uses_auto_review());
+            let unix = shell_words(&command_line(&ineligible).unwrap());
+            let windows = windows_args(&ineligible).unwrap();
+            for argv in [unix, windows] {
+                assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='user'"]), "{argv:?}");
+                assert!(!argv.iter().any(|w| w.contains("approvals_reviewer='auto_review'")), "{argv:?}");
+            }
+            assert!(!ineligible.effective_mode(&[]).unwrap().contains("automatic approval review"));
+        }
+    }
+
     /// MCR-162: under an auto-mode root, a Codex session in workspace-write
     /// gets the socket profile in place of `--sandbox workspace-write` on
     /// macOS, profile or bare, new or resumed, with ports only when the
@@ -4226,7 +4340,7 @@ mod tests {
                 for (refused, ports, checked) in [(None, false, false), (None, true, false), (Some(refusal), false, true), (Some(refusal), false, false)] {
                     for resumed in [None, Some(resume)] {
                         let ports_refused = (refused.is_none() && !ports).then_some(firewall_off);
-                        let l = Launch { profile: "codex", exe: "/x", agent, auto_root: root, sockets_refused: refused, codex_ports: ports, ports_refused, network_off_checked: checked, resume: resumed, ..Default::default() };
+                        let l = Launch { profile: "codex", exe: "/x", agent, auto_root: root, codex_socket_granted: refused.is_none(), sockets_refused: refused, codex_ports: ports, ports_refused, network_off_checked: checked, resume: resumed, ..Default::default() };
                         let eligible = root.is_some() && mode == "workspace-write";
                         let widened = eligible && refused.is_none();
                         let fallback = eligible && refused.is_some();

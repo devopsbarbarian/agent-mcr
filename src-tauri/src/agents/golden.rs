@@ -176,8 +176,9 @@ fn record() -> String {
         launch(&mut out, "supervisor", &Launch { supervisor: true, ..base });
         launch(&mut out, "own hooks", &Launch { own_hooks: true, ..base });
         launch(&mut out, "plan first", &Launch { plan_first: true, ..base });
-        launch(&mut out, "root", &Launch { auto_root: Some("~/work"), ..base });
-        launch(&mut out, "root, ports", &Launch { auto_root: Some("~/work"), codex_ports: true, ..base });
+        let codex_review = base.codex_could_auto_review().then_some(Ok(()));
+        launch(&mut out, "root", &Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_review, cwd: Some(CWD), ..base });
+        launch(&mut out, "root, ports", &Launch { auto_root: Some("~/work"), codex_socket_granted: true, codex_ports: true, ..base });
         launch(&mut out, "root, sockets refused", &Launch { auto_root: Some("~/work"), sockets_refused: Some("refused"), network_off_checked: true, ..base });
         launch(&mut out, "tmpdir", &Launch { tmpdir: Some("/tmp/mcr-s"), ..base });
         for api in a.envelope().inference {
@@ -202,7 +203,7 @@ fn record() -> String {
         for p in seed.iter().filter(|p| p.adapter == id) {
             let supervisor = p.role == crate::profiles::Role::Supervisor;
             launch(&mut out, &p.id, &Launch { agent: Some(p), supervisor, ..base });
-            launch(&mut out, &format!("{} under root", p.id), &Launch { agent: Some(p), supervisor, auto_root: Some("~/work"), ..base });
+            launch(&mut out, &format!("{} under root", p.id), &Launch { agent: Some(p), supervisor, auto_root: Some("~/work"), codex_socket_granted: true, ..base });
         }
     }
     out

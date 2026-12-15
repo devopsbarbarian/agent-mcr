@@ -93,3 +93,13 @@ it('says what a session works on, as text with no link, no claim of who named it
   await act(async () => root.render(<HostedRow hosted={{ ...h, exit: { code: 0, signal: null, at: now } }} label="build"/>));
   expect(host.querySelector('.hs-work-refs')).toBeNull();
 });
+
+it('shows the Codex launch permissions and reviewer reason in Live', async () => {
+  const base = hosted();
+  const effectiveMode = 'workspace-write + unix sockets · automatic approval review (root ~/work)';
+  const session = hosted({ harness: { ...base.harness!, profile: 'codex', effectiveMode } });
+  await act(async () => root.render(<HostedRow hosted={session} label="Codex"/>));
+  expect(host.querySelector('small[title^="Permissions at launch"]')?.textContent).toBe(effectiveMode);
+  await act(async () => root.render(<HostedRow hosted={hosted({ harness: { ...base.harness!, effectiveMode: 'acceptEdits (adapter default)' } })} label="Claude"/>));
+  expect(host.querySelector('small[title^="Permissions at launch"]')).toBeNull();
+});

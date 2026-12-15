@@ -694,6 +694,28 @@ mod tests {
         assert_eq!(unmarked("/opt/a (deleted)/agent-mcr".into(), |_| unreachable!()), PathBuf::from("/opt/a (deleted)/agent-mcr"));
     }
 
+    /// Every path this program starts itself by comes from `current_exe`
+    /// above: the standard library's has procfs's mark after an upgrade
+    #[test]
+    fn only_this_module_asks_the_system_for_the_programs_path() {
+        fn sources(dir: &std::path::Path, out: &mut Vec<PathBuf>) {
+            for entry in std::fs::read_dir(dir).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    sources(&path, out);
+                } else if path.extension().is_some_and(|e| e == "rs") {
+                    out.push(path);
+                }
+            }
+        }
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let mut files = Vec::new();
+        sources(&root, &mut files);
+        assert!(files.contains(&root.join("codex_review.rs")));
+        files.retain(|f| *f != root.join("peer.rs") && std::fs::read_to_string(f).unwrap().contains("env::current_exe"));
+        assert_eq!(files, Vec::<PathBuf>::new(), "use crate::peer::current_exe");
+    }
+
     /// On Linux itself: a running copy that was deleted reads as its path; a
     /// running copy really named "agent-mcr (deleted)" reads as that name
     #[cfg(all(unix, not(target_os = "macos")))]

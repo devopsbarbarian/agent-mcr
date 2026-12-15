@@ -1,5 +1,6 @@
 //! Operator-owned roots and the Claude Code workspace trust record (MCR-152).
-//! A root also gives Codex sessions Unix sockets in one folder (MCR-162).
+//! An eligible Codex session under a root gets automatic approval review and,
+//! on macOS, Unix sockets in one folder (MCR-162).
 
 use serde::Deserialize;
 use serde_json::value::{to_raw_value, RawValue};
@@ -39,7 +40,7 @@ pub fn matching_root(
     // Only an agent whose envelope says what a root does to it (MCR-405):
     // a rung it promotes (MCR-407) or its sandbox
     let surface = crate::agents::adapter(adapter).envelope().surface;
-    if (surface.under_root == crate::agents::envelope::UnderRoot::Nothing && surface.promotes_under_root.is_empty()) || supervisor {
+    if !surface.uses_auto_root() || supervisor {
         return Ok(matched);
     }
     let path = config_dir.join(CONFIG);

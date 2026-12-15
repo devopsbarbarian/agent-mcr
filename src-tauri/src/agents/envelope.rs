@@ -161,7 +161,8 @@ pub struct Intake {
 pub enum UnderRoot {
     /// Nothing
     Nothing,
-    /// Its sandbox gets Unix sockets and the build caches (MCR-162, MCR-205)
+    /// Codex checks for automatic approval review under a root. On macOS
+    /// its sandbox also gets Unix sockets and the build caches (MCR-162, MCR-205).
     Sockets,
 }
 
@@ -287,6 +288,10 @@ pub struct Surface {
 }
 
 impl Surface {
+    /// The harness reads the operator's auto-mode roots for this adapter.
+    pub fn uses_auto_root(&self) -> bool {
+        self.under_root != UnderRoot::Nothing || !self.promotes_under_root.is_empty()
+    }
     /// The rung of one of its words
     pub fn rung(&self, word: &str) -> Option<Rung> {
         self.rungs.iter().find(|(w, _)| *w == word).map(|(_, r)| *r)
