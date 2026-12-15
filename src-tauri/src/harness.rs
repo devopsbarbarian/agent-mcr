@@ -6447,6 +6447,7 @@ impl Harness {
     /// the sign-in it came in under by its caller, never read from `req` here
     fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
+        worktree_is_object(req)?;
         // The disk is asked about the request's folders before the launches'
         // lock is taken: one on a share that went away keeps this launch
         // waiting, and no other (MCR-447). With a worktree, `cwd` is the
@@ -6477,7 +6478,8 @@ impl Harness {
         dunce::canonicalize(path)
     }
 
-    /// The folder a launch's `cwd` names, `~` as `home`
+    /// The folder a launch's `cwd` names, `~` as `home`. Rights go by its path,
+    /// so one whose path is not text is refused (`folder_text`)
     fn launch_dir(&self, home: &Path, cwd: &str) -> Result<PathBuf, String> {
         let path = Path::new(cwd);
         let expanded = path.strip_prefix("~").map_or_else(|_| path.to_path_buf(), |tail| home.join(tail));
@@ -6485,13 +6487,14 @@ impl Harness {
         if !dir.is_dir() {
             return Err(format!("Not a folder: {cwd}"));
         }
+        crate::worktrees::folder_text(&dir)?;
         Ok(dir)
     }
 
     // Each argument is settled by a caller and never read from `req` (the
     // profile, the restart, the delivery chain, the origin, the refs).
     // `checked`: what `req`'s `cwd` resolved to before the launches' lock was
-    // taken; a launch that finds another folder there is refused (MCR-447)
+    // taken; a launch for which it resolves to another path is refused (MCR-447)
     #[allow(clippy::too_many_arguments)]
     fn launch_as(&self, req: &Value, checked: Option<&Path>, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         // A launch that fails after its worktree's branch was made says so:
@@ -6575,7 +6578,7 @@ impl Harness {
             None
         } else {
             Some(serde_json::from_value::<crate::worktrees::Request>(req["worktree"].clone())
-                .map_err(|_| "worktree must be {repo, branch, base} or {repo, commit}, with string values")?)
+                .map_err(|_| crate::worktrees::NOT_A_REQUEST)?)
         };
         let agent = adapter(&profile);
         use crate::worktrees::Request;
@@ -6803,13 +6806,7 @@ impl Harness {
         let endpoint_home: Option<PathBuf> = None;
         // What the agent would still read of the person's on the endpoint,
         // which no setting turns off: refused, by name (review of af7820e)
-        // An endpoint session's folder is checked, entered and handed to the
-        // runner as one string, so it must be text without loss: a name that
-        // is not would reach the runner as another folder (review of f01330c)
-        if endpoint_home.is_some() && dir.to_str().is_none() {
-            return Err(format!("{} has a name that is not text, so it is not started on an endpoint. Start it without an endpoint", dir.display()));
-        }
-        let dir_text = dir.display().to_string();
+        let dir_text = crate::worktrees::folder_text(&dir)?;
         if let Some(own) = &endpoint_home {
             agent.endpoint_refusal(&dir, own)?;
         }
@@ -6929,7 +6926,7 @@ impl Harness {
             tmpdir: tmpdir.as_deref(),
             inference: inference.as_ref(),
             home: endpoint_home_text.as_deref(),
-            cwd: Some(&dir_text),
+            cwd: Some(dir_text),
             below_delivering_lead,
         };
         // What the session's plan bit begins as: the mode this start is in
@@ -8396,21 +8393,22 @@ impl Harness {
     /// answer and the launch (round 9, P2-1). `declared`: the refs its
     /// caller parsed from the raw arguments first (MCR-427).
     ///
-    /// What the request alone decides, and every question to the disk about
-    /// its folders, comes before that lock: a folder on a share that went
-    /// away keeps this launch waiting and no other. The caller is only read
-    /// for it (`folder_of`); whether the folder is the caller's to use is
-    /// decided again under the lock, from the runner's row (MCR-447)
+    /// The disk is first asked about the request's folders before that lock:
+    /// one on a share that went away keeps this launch waiting and no other.
+    /// The caller is only read for it (`folder_of`); whether the folder is the
+    /// caller's to use is decided again under the lock, from the runner's row
+    /// (MCR-447)
     fn executor_create(&self, me: &str, args: &Value, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
         if let Some(task) = args["task"].as_str() {
             plain_prompt(task)?;
         }
+        worktree_is_object(args)?;
         let home = self.folder_of(me)?;
         let wanted = args["cwd"].as_str().filter(|c| !c.is_empty());
         let dir = match wanted {
             Some(wanted) => {
-                let dir = self.resolve(Path::new(wanted)).map_err(|e| format!("{wanted}: {e}"))?;
+                let dir = self.launch_dir(&self.launch_home()?, wanted)?;
                 Self::executor_folder(&dir, &home)?;
                 Some(dir)
             }
@@ -8437,7 +8435,7 @@ impl Harness {
                 wanted.map(str::to_owned)
             }
             None if !args["worktree"].is_null() => None,
-            // `launch_as` refuses it when it is not the folder resolved above
+            // `launch_as` refuses it when its path is not the one resolved above
             _ => Some(home.to_string()),
         };
         let own_adapter = lock(&self.store).sessions.get(me).map(|t| t.profile.clone());
@@ -10724,6 +10722,16 @@ impl Harness {
 enum Origin {
     Operator,
     Agent,
+}
+
+/// Refuses a `worktree` that is not an object. Serde takes a list for a struct
+/// too, and the look at `worktree.repo` before the launches' lock would miss
+/// the repository in one (MCR-447)
+fn worktree_is_object(req: &Value) -> Result<(), String> {
+    match &req["worktree"] {
+        Value::Null | Value::Object(_) => Ok(()),
+        _ => Err(crate::worktrees::NOT_A_REQUEST.into()),
+    }
 }
 
 /// The install a create request asks for (MCR-281), checked before anything
@@ -27327,14 +27335,16 @@ mod tests {
         std::fs::remove_dir_all(dir).unwrap();
     }
 
-    /// MCR-447: what the request alone decides is refused without a wait for
-    /// another launch, which may hold the launches' lock for long
+    /// MCR-447: these requests are refused without a wait for another launch,
+    /// which may hold the launches' lock for long
     #[test]
     #[cfg(unix)]
     fn a_request_that_is_refused_waits_for_no_other_launch() {
         let (dir, work, runner, h) = folder_rig();
         let outside = dir.join("outside");
         let worktree = json!({"repo": outside, "branch": "b", "base": "main"});
+        // A repository that the look at `worktree.repo` does not see
+        let list = json!({"profile": "claude", "worktree": [work.join("sub"), "b", "main", []]});
         let held = lock(&h.worktree_lifecycle);
         let answers: Vec<_> = [
             (Some("lead"), json!({"profile": "claude", "cwd": outside}), "an executor starts in your folder"),
@@ -27344,12 +27354,41 @@ mod tests {
             (None, json!({"profile": "claude", "cwd": work.join("none")}), "none: "),
             // The folder its worktree is to go below
             (None, json!({"profile": "claude", "cwd": work.join("none"), "worktree": worktree}), "none: "),
+            (Some("lead"), list.clone(), "worktree must be"),
+            (None, list, "worktree must be"),
         ].into_iter().map(|(by, args, why)| (start_beside(&h, by, args.clone()).recv_timeout(Duration::from_secs(5)), args, why)).collect();
         drop(held);
         for (answer, args, why) in answers {
             assert!(matches!(&answer, Ok(Err(e)) if e.contains(why)), "{args}: {answer:?}");
         }
         assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: `~` in an executor's folder is the home folder before the
+    /// launches' lock too, so the disk asked under it was asked before; the
+    /// rights go by the folder found
+    #[test]
+    #[cfg(unix)]
+    fn an_executors_folder_below_the_home_folder_is_the_same_one_before_the_lock() {
+        let (dir, work, runner, mut h) = folder_rig();
+        Arc::get_mut(&mut h).expect("the only holder").launch_home = Some(dir.clone());
+        let asked = Arc::new(Mutex::new(Vec::new()));
+        let seen = asked.clone();
+        *lock(&h.resolve_probe) = Some(Arc::new(move |h: &Harness, path: &Path| {
+            let locked = h.worktree_lifecycle.try_lock().is_err();
+            lock(&seen).push((path.to_path_buf(), locked));
+        }));
+        let start = |cwd: &str| start_beside(&h, Some("lead"), json!({"profile": "claude", "cwd": cwd})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+        let out = start("~/work/sub");
+        assert!(out.is_ok(), "{out:?}");
+        assert_eq!(*lock(&asked), [(work.join("sub"), false), (work.join("sub"), true)]);
+        assert_eq!(runner.spawned.lock().unwrap().last().unwrap()["cwd"], json!(work.join("sub")));
+        let out = start("~/outside");
+        assert!(out.as_ref().is_err_and(|e| e.contains("an executor starts in your folder")), "{out:?}");
+        assert_eq!(runner.spawned.lock().unwrap().len(), 1);
+        *lock(&h.resolve_probe) = None;
         drop(runner);
         std::fs::remove_dir_all(dir).unwrap();
     }
@@ -27439,6 +27478,33 @@ mod tests {
             assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
             assert!(!sub.join("wt").exists() && !other.join("wt").exists(), "by {by:?}, {args}: a worktree was made");
             std::fs::remove_file(&link).unwrap();
+        }
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: a folder whose name is not UTF-8, named through a link, starts
+    /// nothing: the runner would get its text, which here names a link to a
+    /// folder outside. No worktree goes below it either. Linux only: a Mac's
+    /// file system refuses such a name
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn a_folder_whose_name_is_not_text_starts_nothing() {
+        use std::os::unix::{ffi::OsStrExt, fs::symlink};
+        let (dir, work, runner, h) = folder_rig();
+        let (link, named, repo) = (work.join("current"), work.join(std::ffi::OsStr::from_bytes(b"sub-\xff")), work.join("repo"));
+        std::fs::create_dir(&named).unwrap();
+        symlink(&named, &link).unwrap();
+        symlink(dir.join("outside"), named.display().to_string()).unwrap();
+        crate::worktrees::tests::init(&repo);
+        let folder = json!({"profile": "claude", "cwd": link});
+        let track = json!({"profile": "claude", "cwd": link, "worktree": {"repo": repo, "branch": "lane", "base": "main"}});
+        for (by, args) in [(Some("lead"), &folder), (None, &folder), (Some("lead"), &track), (None, &track)] {
+            let out = start_beside(&h, by, args.clone()).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            let started = runner.spawned.lock().unwrap().iter().map(|r| r["cwd"].clone()).collect::<Vec<_>>();
+            assert!(out.as_ref().is_err_and(|e| e.contains("a name that is not text")), "by {by:?}, {args}: started in {started:?}: {out:?}");
+            assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
+            assert!(!named.join("wt").exists() && !repo.join(".git/refs/heads/lane").exists(), "by {by:?}, {args}: a worktree or its branch was made");
         }
         drop(runner);
         std::fs::remove_dir_all(dir).unwrap();
