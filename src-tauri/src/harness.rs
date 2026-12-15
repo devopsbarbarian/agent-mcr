@@ -2811,6 +2811,15 @@ impl Store {
         self.set_state(session, state);
     }
 
+    /// `set_state_as` for a hook, or, at a prompt newer than the hook
+    /// (`asked`), the state the session goes back to once that is answered
+    fn moved_to(&mut self, session: &str, state: &str, source: seq::Source, asked: bool) {
+        match self.sessions.get_mut(session).and_then(|t| t.attention.as_mut()).filter(|_| asked) {
+            Some(mark) => mark.was = state.into(),
+            None => self.set_state_as(session, state, source),
+        }
+    }
+
     /// The turn ended: the working task of this session is done.
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
@@ -4993,6 +5002,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             tracked.child_asks.clear();
         }
     }
+    // A prompt seen in the terminal after this hook was kept is not answered
+    // by it (MCR-465, D6). Asked of a start, and of every hook of Codex with
+    // automatic review, whose prompts only the terminal shows (MCR-518). Any
+    // other agent's prompt is a kept hook too, marked when it is applied: the
+    // order of the hooks decides there, not the time of the mark
+    let asked_since = (event == "SessionStart" || tracked.codex_auto_review)
+        && store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came));
     match event {
         "SessionStart" => {
             tracked.precise = true;
@@ -5000,8 +5016,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             if payload["source"].as_str() == Some("startup") {
                 tracked.child_asks.clear();
             }
-            // A prompt seen in the terminal after this start was kept is not answered by it (MCR-465, D6)
-            if store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came)) {
+            if asked_since {
                 return false;
             }
             drop_prompt(tracked);
@@ -5015,15 +5030,17 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // A prompt the harness did not type is the operator's: they have
             // seen the report. A mark of what was not taken goes only with
             // its sign (`took`), never with a subagent's prompt
-            if event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
+            if !asked_since && event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
                 tracked.pending_report = None;
             }
-            store.set_state_as(session, "working", seq::Source::Agent);
+            store.moved_to(session, "working", seq::Source::Agent, asked_since);
             // The plan's mark ended above as any prompt's does; this is the row's stamp only
             if event == "PostToolUse" && payload["tool_name"].as_str() == Some(PLAN_TOOL) {
                 store.plan_approved(session, call_id(&payload["tool_use_id"]));
@@ -5069,7 +5086,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             }
             let message = text(&payload["last_assistant_message"]).or_else(|| text(&payload["last-assistant-message"]));
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // An agent that reports no prompts (Codex): a later turn the harness
             // did not start was the operator's, and so their answer to the report
             let since = tracked.attention.as_ref().map(|a| a.since).unwrap_or(0);
@@ -5081,7 +5100,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.last_message = message.clone();
                 tracked.last_message_at = now_ms();
             }
-            store.set_state_as(session, "idle", seq::Source::TurnEnd);
+            store.moved_to(session, "idle", seq::Source::TurnEnd, asked_since);
             // A turn that ends while a peer still owes a reply is not the end of the task
             if store.awaiting(session).is_empty() {
                 store.finish(session, "completed", message);
@@ -28491,6 +28510,59 @@ mod tests {
         fn stop(self) {
             drop(self.h);
             stop_test_runner(&self.dir, self.server);
+        }
+    }
+
+    /// MCR-465 with MCR-518: the hooks a Codex session with automatic review
+    /// reported before its record are applied with the review on the record,
+    /// so a kept request marks nothing. Its terminal alone says that the
+    /// operator is asked, and no kept hook, older than that question, takes
+    /// the mark away (D6)
+    #[test]
+    #[cfg(unix)]
+    fn kept_hooks_of_a_reviewed_codex_session_leave_the_question_its_terminal_asks() {
+        use crate::agents::CODEX_HOOK;
+        let kept = |name: &str| (CODEX_HOOK, json!({"hook_event_name": name, "tool_name": "Bash"}));
+        let ended = ("codex-notify", json!({"type": "agent-turn-complete", "conversation-here": true}));
+        for (last, then) in [(kept("UserPromptSubmit"), "working"), (kept("PostToolUse"), "working"), (ended, "idle")] {
+            for asks in [true, false] {
+                let t = UnderRoot::new("mcr-465-auto-");
+                let (spawned, go) = hold_at(&t.h, "spawned");
+                let (applying, start) = hold_at(&t.h, "applying");
+                let id = std::thread::scope(|scope| {
+                    let (go, start, t) = (go, start, &t);
+                    let launch = scope.spawn(|| t.start("codex", json!({})));
+                    spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    let id = lock(&t.spawned).last().unwrap()["id"].as_str().unwrap().to_string();
+                    // Began after the launch, in its folder: its own conversation (MCR-179)
+                    let began = format!("{:012x}", now_ms());
+                    for (event, mut payload) in [kept("PermissionRequest"), last.clone()] {
+                        payload["thread-id"] = json!(format!("{}-{}-7a1b-8e2f-5a6b7c8d9e0f", &began[..8], &began[8..]));
+                        t.h.hook(&id, event, &payload);
+                    }
+                    assert!(!lock(&t.h.store).sessions.contains_key(&id));
+                    go.send(()).unwrap();
+                    applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    assert!(t.row(&id).codex_auto_review && !t.row(&id).own_hooks);
+                    if asks {
+                        // The question comes after the hooks, by the clock both are told by
+                        std::thread::sleep(Duration::from_millis(5));
+                        lock(&t.h.shown).insert(id.clone(), String::new());
+                        t.h.look(&id, "[ ! ] Action Required | repo", None);
+                    }
+                    start.send(()).unwrap();
+                    launch.join().unwrap()
+                });
+                let what = format!("{last:?}, asks: {asks}");
+                let row = t.row(&id);
+                assert!(lock(&t.h.store).early.is_empty());
+                assert_eq!(row.attention.map(|a| a.kind), asks.then(|| "permission".to_string()), "{what}");
+                assert_eq!(row.state, if asks { "waiting" } else { then }, "{what}");
+                // Answered: it goes on from where its hooks left it
+                t.h.look(&id, "Working | repo", None);
+                assert_eq!((t.row(&id).state.as_str(), t.row(&id).attention.is_none()), (then, true), "{what}");
+                t.stop();
+            }
         }
     }
 
