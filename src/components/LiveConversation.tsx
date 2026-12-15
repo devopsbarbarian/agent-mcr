@@ -43,7 +43,8 @@ function appendRest(content: DocumentFragment, kept: string, rest: string) {
     end.className = 'hs-rest';
     content.append(end);
   }
-  end.append(rest);
+  // As markdown-it does: the HTML parser would drop a NUL
+  end.append(rest.replace(/\0/g, '\uFFFD'));
 }
 
 // A ticket key as the whole label of a link (MCR-505), whatever the setting names
@@ -58,13 +59,15 @@ function messageLink(source: Element, guessed: boolean | null): HTMLElement | nu
   return link;
 }
 
+const linkOf = (node: Node) => node.parentElement?.closest('a');
+
 // The short forms a terminal links (MCR-455), in text and inline code. A
 // block's text is matched whole, so a form cut by bold or code is not taken
 // for a shorter one: only a form inside one text node becomes a link.
-// `bare`, for a message the service cut: its links made of bare text. The cut may
-// have taken the definition of a `[label][id]` still in the text, so nothing in
-// one is a link. Brackets in a link someone wrote, `[[1]](address)`, make no pair.
-const PAIR = /\[(?:[^[\]]|\[[^[\]]*\])*\]\[[^[\]]*\]/g;
+// `bare`, for a message the service cut: its links made of bare text. The cut may have
+// taken the definition of a `[label][id]`, and the label alone could then open another
+// project's issue: a block with `][` in its text keeps only the links someone wrote.
+// Each of those counts there as the `[` it began with, and inline code as a space.
 function linkReferences(content: DocumentFragment, references: ReferenceMatcher | null, bare: Set<Element> | null) {
   const blocks = new Map<Element | null, Text[]>();
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
@@ -76,28 +79,29 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher 
     if (nodes) nodes.push(node); else blocks.set(block, [node]);
   }
   for (const nodes of blocks.values()) {
+    if (bare && nodes.map(node => {
+      const link = linkOf(node);
+      return link && !bare.has(link) ? '[' : node.parentElement?.closest('code') ? ' ' : node.data;
+    }).join('').includes('][')) {
+      nodes.forEach(node => { const link = linkOf(node); if (link && bare.has(link)) link.replaceWith(node); });
+      continue;
+    }
     const text = nodes.map(node => node.data).join('');
     const found = references?.(text) ?? [];
-    const pairs = bare ? [...nodes.map(node => {
-      const link = node.parentElement?.closest('a');
-      return link && !bare.has(link) ? ' '.repeat(node.length) : node.data;
-    }).join('').matchAll(PAIR)] : [];
-    if (!found.length && !pairs.length) continue;
-    const paired = (start: number, end: number) => pairs.some(p => p.index <= start && end <= p.index + p[0].length);
+    if (!found.length) continue;
     // Both lists are in the order of the text
     const taken = webLinks(text);
     let next = 0;
     const free = found.filter(r => {
       while (next < taken.length && taken[next].end <= r.start) next++;
-      return (next === taken.length || taken[next].start >= r.end) && !paired(r.start, r.end);
+      return next === taken.length || taken[next].start >= r.end;
     });
     // From the last, so that the offsets before it hold
     let start = text.length;
     for (const node of nodes.reverse()) {
       const end = start;
       start -= node.length;
-      const linked = node.parentElement?.closest('a');
-      if (linked && bare?.has(linked) && paired(start, end)) linked.replaceWith(node);
+      const linked = linkOf(node);
       while (free.length && free[free.length - 1].start >= start) {
         const r = free.pop()!;
         if (linked || r.end > end) continue;
@@ -175,8 +179,9 @@ const Message = memo(function Message({ text, truncated, references }: { text: s
     const bare = new Set<Element>();
     const refused = links.filter((el, i) => {
       const link = messageLink(el, guessed[i]);
-      if (link) el.replaceWith(link);
-      if (link && guessed[i] === false) bare.add(link);
+      // A link without text still counts in its block
+      if (link) el.replaceWith(link); else el.append('');
+      if (guessed[i] !== null) bare.add(link ?? el);
       return !link;
     });
     content.querySelectorAll('[data-mermaid]').forEach(el => {
