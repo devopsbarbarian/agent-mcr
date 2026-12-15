@@ -8408,7 +8408,9 @@ impl Harness {
         let cwd = match &dir {
             Some(dir) if wanted.is_some() => {
                 Self::executor_folder(dir, home)?;
-                Some(dir.display().to_string())
+                // As the caller wrote it, so that `launch_as` resolves it
+                // again: a link may name another folder by now
+                wanted.map(str::to_owned)
             }
             None if !args["worktree"].is_null() => None,
             // `launch_as` refuses it when it is not the folder resolved above
@@ -27029,6 +27031,43 @@ mod tests {
             assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
             std::fs::remove_file(&sub).unwrap();
             std::fs::create_dir(&sub).unwrap();
+        }
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: the folder is named through a link, which is pointed at another
+    /// folder while the launch waits for the launches' lock. The path is
+    /// resolved again as the caller wrote it, so the launch is refused; it
+    /// starts in neither folder, nor does its worktree go below one
+    #[test]
+    #[cfg(unix)]
+    fn a_link_that_names_another_folder_after_its_check_is_refused() {
+        let (dir, work, runner, h) = folder_rig();
+        let (link, sub, other, repo) = (work.join("current"), work.join("sub"), work.join("other"), work.join("repo"));
+        std::fs::create_dir(&other).unwrap();
+        crate::worktrees::tests::init(&repo);
+        let folder = json!({"profile": "claude", "cwd": link});
+        let track = json!({"profile": "claude", "cwd": link, "worktree": {"repo": repo, "branch": "lane", "base": "main"}});
+        for (by, args) in [(Some("lead"), &folder), (None, &folder), (Some("lead"), &track), (None, &track)] {
+            std::os::unix::fs::symlink(&sub, &link).unwrap();
+            // At the first look at the disk with the lock held
+            let (moved, at, target) = (Arc::new(AtomicBool::new(false)), link.clone(), other.clone());
+            let done = moved.clone();
+            *lock(&h.resolve_probe) = Some(Arc::new(move |h: &Harness, _: &Path| {
+                if h.worktree_lifecycle.try_lock().is_err() && !done.swap(true, Ordering::SeqCst) {
+                    std::fs::remove_file(&at).unwrap();
+                    std::os::unix::fs::symlink(&target, &at).unwrap();
+                }
+            }));
+            let out = start_beside(&h, by, args.clone()).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            *lock(&h.resolve_probe) = None;
+            assert!(moved.load(Ordering::SeqCst), "by {by:?}, {args}: nothing was resolved under the lock");
+            let started = runner.spawned.lock().unwrap().iter().map(|r| r["cwd"].clone()).collect::<Vec<_>>();
+            assert!(out.as_ref().is_err_and(|e| e.contains("became another folder")), "by {by:?}, {args}: started in {started:?}: {out:?}");
+            assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
+            assert!(!sub.join("wt").exists() && !other.join("wt").exists(), "by {by:?}, {args}: a worktree was made");
+            std::fs::remove_file(&link).unwrap();
         }
         drop(runner);
         std::fs::remove_dir_all(dir).unwrap();
