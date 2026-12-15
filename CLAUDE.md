@@ -2,7 +2,7 @@
 
 Agent MCR hosts coding-agent sessions on the owner's Mac. Each module's decisions, rules and limits: `docs/ARCHITECTURE.md` (read its index, then your section). Harness design, signed decisions and delivery sequence: `docs/AGENT_HARNESS_DESIGN.md`; read it before changing harness code.
 
-**Keep this file short: a test fails above 8,192 bytes.** `docs/ARCHITECTURE.md` changes, in the code's PR, only when a decision, a rule or a known limit does; an ordinary fix adds nothing (MCR-509). It says what code can't: why, what must hold, what failed. Edge cases and review history stay in tests, commits and Jira. Delete or correct a sentence your change made false; a review reports one only if it would mislead someone.
+**Keep this file short: a test fails above 8,192 bytes.** No design detail here. `docs/ARCHITECTURE.md` changes, in the code's PR, only when a decision, a rule or a known limit does; an ordinary fix adds nothing (MCR-509). It says what code can't: why, what must hold, what failed. Edge cases and review history stay in tests, commits and Jira. Delete or correct a sentence your change made false; a review reports one only if it would mislead someone.
 
 ## Build and gate
 
@@ -11,7 +11,7 @@ npm install
 npm run build       # TypeScript check + Vite build
 npm test            # Frontend tests (Vitest)
 npm run build:app   # Agent MCR.app (release, ad-hoc signed)
-scripts/rebuild.sh  # macOS: pull main, build, restart the service and the window
+scripts/rebuild.sh  # macOS: pull main, build, restart service and window
 scripts/release-version.sh 202612.12.1  # set the release and package versions
 ```
 
