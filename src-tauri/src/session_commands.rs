@@ -6,6 +6,8 @@ use std::sync::{Arc, Mutex};
 use tauri::{AppHandle, Manager, State};
 use tauri_plugin_dialog::{DialogExt, MessageDialogButtons};
 
+pub mod live;
+
 pub struct SessionState {
     pub index: Arc<Mutex<sessions::Index>>,
     journal: Arc<Mutex<JournalStamps>>,
@@ -61,6 +63,12 @@ pub async fn enable_sessions(
     }
     Ok(confirmed)
 }
+fn revoke_sessions(a: &mut crate::Access) {
+    a.session_workspace = false;
+    a.session_epoch += 1;
+    a.session_memories = false;
+}
+
 #[tauri::command]
 pub async fn disable_sessions(
     analysis: State<'_, crate::session_analysis_commands::AnalysisState>,
@@ -69,8 +77,7 @@ pub async fn disable_sessions(
 ) -> Result<(), String> {
     {
         let mut a = access.access.lock().map_err(|_| "Access lock poisoned")?;
-        a.session_workspace = false;
-        a.session_memories = false;
+        revoke_sessions(&mut a);
         access.save(&a);
     }
     analysis.0.revoke();

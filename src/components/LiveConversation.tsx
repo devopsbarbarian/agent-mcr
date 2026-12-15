@@ -1,0 +1,300 @@
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { parseMarkdown } from '@lambda-house/reader';
+import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
+import type { Hosted } from '../utils/harness';
+import { conversationOf, failed, readPage, summary, timeline, type Conversation, type LiveEvent, type Page } from '../utils/liveConversation';
+import '../styles/conversation.css';
+import { ActivityDetail, ActivityHint } from './ActivityDetail';
+import { literal } from '../utils/activity';
+
+// Render the reader's HTML-disabled Markdown in an inert template. No document
+// navigation, remote or local assets, diagram scripts or reader controls.
+const Message = memo(function Message({ text }: { text: string }) {
+  const html = useMemo(() => {
+    const template = document.createElement('template');
+    template.innerHTML = parseMarkdown(text);
+    const content = template.content;
+    content.querySelectorAll('img, .remote-image').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
+    content.querySelectorAll('button, input').forEach(el => el.remove());
+    content.querySelectorAll('a').forEach(el => el.replaceWith(...el.childNodes));
+    content.querySelectorAll('[data-mermaid]').forEach(el => {
+      const pre = document.createElement('pre');
+      pre.textContent = el.getAttribute('data-mermaid');
+      el.replaceWith(pre);
+    });
+    content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    return template.innerHTML;
+  }, [text]);
+  return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}/>;
+});
+
+function Preview({ event }: { event: LiveEvent }) {
+  return <>
+    {event.kind === 'user' || event.kind === 'assistant' ? <Message text={event.text}/> : <pre>{event.text}</pre>}
+    {event.truncated && <small>Preview truncated</small>}
+  </>;
+}
+
+type Row = ReturnType<typeof timeline>[number];
+
+// A prepend can merge the first group with older calls or pair an orphan.
+// Keep its expansion and scroll anchor attached to the original event.
+function includes(row: Row, seq: number) {
+  return row.seq === seq || ('calls' in row && row.calls.some(c => c.event.seq === seq || c.result?.seq === seq));
+}
+
+function Entry({ row, open, toggle, provider, latest }: {
+  provider: Conversation['provider']; row: Row; open: boolean; toggle: () => void; latest: boolean;
+}) {
+  if ('kind' in row) return <article data-seq={row.seq} className={row.kind}>
+    <strong>{row.kind === 'user' ? 'You' : row.kind === 'assistant' ? 'Assistant' : 'Error'}</strong>
+    <Preview event={row}/>
+  </article>;
+  const failures = row.calls.filter(({ event, result }) => failed(event) || (result && failed(result)));
+  return <article data-seq={row.seq}>
+    <button type="button" aria-expanded={open} onClick={toggle}>{open ? '▾' : '▸'} {literal(summary(row, provider))}</button>
+    {latest && !open && row.calls.map(({ event, result }) =>
+      event.kind === 'tool' && !result && !failed(event) && <ActivityHint key={event.seq} provider={provider} event={event}/>)}
+    {failures.map(({ event, result }) => {
+      const error = result && failed(result) ? result : event;
+      return <div className="error" key={event.seq}>{literal(event.tool || 'Tool')} failed{error.fact?.exitCode ? ` (exit ${error.fact.exitCode})` : ''}
+        {error.text && <> · {literal(error.text.slice(0, 160))}{error.text.length > 160 || error.truncated ? '… (truncated)' : ''}</>}
+      </div>;
+    })}
+    {open && row.calls.map(({ event, result }) =>
+      <ActivityDetail key={event.seq} provider={provider} event={event} result={result}/>)}
+  </article>;
+}
+
+type Anchor = { seq: number; offset: number };
+type Bookmark = Anchor & { revision: string; expanded: number[] };
+export type ReadingPlaces = Map<string, Bookmark>;
+type Direction = 'recent' | 'older' | 'newer' | 'poll';
+const LIMIT = 150;
+
+function anchor(el: HTMLElement): Anchor | null {
+  const top = el.getBoundingClientRect().top;
+  for (const row of el.querySelectorAll<HTMLElement>('[data-seq]')) {
+    const rect = row.getBoundingClientRect();
+    if (rect.bottom > top) return { seq: Number(row.dataset.seq), offset: rect.top - top };
+  }
+  return null;
+}
+
+// Own the read loop for the whole binding, including Terminal review. The
+// visual feed can disappear while a grant or identity check is in flight.
+function ConversationBinding({ identity, places, reading, validated, unavailable }: {
+  reading: boolean; validated: () => void;
+  identity: Conversation; places: ReadingPlaces; unavailable: () => void;
+}) {
+  const key = JSON.stringify(identity);
+  const [saved] = useState(() => places.get(key));
+  const view = useRef<HTMLDivElement>(null);
+  const [page, setPage] = useState<Page>();
+  const [expanded, setExpanded] = useState(() => new Set(saved?.expanded));
+  const expandedRef = useRef(expanded);
+  expandedRef.current = expanded;
+  const [following, setFollowing] = useState(!saved);
+  const follow = useRef(!saved);
+  const restore = useRef<Anchor | null>(saved ?? null);
+  const position = useRef<Anchor | null>(saved ?? null);
+  const request = useRef<(direction: Direction) => void>(() => {});
+  const rows = useMemo(() => timeline(page?.events ?? []), [page]);
+
+  function track(bottom: boolean) {
+    follow.current = bottom;
+    setFollowing(bottom);
+  }
+
+  // This component is keyed by the complete binding. One request at a time,
+  // even when an operator asks for history during a poll.
+  useLayoutEffect(() => {
+    let live = true;
+    let current: Page | undefined;
+    let busy = false;
+    let queued: Direction | undefined;
+    let timer: ReturnType<typeof setTimeout>;
+    let probe = 0;
+    async function load(direction: Direction) {
+      if (busy) { queued = direction; return; }
+      clearTimeout(timer);
+      busy = true;
+      const older = direction === 'older';
+      const recent = direction === 'recent';
+      const last = current?.events[current.events.length - 1]?.seq ?? 0;
+      const paused = direction === 'poll' && current && !follow.current && current.hasNewer;
+      try {
+        const next = await readPage(identity, recent ? null : current?.revision ?? saved?.revision ?? null,
+          older ? current?.events[0]?.seq ?? null : null,
+          recent || older ? null : paused ? Math.max(last, probe) : current ? last : (saved?.seq ?? 1) - 1);
+        if (!live) return;
+        if (!current) validated();
+        if (next.reset || recent) {
+          probe = 0;
+          track(true);
+          setExpanded(new Set());
+          current = next;
+        } else if (!current) {
+          current = next;
+        } else if (direction === 'poll' && !follow.current && (paused || current.events.length + next.events.length > LIMIT)) {
+          probe = next.events[next.events.length - 1]?.seq ?? probe;
+          if (!current.hasNewer && next.events.length) current = { ...current, hasNewer: true };
+        } else if (next.events.length) {
+          const merged = older ? [...next.events, ...current.events] : [...current.events, ...next.events];
+          const overflow = merged.length > LIMIT;
+          current = {
+            ...next,
+            events: older ? merged.slice(0, LIMIT) : merged.slice(-LIMIT),
+            hasOlder: older ? next.hasOlder : overflow || current.hasOlder,
+            hasNewer: older ? overflow || current.hasNewer : next.hasNewer,
+          };
+          if (overflow) {
+            const kept = new Set(current.events.map(e => e.seq));
+            setExpanded(old => new Set([...old].filter(seq => kept.has(seq))));
+          }
+        } else if (!older && current.hasNewer !== next.hasNewer) {
+          // The index can finish a pending read without another visible event.
+          current = { ...current, hasNewer: next.hasNewer };
+        }
+        if ((older || direction === 'newer') && !next.reset) track(false);
+        if (!follow.current && view.current) restore.current = anchor(view.current) ?? restore.current;
+        setPage(current);
+        busy = false;
+        if (queued) {
+          const action = queued;
+          queued = undefined;
+          void load(action);
+        } else {
+          timer = setTimeout(() => void load('poll'), current.hasNewer && follow.current && next.events.length ? 0 : 1000);
+        }
+      } catch {
+        if (live) { current = undefined; places.delete(key); unavailable(); }
+      }
+    }
+    request.current = load;
+    void load(saved ? 'poll' : 'recent');
+    return () => {
+      live = false;
+      clearTimeout(timer);
+      if (!current) return;
+      const point = !follow.current && ((view.current && anchor(view.current)) ?? position.current);
+      if (point) {
+        places.set(key, { ...point, expanded: [...expandedRef.current], revision: current.revision });
+      } else places.delete(key);
+    };
+  }, [key]);
+
+  useLayoutEffect(() => {
+    const el = view.current!;
+    if (!page || !reading) return;
+    if (follow.current) el.scrollTop = el.scrollHeight;
+    else if (restore.current) {
+      const { seq, offset } = restore.current;
+      const target = rows.find(row => includes(row, seq));
+      const row = target && el.querySelector<HTMLElement>(`[data-seq="${target.seq}"]`);
+      if (row) el.scrollTop += row.getBoundingClientRect().top - el.getBoundingClientRect().top - offset;
+    }
+    position.current = follow.current ? null : anchor(el);
+    restore.current = null;
+  }, [page, expanded, reading]);
+
+  useLayoutEffect(() => {
+    if (!reading) restore.current = position.current;
+  }, [reading]);
+
+  if (!reading) return null;
+  return <div className="hs-conversation"><div className="hs-feed">
+    <div className="hs-feed-scroll" ref={view} role="region" aria-label="Conversation" tabIndex={0}
+      onScroll={e => {
+        const el = e.currentTarget;
+        const bottom = el.scrollHeight - el.scrollTop - el.clientHeight < 12;
+        if (!bottom || !page?.hasNewer) track(bottom);
+        if (!follow.current) position.current = anchor(el) ?? position.current;
+      }}>
+      {!page ? 'Loading conversation…' : !rows.length ? 'No recorded messages yet.' : null}
+      {page?.hasOlder && <button type="button" onClick={() => request.current('older')}>Load earlier</button>}
+      {rows.map(row => <Entry provider={identity.provider} key={row.seq} row={row}
+        latest={!page?.hasNewer && row === rows[rows.length - 1]} open={[...expanded].some(seq => includes(row, seq))} toggle={() => {
+        track(false);
+        restore.current = anchor(view.current!);
+        const next = new Set(expanded);
+        for (const seq of expanded) if (includes(row, seq)) next.delete(seq);
+        if (next.size === expanded.size) next.add(row.seq);
+        setExpanded(next);
+      }}/>)}
+      {page?.hasNewer && <button type="button" onClick={() => request.current('newer')}>Load newer</button>}
+    </div>
+    {!following && <button type="button" className="hs-latest" onClick={() => request.current('recent')}>Jump to latest ↓</button>}
+  </div></div>;
+}
+
+export function LiveSession({ session, granted, linked, places, drafts, focusTerminal, children }: {
+  session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
+  focusTerminal: () => void; children: (reading: boolean) => ReactNode;
+}) {
+  const localDrafts = useRef<ConversationDrafts>(new Map());
+  const identity = session.exit || session.harness?.state === 'exited' ? null : conversationOf(session, granted);
+  const [reviewing, review] = useState(false);
+  const [verified, verify] = useState(false);
+  const switchButton = useRef<HTMLButtonElement>(null);
+  const key = identity && JSON.stringify(identity);
+  const terminalHost = useRef<HTMLDivElement>(null);
+  const [selected, select] = useState<string | null>(null);
+  const [error, setError] = useState(false);
+  const [hidden, setHidden] = useState(document.hidden);
+  useLayoutEffect(() => {
+    const visibility = () => setHidden(document.hidden);
+    document.addEventListener('visibilitychange', visibility);
+    return () => document.removeEventListener('visibilitychange', visibility);
+  }, []);
+  const composing = !!identity && !!key && selected === key && !linked;
+  const attention = session.harness?.attention;
+  const prompt = attention?.text || (attention || session.harness?.state === 'waiting' ? 'Check Terminal' : '');
+  // The editor only mounts after validation. A terminal draft or prompt
+  // must reveal Terminal even while that first read is still pending.
+  const needsTerminal = !!prompt || !!session.harness?.draft;
+  const reading = composing && !reviewing && !needsTerminal;
+  useLayoutEffect(() => {
+    if (!composing || hidden) verify(false);
+  }, [composing, hidden]);
+  useLayoutEffect(() => {
+    if (composing && needsTerminal) review(true);
+  }, [composing, needsTerminal]);
+  useLayoutEffect(() => {
+    if (linked || selected !== key) select(null);
+    setError(false);
+  }, [key, linked]);
+  useLayoutEffect(() => {
+    const focused = document.activeElement;
+    if (reading && focused instanceof HTMLElement && terminalHost.current?.contains(focused)) focused.blur();
+  }, [reading]);
+  function terminal() {
+    select(null);
+    focusTerminal();
+  }
+
+  return <div className="hs-live-session">
+    {identity && <div className="hs-view-switch" role="group" aria-label="Session view">
+      <button type="button" aria-pressed={!reading} onClick={terminal}>Terminal</button>
+      <button ref={switchButton} type="button" aria-pressed={reading} onClick={e => {
+        e.currentTarget.focus();
+        setError(false);
+        review(needsTerminal);
+        select(key);
+      }}>Conversation</button>
+      {error && <span role="status">Transcript unavailable</span>}
+    </div>}
+    <div className="hs-live-content">
+      <div className="hs-live-terminal" ref={terminalHost} inert={reading}>{children(reading)}</div>
+      {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading}
+        validated={() => verify(true)} unavailable={() => { select(null); setError(true); }}/>}
+    </div>
+    {composing && prompt && <button type="button" className="hs-handoff" onClick={terminal} title={prompt}>
+      <strong>{attention?.kind === 'permission' ? 'Permission requested' : 'Needs attention'} · Open Terminal</strong>
+      <span>{prompt}</span>
+    </button>}
+    {composing && !hidden && verified && <ConversationComposer key={key} binding={key} drafts={drafts ?? localDrafts.current}
+      reviewing={!reading} review={() => review(true)} opener={switchButton.current}
+      warning={prompt ? 'Resolve the prompt in Terminal before pasting.' : session.harness?.draft ? 'Terminal already has unsent input.' : ''}/>}
+  </div>;
+}

@@ -1,0 +1,46 @@
+.hs-live-session, .hs-live-content, .hs-feed {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+.hs-live-terminal, .hs-conversation { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.hs-live-terminal[inert] { visibility: hidden; }
+.hs-view-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  flex: none;
+}
+.hs-view-switch button, .hs-conversation button {
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  border: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
+.hs-view-switch button:hover, .hs-conversation button:hover, .hs-view-switch [aria-pressed=true] {
+  color: var(--text);
+  background: var(--selected);
+}
+.hs-view-switch span, .hs-conversation small { font-size: var(--fs-12); color: var(--text-muted); padding: 3px 8px; }
+.hs-conversation { background: var(--canvas); overflow: hidden; }
+.hs-conversation .hs-handoff { color: var(--warn); border-bottom: 1px solid var(--line); }
+.hs-handoff span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hs-feed-scroll { overflow: auto; overflow-anchor: none; flex: 1; padding: 12px; user-select: text; overflow-wrap: anywhere; }
+.hs-feed article { max-width: 76ch; margin: auto; padding: 10px 0; font-size: var(--fs-14); }
+.hs-feed article.user { padding: 10px; background: var(--surface-1); border-radius: 8px; }
+.hs-feed strong { font-size: var(--fs-12); color: var(--text-muted); }
+.hs-feed .error, .hs-feed .error strong { color: var(--danger); }
+.hs-feed section { padding: 6px 12px; border-left: 2px solid var(--line); }
+.hs-feed pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-12); }
+.hs-feed .markdown-body > :last-child { margin-bottom: 0; }
+.hs-feed .hs-latest { position: absolute; bottom: 8px; right: 16px; background: var(--surface-1); border: 1px solid var(--line); }
