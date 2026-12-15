@@ -1855,6 +1855,20 @@ pub struct Tracked {
     /// the numbering pass
     #[serde(skip)]
     tags: seq::Tags,
+    /// A task or a notice was claimed for it, and nothing of it is typed yet
+    /// (MCR-339, `Store::claim`)
+    #[serde(skip)]
+    claimed: Option<Claimed>,
+}
+
+/// What the session's `working` stands for while a claimed task or notice
+/// waits to be typed (MCR-339)
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Claimed {
+    /// For the claim alone: nothing runs there
+    Alone,
+    /// For a turn of the session's own that started since
+    Turn,
 }
 
 /// `Tracked.launched` as stored: a number, else (a later build's other
@@ -2748,16 +2762,42 @@ impl Store {
         }
     }
 
-    /// A task that was taken to be typed and was not: back to the queue, and
-    /// the session back to idle, so that the timer tries again.
+    /// The session counts as working from the claim of what the harness is
+    /// about to type into it, in the same update as the claim: a prompt that
+    /// opens later finds it so, and keeps its mark (MCR-339).
+    fn claim(&mut self, session: &str) {
+        self.set_state_as(session, "working", seq::Source::Harness);
+        if let Some(t) = self.sessions.get_mut(session) {
+            t.claimed = Some(Claimed::Alone);
+        }
+    }
+
+    /// What was claimed was not typed: the session is idle again, so that the
+    /// timer tries again. Behind a prompt that opened since it goes on
+    /// waiting, and idle is what it returns to after the answer (MCR-339;
+    /// behind a subagent's, `keep_child_marks` sees to both). A turn of its
+    /// own that started since goes on.
+    fn unclaim(&mut self, session: &str) {
+        let Some(t) = self.sessions.get_mut(session) else { return };
+        if t.claimed.take() == Some(Claimed::Turn) {
+            return;
+        }
+        if let Some(a) = t.attention.as_mut().filter(|a| a.was == "working") {
+            a.was = "idle".into();
+        }
+        if t.state == "working" || t.child_was.as_deref() == Some("working") {
+            self.set_state_as(session, "idle", seq::Source::Harness);
+        }
+    }
+
+    /// A task that was taken to be typed and was not: back to the queue
+    /// (`unclaim`).
     fn requeue(&mut self, session: &str) {
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
             task.state = "queued".into();
             task.started = 0;
         }
-        if self.sessions.get(session).is_some_and(|t| t.state == "working") {
-            self.set_state_as(session, "idle", seq::Source::Harness);
-        }
+        self.unclaim(session);
     }
 
     /// A queued task for a session, for tests.
@@ -3980,6 +4020,22 @@ fn folder_shown(cwd: &str, home: &str, separator: char) -> String {
     }
 }
 
+/// Why nothing is typed at a permission prompt that opened since the caller
+/// looked (D6, MCR-339); asked under the writer's lock.
+const PROMPT_LINE: &str = "Refused: the session is waiting for the operator. Only the human answers permission prompts";
+
+/// The session's permission mark stops a write too (D6, MCR-339). Not the
+/// mark in `standing`, which stood when a notice was claimed and is no open
+/// prompt: the harness's own ("a task waits"), or an old approval of an
+/// untracked agent, which nothing ends. A tracked session that came to wait
+/// since has a prompt behind that mark.
+fn prompt_refusal(store: &Store, session: &str, standing: Option<&Attention>) -> Option<&'static str> {
+    let t = store.sessions.get(session)?;
+    let mark = t.attention.as_ref().filter(|a| a.kind == "permission")?;
+    let opened = standing != Some(mark) || (t.state == "waiting" && adapter(&t.profile).is_agent());
+    opened.then_some(PROMPT_LINE)
+}
+
 /// What stops a write under the writer's lock: early hooks still kept, the
 /// operator's unsent line, or a conversation that is not the session's.
 fn write_refusal(store: &Store, session: &str) -> Option<&'static str> {
@@ -4900,6 +4956,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
     let subagent = payload["agent_id"].as_str().is_some_and(|a| !a.is_empty());
     if foreign.is_none() && !subagent && event == "UserPromptSubmit" {
         took(tracked, true);
+        if tracked.claimed.is_some() {
+            tracked.claimed = Some(Claimed::Turn);
+        }
         // A new turn of the session's own ends every subagent's dialog, as
         // main's prompt mark ends there: a subagent whose dialog was denied
         // may end without another hook of its own (MCR-285 review 18038). Its
@@ -4994,13 +5053,15 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
             }
             tracked.turn_ended = now_ms();
+            let untyped = tracked.claimed.is_some();
             if message.is_some() {
                 tracked.last_message = message.clone();
                 tracked.last_message_at = now_ms();
             }
             store.set_state_as(session, "idle", seq::Source::TurnEnd);
-            // A turn that ends while a peer still owes a reply is not the end of the task
-            if store.awaiting(session).is_empty() {
+            // A turn that ends while a peer still owes a reply is not the end
+            // of the task, nor is one that ends before the task is typed (MCR-339)
+            if !untyped && store.awaiting(session).is_empty() {
                 store.finish(session, "completed", message);
             }
             true
@@ -7241,32 +7302,34 @@ impl Harness {
     /// Type a prompt into the session, then Enter (`submit`).
     #[cfg(test)]
     fn deliver(&self, session: &str, text: &str) -> Result<(), String> {
-        self.deliver_awaiting(session, text, None)
+        let standing = lock(&self.store).sessions.get(session).and_then(|t| t.attention.clone());
+        self.deliver_awaiting(session, text, None, standing.as_ref())
     }
 
     /// `deliver`, and wait for the session's sign that it took it (`what`:
     /// `notice` or `task`, MCR-292): armed just before its Enter is written.
-    fn deliver_awaiting(&self, session: &str, text: &str, what: Option<&str>) -> Result<(), String> {
+    /// `standing`: the mark it was claimed over (`prompt_refusal`).
+    fn deliver_awaiting(&self, session: &str, text: &str, what: Option<&str>, standing: Option<&Attention>) -> Result<(), String> {
         let clean: String = text.chars().filter(|c| *c != '\x1b').collect();
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         if agent {
             plain_prompt(&clean)?;
         }
-        self.submit_as(session, &clean, true, what)
+        self.submit_as(session, &clean, true, what, standing)
     }
 
     /// Type text into the session, then Enter as a write of its own 250 ms
     /// later (`submit_writes`). Shared by tasks, inbox notices and
     /// `terminal_write` with `submit`.
     fn submit(&self, session: &str, text: &str) -> Result<(), String> {
-        self.submit_as(session, text, false, None)
+        self.submit_as(session, text, false, None, None)
     }
 
     /// `submit`, for the harness's own input (`deliver`: a task or a notice)
     /// when `own` is set. With `awaits`, the session's sign that it took the
     /// text is awaited from just before its Enter (`arm`, MCR-292), and no
     /// longer if that write fails.
-    fn submit_as(&self, session: &str, text: &str, own: bool, awaits: Option<&str>) -> Result<(), String> {
+    fn submit_as(&self, session: &str, text: &str, own: bool, awaits: Option<&str>, standing: Option<&Attention>) -> Result<(), String> {
         // From the text to its Enter nobody else writes there (MCR-97)
         let writer = self.writer(session);
         let _typing = lock(&writer);
@@ -7288,12 +7351,26 @@ impl Harness {
         // whole screen nothing is typed (MCR-362), not even unbracketed
         let agent = lock(&self.store).sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
         let bracketed = agent || wants_bracketed_paste(&self.snapshot(session)?);
-        // The prompt that follows is the harness's own, not the operator's answer
-        self.update(|s| {
-            if let Some(t) = s.sessions.get_mut(session) {
+        // An untracked agent's old approval mark was passed over for what its
+        // screen showed: that is read again too (MCR-339)
+        if standing.is_some() && !agent && self.at_prompt(session) != Some(true) {
+            return Err(PROMPT_LINE.into());
+        }
+        // The last step before the text, after everything that can take long:
+        // a permission prompt that opened by now gets none of it (D6, MCR-339),
+        // and what refused above is asked again with it
+        let refused = self.update(|s| {
+            let refused = write_refusal(s, session).or_else(|| prompt_refusal(s, session, standing));
+            if let Some(t) = s.sessions.get_mut(session).filter(|_| refused.is_none()) {
+                // The prompt that follows is the harness's own, not the operator's answer
                 t.injected = now_ms();
+                t.claimed = None;
             }
+            refused
         });
+        if let Some(why) = refused {
+            return Err(why.into());
+        }
         let writes = submit_writes(text, bracketed);
         let enter = writes.len() - 1;
         let mut armed = None;
@@ -7327,11 +7404,16 @@ impl Harness {
     /// Raw input for a session, as `terminal_write` without `submit` sends
     /// it (a key, an Enter). Under the writer's lock, and not while the
     /// operator has an unsent line there: asked with the lock held, because
-    /// `place` sets the draft under the same lock.
+    /// `place` sets the draft under the same lock. Nor into a permission
+    /// prompt that opened while this waited for the lock (D6, MCR-339).
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
-        if let Some(why) = write_refusal(&lock(&self.store), session) {
+        let refused = {
+            let store = lock(&self.store);
+            write_refusal(&store, session).or_else(|| prompt_refusal(&store, session, None))
+        };
+        if let Some(why) = refused {
             return Err(why.into());
         }
         self.type_into(session, input)
@@ -7684,8 +7766,24 @@ impl Harness {
         // task claimed or typed, no mark, no notice; the timer comes back
         // (MCR-362). The operator is not told (MCR-376)
         let Some(at_prompt) = at_prompt else { return };
-        let task = if unproven && !at_prompt { None } else { self.update(|s| s.next(session, at_prompt)) };
-        let Some(task) = task else {
+        // The claim, the state and the old mark's end are one step: between
+        // two, the mark of a prompt that opened would be lost (MCR-339)
+        let claim = |s: &mut Store| {
+            let task = s.next(session, at_prompt)?;
+            let known = s.sessions.get(session).is_some_and(|t| adapter(&t.profile).is_agent());
+            if known {
+                s.claim(session);
+                // What it reported itself stays: a task typed in is not the owner's
+                // answer (MCR-132). Nor is it a sign that an earlier notice or
+                // task was taken: that mark stays until the session's own (MCR-292)
+                if let Some(t) = s.sessions.get_mut(session).filter(|t| t.attention.as_ref().is_some_and(|a| a.report.is_none() && !untaken_mark(a))) {
+                    t.attention = None;
+                }
+            }
+            Some((task, known))
+        };
+        let claimed = if unproven && !at_prompt { None } else { self.update(claim) };
+        let Some((task, turn_end)) = claimed else {
             if (unsure || unproven) && !at_prompt && now_ms().saturating_sub(queued) > 15_000 {
                 let raise = self.update(|s| {
                     let tracked = s.sessions.get_mut(session).filter(|t| mark_free(&t.attention))?;
@@ -7703,29 +7801,21 @@ impl Harness {
             }
             return;
         };
-        let turn_end = self.update(|s| {
-            let tracked = s.sessions.get(session);
-            let known = tracked.is_some_and(|t| adapter(&t.profile).is_agent());
-            if known {
-                s.set_state_as(session, "working", seq::Source::Harness);
-                // What it reported itself stays: a task typed in is not the owner's
-                // answer (MCR-132). Nor is it a sign that an earlier notice or
-                // task was taken: that mark stays until the session's own (MCR-292)
-                if let Some(t) = s.sessions.get_mut(session).filter(|t| t.attention.as_ref().is_some_and(|a| a.report.is_none() && !untaken_mark(a))) {
-                    t.attention = None;
-                }
-            }
-            known
-        });
         // From just before its Enter, a session whose hooks report turn starts is awaited (MCR-292)
-        match self.deliver_awaiting(session, &task.text, turn_end.then_some("task")) {
+        match self.deliver_awaiting(session, &task.text, turn_end.then_some("task"), None) {
             // A shell never reports a turn end, so delivery is all there is to know
             Ok(()) if !turn_end => self.update(|s| s.finish(session, "delivered", None)),
             Ok(()) => {}
             // The operator got a line there in the moment between the look and
-            // the typing: the task goes back to the queue, as if `held` had said so
-            Err(e) if e == HELD_LINE || e == FOREIGN_LINE || e == UNPROVEN_LINE => self.update(|s| s.requeue(session)),
-            Err(e) => self.update(|s| s.finish(session, "failed", Some(e))),
+            // the typing, or a prompt opened (MCR-339): the task goes back to
+            // the queue, as if `held` had said so
+            Err(e) if [HELD_LINE, FOREIGN_LINE, UNPROVEN_LINE, PROMPT_LINE].contains(&e.as_str()) => self.update(|s| s.requeue(session)),
+            Err(e) => self.update(|s| {
+                s.finish(session, "failed", Some(e));
+                if let Some(t) = s.sessions.get_mut(session) {
+                    t.claimed = None;
+                }
+            }),
         }
     }
 
@@ -7787,6 +7877,9 @@ impl Harness {
             if s.early.contains_key(session) || !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
+            // Not an open prompt: the session is idle, or its screen shows the
+            // input box. Any other mark by the time of the write is one (MCR-339)
+            let standing = t.attention.clone().filter(|a| a.kind == "permission");
             let mut from: Vec<String> = Vec::new();
             // The messages this call marks: only these go back if it fails
             let mut marked: Vec<String> = Vec::new();
@@ -7800,11 +7893,11 @@ impl Harness {
             let tools = t.tools;
             // Nothing would set an untracked session back to idle
             if !untracked {
-                s.set_state_as(session, "working", seq::Source::Harness);
+                s.claim(session);
             }
-            Some((from, tools, marked))
+            Some((from, tools, marked, standing))
         });
-        let Some((from, tools, marked)) = from else { return };
+        let Some((from, tools, marked, standing)) = from else { return };
         // No sender names: a session titles itself, and this text is typed into another agent's prompt
         let count = if from.len() > 1 { format!("New messages in your inbox from {} sessions", from.len()) } else { "New message in your inbox".to_string() };
         // A session without the MCP tools (started before they existed, or an
@@ -7824,7 +7917,7 @@ impl Harness {
         );
         // Awaited from just before its Enter where a sign can tell it was
         // taken (`awaits_sign`, MCR-292): not for a Codex that only notifies
-        let delivered = self.deliver_awaiting(session, &notice, Some("notice"));
+        let delivered = self.deliver_awaiting(session, &notice, Some("notice"), standing.as_ref());
         if delivered.is_err() {
             self.update(|s| {
                 // A notice delivered by an earlier call stays delivered (MCR-362 review 18543, 5)
@@ -7834,7 +7927,7 @@ impl Harness {
                     }
                 }
                 if !untracked {
-                    s.set_state_as(session, "idle", seq::Source::Harness);
+                    s.unclaim(session);
                 }
             });
         }
@@ -10615,7 +10708,21 @@ impl Harness {
                 let id = text("session")?;
                 refuse_if_waiting(id, true)?;
                 let session = self.session(id)?;
-                match adapter(session["harness"]["profile"].as_str().unwrap_or("")).interrupt_in(session["harness"]["state"].as_str().unwrap_or("")) {
+                // Decided and written under the writer's lock, as any input
+                // (MCR-339): a prompt that opened meanwhile is the operator's (D6)
+                let writer = self.writer(id);
+                let _typing = lock(&writer);
+                let interrupt = {
+                    let store = lock(&self.store);
+                    if store.early.contains_key(id) {
+                        return Err(STARTING_LINE.into());
+                    }
+                    if let Some(why) = prompt_refusal(&store, id, None) {
+                        return Err(why.into());
+                    }
+                    adapter(session["harness"]["profile"].as_str().unwrap_or("")).interrupt_in(store.sessions.get(id).map_or("", |t| &t.state))
+                };
+                match interrupt {
                     Interrupt::Key(key) => self.runner(json!({"op": "write", "id": id, "data": key}))?,
                     Interrupt::Signal(signal) => self.runner(json!({"op": "signal", "id": id, "signal": signal}))?,
                 };
@@ -19876,6 +19983,288 @@ mod tests {
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A prompt that opens while the harness's input waits for the session's
+    /// writer lock (MCR-339), and how the operator's answer to it is seen
+    #[cfg(unix)]
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    enum Opens {
+        /// The session's own, by its hook
+        Own,
+        /// A subagent's, by its hook
+        Child,
+        /// Read from the screen, with no turn behind it (a menu)
+        Screen,
+    }
+
+    #[cfg(unix)]
+    const PROMPTED: &str = "11111111-2222-4333-8444-555555555555";
+
+    #[cfg(unix)]
+    impl Opens {
+        const ALL: [(Opens, &'static str); 4] = [(Opens::Own, "claude"), (Opens::Child, "claude"), (Opens::Child, "qwen"), (Opens::Screen, "claude")];
+
+        fn ask(self, h: &Harness) {
+            let mut asks = json!({"session_id": PROMPTED, "notification_type": "permission_prompt", "message": "It needs your permission to use Bash"});
+            match self {
+                Opens::Own => h.hook("p", "Notification", &asks),
+                Opens::Child => {
+                    asks["agent_id"] = json!("sub-1");
+                    h.hook("p", "Notification", &asks);
+                }
+                Opens::Screen => assert!(h.update(|s| apply_look(s, "p", Seen::Asking("Do you want to proceed?".into()), now_ms()))),
+            }
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!((t.state.as_str(), t.attention.map(|a| a.kind)), ("waiting", Some("permission".into())), "{self:?}");
+        }
+
+        /// Answered, and nothing runs in the session any more; then the timer's tick
+        fn answer(self, h: &Harness) {
+            match self {
+                Opens::Own => {
+                    h.hook("p", "PostToolUse", &json!({"session_id": PROMPTED, "tool_name": "Bash"}));
+                    h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "The operator's turn"}));
+                }
+                Opens::Child => h.hook("p", "SubagentStop", &child_hook("SubagentStop", PROMPTED, Some("sub-1"))),
+                Opens::Screen => {
+                    h.update(|s| apply_look(s, "p", Seen::Answered { announced: false }, now_ms()));
+                }
+            }
+            h.pump("p");
+            h.nudge("p");
+        }
+    }
+
+    /// The service with one listed session, `p`, idle in a conversation of its own
+    #[cfg(unix)]
+    fn prompted_rig(profile: &str) -> (PathBuf, HeldRunner, Harness) {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.spawned.lock().unwrap().push(json!({"id": "p", "cwd": cwd, "meta": {"profile": profile}}));
+        h.update(|s| {
+            s.sessions.insert("p".into(), Tracked { profile: profile.into(), state: "idle".into(), hooked: true, precise: true, tools: true, cwd, agent_session: Some(PROMPTED.into()), launch_conversation: Some(PROMPTED.into()), launched: now_ms(), ..Tracked::default() })
+        });
+        (dir, runner, h)
+    }
+
+    /// Until a thread waits for the writer's lock, which the test holds: the
+    /// map, the test and that thread have it
+    #[cfg(unix)]
+    fn until_at_the_writer(writer: &Arc<Mutex<()>>) {
+        let by = Instant::now() + crate::memory::tests::HEARD;
+        while Arc::strong_count(writer) < 3 {
+            assert!(Instant::now() < by, "nothing waits for the writer's lock");
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    /// The one task of `p`: its state and whether a claim's time is on it
+    #[cfg(unix)]
+    fn only_task(h: &Harness) -> (String, bool) {
+        let store = lock(&h.store);
+        assert_eq!(store.tasks.len(), 1);
+        store.tasks.values().next().map(|t| (t.state.clone(), t.started != 0)).unwrap()
+    }
+
+    /// MCR-339 (D6): a task is claimed, and a prompt opens before its text is
+    /// typed. Nothing is typed into the prompt, the task is queued again with
+    /// the prompt's mark in place, and it goes in once after the answer
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_task_is_not_typed_into_a_prompt_that_opened_since() {
+        for (opens, profile) in Opens::ALL {
+            let what = format!("{opens:?}, {profile}");
+            let (dir, runner, h) = prompted_rig(profile);
+            let writer = h.writer("p");
+            std::thread::scope(|scope| {
+                let typing = lock(&writer);
+                let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap());
+                until_at_the_writer(&writer);
+                assert_eq!((only_task(&h), lock(&h.store).sessions["p"].state.clone()), (("working".into(), true), "working".into()), "{what}");
+                opens.ask(&h);
+                drop(typing);
+                given.join().unwrap();
+            });
+            assert_eq!(typed_lines(&h, "p"), Vec::<String>::new(), "{what}");
+            assert_eq!(only_task(&h), ("queued".into(), false), "{what}");
+            h.pump("p");
+            h.nudge("p");
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!((t.state.as_str(), t.attention.map(|a| a.kind), t.awaits.len()), ("waiting", Some("permission".into()), 0), "{what}");
+            assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 0, "{what}");
+            opens.answer(&h);
+            assert_eq!((typed_lines(&h, "p"), only_task(&h)), (vec!["Step one".into()], ("working".into(), true)), "{what}");
+            h.pump("p");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Done"}));
+            h.pump("p");
+            assert_eq!((typed_lines(&h, "p").len(), only_task(&h).0), (1, "completed".into()), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-339: the operator's own turn begins after the claim. Its end is
+    /// not the end of a task that was not typed yet, and a prompt refuses
+    /// that task still; a turn that goes on behind a subagent's prompt is
+    /// not taken for the claim's, so the task waits for its end
+    #[cfg(unix)]
+    #[test]
+    fn a_turn_of_the_operators_does_not_end_a_task_that_is_not_typed_yet() {
+        for child in [false, true] {
+            let (dir, runner, h) = prompted_rig("qwen");
+            let hook = |event: &str| h.hook("p", event, &json!({"session_id": PROMPTED, "last_assistant_message": "The operator's turn"}));
+            let writer = h.writer("p");
+            std::thread::scope(|scope| {
+                let typing = lock(&writer);
+                let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "p", "text": "Step one"})).unwrap());
+                until_at_the_writer(&writer);
+                hook("UserPromptSubmit");
+                if child {
+                    Opens::Child.ask(&h);
+                } else {
+                    hook("Stop");
+                    assert_eq!(only_task(&h).0, "working", "not completed: nothing of it is typed");
+                    Opens::Own.ask(&h);
+                }
+                drop(typing);
+                given.join().unwrap();
+            });
+            assert_eq!((typed_lines(&h, "p"), only_task(&h).0), (vec![], "queued".into()), "child: {child}");
+            if child {
+                Opens::Child.answer(&h);
+                assert_eq!((typed_lines(&h, "p"), lock(&h.store).sessions["p"].state.clone()), (vec![], "working".into()), "its turn goes on");
+                hook("Stop");
+            } else {
+                Opens::Own.answer(&h);
+            }
+            assert_eq!((typed_lines(&h, "p"), only_task(&h).0), (vec!["Step one".into()], "working".into()), "child: {child}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-339: an inbox notice as a task. Its message counts as not told,
+    /// and the session stays `waiting`, so no task goes into the prompt behind it
+    #[cfg(unix)]
+    #[test]
+    fn a_claimed_notice_is_not_typed_into_a_prompt_that_opened_since() {
+        for (opens, profile) in Opens::ALL {
+            let what = format!("{opens:?}, {profile}");
+            let (dir, runner, h) = prompted_rig(profile);
+            h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
+            let writer = h.writer("p");
+            std::thread::scope(|scope| {
+                let typing = lock(&writer);
+                let told = scope.spawn(|| h.nudge("p"));
+                until_at_the_writer(&writer);
+                opens.ask(&h);
+                drop(typing);
+                told.join().unwrap();
+            });
+            h.update(|s| s.add_task_for_test("p", "Step one"));
+            h.pump("p");
+            h.nudge("p");
+            let t = lock(&h.store).sessions["p"].clone();
+            assert_eq!((t.state.as_str(), t.attention.map(|a| a.kind)), ("waiting", Some("permission".into())), "{what}");
+            assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 0, "{what}");
+            assert!(lock(&h.store).messages.values().all(|m| !m.notified), "{what}");
+            opens.answer(&h);
+            assert_eq!(typed_lines(&h, "p"), ["Step one"], "{what}");
+            h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+            h.hook("p", "Stop", &json!({"session_id": PROMPTED}));
+            h.nudge("p");
+            let typed = typed_lines(&h, "p");
+            assert!(typed.len() == 2 && typed[1].starts_with("[Agent MCR] New message"), "{what}: {typed:?}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-339 (D6): `terminal_write` with and without `submit`, and
+    /// `session_interrupt`, decide where they write: a prompt that opened
+    /// while they waited for the session's writer lock refuses them, and
+    /// nothing reaches the terminal. Once it is answered they go in
+    #[cfg(unix)]
+    #[test]
+    fn input_and_interrupts_are_refused_at_a_prompt_that_opened_since() {
+        for (opens, profile) in Opens::ALL {
+            for (tool, args) in [
+                ("terminal_write", json!({"session": "p", "input": "1", "submit": true})),
+                ("terminal_write", json!({"session": "p", "input": "1"})),
+                ("session_interrupt", json!({"session": "p"})),
+            ] {
+                let what = format!("{opens:?}, {profile}, {tool} {args}");
+                let (dir, runner, h) = prompted_rig(profile);
+                // An interrupt asks the runner itself: both ways are heard, and answered at once
+                let (keys, go) = runner.hold("write");
+                drop(go);
+                let writer = h.writer("p");
+                let said = std::thread::scope(|scope| {
+                    let typing = lock(&writer);
+                    let asked = scope.spawn(|| h.tool(tool, &args));
+                    until_at_the_writer(&writer);
+                    opens.ask(&h);
+                    drop(typing);
+                    asked.join().unwrap()
+                });
+                assert!(said.as_ref().is_err_and(|why| why.contains("Only the human answers permission prompts")), "{what}: {said:?}");
+                assert!(keys.try_recv().is_err(), "{what}");
+                assert_eq!(lock(&h.typed).as_ref().unwrap().len(), 0, "{what}");
+                opens.answer(&h);
+                h.tool(tool, &args).unwrap();
+                match tool {
+                    "session_interrupt" => assert_eq!(keys.try_recv().unwrap()["id"], "p", "{what}"),
+                    _ => assert_eq!(typed_lines(&h, "p"), ["1"], "{what}"),
+                }
+                drop(h);
+                drop(runner);
+                let _ = std::fs::remove_dir_all(&dir);
+            }
+        }
+    }
+
+    /// MCR-339: the mark of an untracked agent's approval (Antigravity) has
+    /// no hook that ends it. Where its terminal shows the input box a notice
+    /// still goes in, as before; it does not where the approval is new since
+    /// the look, or the box is gone by the time of the write
+    #[cfg(unix)]
+    #[test]
+    fn an_untracked_agents_old_approval_mark_does_not_stop_its_notices() {
+        let (ready, menu) = ("> \n? for shortcuts  auto \u{b7} Gemini", "Run this command?\n  \u{2191}/\u{2193} Navigate \u{b7} enter Confirm");
+        for (old, since, goes_in) in [(true, None, true), (true, Some("menu"), false), (false, Some("approval"), false)] {
+            let what = format!("old mark: {old}, since: {since:?}");
+            let (dir, runner, h) = prompted_rig("antigravity");
+            let approval = || h.runner_event(&json!({"event": "notify", "id": "p", "title": "", "body": "Approve the command?"}));
+            let show = |screen: &str| lock(&h.shown).insert("p".into(), screen.into());
+            if old {
+                approval();
+            }
+            show(ready);
+            h.update(|s| s.post(Message { from: "lead".into(), to: "p".into(), text: "hello".into(), ..Message::default() }));
+            let writer = h.writer("p");
+            std::thread::scope(|scope| {
+                let typing = lock(&writer);
+                let told = scope.spawn(|| h.nudge("p"));
+                until_at_the_writer(&writer);
+                match since {
+                    Some("menu") => drop(show(menu)),
+                    Some(_) => approval(),
+                    None => {}
+                }
+                drop(typing);
+                told.join().unwrap();
+            });
+            assert_eq!(typed_lines(&h, "p").len(), usize::from(goes_in), "{what}");
+            assert!(lock(&h.store).messages.values().all(|m| m.notified == goes_in), "{what}");
+            assert_eq!(lock(&h.store).sessions["p"].attention.as_ref().map(|a| a.kind.as_str()), Some("permission"), "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// MCR-465: a prompt seen in the terminal after a start was kept, and
