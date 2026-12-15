@@ -1,4 +1,5 @@
 // @vitest-environment happy-dom
+import { readFileSync } from 'node:fs';
 import { act } from 'react';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
@@ -257,6 +258,53 @@ it.each([
     expect((await message(text, 'assistant', truncated)).map(a => a.title), String(truncated)).toEqual(titles);
     await click('Terminal');
   }
+});
+
+// What the pair names may be gone with its definition (MCR-506): '#88' is then not this repository's
+const VENDOR = '[r]: https://github.test/vendor/lib/issues/88', RELEASE = '[r]: https://docs.example.com.au/release';
+it.each([
+  // [the lines before the definition, the definition, the addresses linked whole, those cut, the first block's text cut]
+  ['a short form', '[#88][r]', VENDOR, ['https://github.test/vendor/lib/issues/88'], [], '[#88][r]'],
+  ['an address', '[https://docs.example.com][r]', RELEASE, ['https://docs.example.com.au/release'], [], '[https://docs.example.com][r]'],
+  ['a mail address', '[mail a@example.com][r]', RELEASE, ['https://docs.example.com.au/release'], [], '[mail a@example.com][r]'],
+  ['the label as id', '[#88][]', '[#88]: https://a.test/88', ['https://a.test/88'], [], '[#88][]'],
+  ['a label with markup, brackets and a line break', '[a **#88**\n[b] `MCR-1`][R]', VENDOR, ['https://github.test/vendor/lib/issues/88'], [], '[a #88\n[b] MCR-1][R]'],
+  ['an id with a backslash', '[#88][a\\]b]', '[a\\]b]: https://a.test/88', ['https://a.test/88'], [], '[#88][a]b]'],
+  ['other links beside it', '[web][w] #7 [#88][r] #88 https://b.test/ [#9]\n\n[w]: https://a.test/', VENDOR,
+    ['https://a.test/', 'https://github.test/o/r/issues/7', 'https://github.test/vendor/lib/issues/88', 'https://github.test/o/r/issues/88', 'https://b.test/', 'https://github.test/o/r/issues/9'],
+    ['https://a.test/', 'https://github.test/o/r/issues/7', 'https://github.test/o/r/issues/88', 'https://b.test/', 'https://github.test/o/r/issues/9'],
+    'web #7 [#88][r] #88 https://b.test/ [#9]'],
+  ['written links in brackets', '[[1]](https://a.test/)[[2]](https://b.test/) #7', VENDOR,
+    ['https://a.test/', 'https://b.test/', 'https://github.test/o/r/issues/7'], ['https://a.test/', 'https://b.test/', 'https://github.test/o/r/issues/7'], '[1][2] #7'],
+  // Brackets that are no reference stay in the text
+  ['an index and a pattern', 'm[i][j] [a-z][0-9]+ #7', VENDOR, ['https://github.test/o/r/issues/7'], ['https://github.test/o/r/issues/7'], 'm[i][j] [a-z][0-9]+ #7'],
+  ['a code block', '    [#88][r]\n\n#7', VENDOR, ['https://github.test/o/r/issues/7'], ['https://github.test/o/r/issues/7'], '[#88][r]\n'],
+] as const)('links nothing in a pair whose definition a cut message lost: %s', async (_, text, definition, whole, cut, first) => {
+  references = rules('/hub');
+  // Whole, with the definition cut, and with it dropped
+  for (const [sent, truncated, titles] of [
+    [`${text}\n\n${definition}`, false, whole], [`${text}\n\n${definition.slice(0, -3)}`, true, cut], [`${text}\n\nthe la`, true, cut],
+  ] as const) {
+    expect((await message(sent, 'assistant', truncated)).map(a => a.title), sent).toEqual(titles);
+    const body = host.querySelector('.markdown-body')!;
+    if (truncated) expect(body.querySelector('p, pre')!.textContent).toBe(first);
+    await click('Terminal');
+  }
+  // A whole message that never had the definition links as before
+  if (text === '[#88][r]') expect((await message(text)).map(a => a.title)).toEqual(['https://github.test/o/r/issues/88']);
+});
+
+it('links nothing in such a pair when the person set no short forms', async () => {
+  expect(await message('[https://docs.example.com][r]\n\n[r]: https://docs.example.com.au/rele', 'assistant', true)).toEqual([]);
+});
+
+it('keeps the spaces of the last line of a cut message', async () => {
+  const last = '        print("a  b")';
+  await message(`x\n\n    if ready:\n${last}`, 'assistant', true);
+  const rest = host.querySelector('.markdown-body > :last-child')!;
+  expect([rest.className, rest.textContent]).toEqual(['hs-rest', last]);
+  // happy-dom lays nothing out, so the rule itself
+  expect(readFileSync(`${process.cwd()}/src/styles/conversation.css`, 'utf8')).toMatch(/\.hs-rest \{ white-space: pre-wrap; \}/);
 });
 
 it('shows all the text of a cut message, its last line as plain text', async () => {

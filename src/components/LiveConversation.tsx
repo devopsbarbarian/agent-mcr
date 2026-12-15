@@ -27,11 +27,11 @@ function linkTo(address: string): HTMLElement | null {
 
 // The reader also links bare text that only looks like a host, such as README.md
 // or example.com/a, and its HTML does not tell that from a link someone wrote.
-// The tokens do: the same parser gives the same links in the same order. True: a
-// guess, whose text does not name the http address it got.
+// The tokens do: the same parser gives the same links in the same order. Null: a
+// link someone wrote. True: a guess, whose text does not name the http address it got.
 const parser = new MarkdownIt({ linkify: true });
 const guesses = (text: string) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
-  t.type !== 'link_open' ? [] : [t.markup === 'linkify' && /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
+  t.type !== 'link_open' ? [] : [t.markup !== 'linkify' ? null : /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
 
 // The last line of a message the service cut, as plain text: in the code block
 // still open there (a letter in its place would be in it), else a paragraph
@@ -39,14 +39,17 @@ function appendRest(content: DocumentFragment, kept: string, rest: string) {
   const open = parser.parse(kept + /^\s*/.exec(rest)![0] + 'x', {}).filter(t => t.nesting >= 0).pop()?.type === 'fence';
   const pre = open ? [...content.querySelectorAll('pre')].pop() : null;
   const end = pre ? pre.querySelector('code') ?? pre : document.createElement('p');
-  if (!pre) content.append(end);
+  if (!pre) {
+    end.className = 'hs-rest';
+    content.append(end);
+  }
   end.append(rest);
 }
 
 // A ticket key as the whole label of a link (MCR-505), whatever the setting names
 const TICKET = /^[A-Z][A-Z0-9_]{1,11}-[1-9][0-9]{0,6}$/;
 
-function messageLink(source: Element, guessed: boolean): HTMLElement | null {
+function messageLink(source: Element, guessed: boolean | null): HTMLElement | null {
   const link = guessed ? null : linkTo(source.getAttribute('href') ?? '');
   const label = source.textContent?.trim();
   if (!link || !label) return null;
@@ -58,7 +61,11 @@ function messageLink(source: Element, guessed: boolean): HTMLElement | null {
 // The short forms a terminal links (MCR-455), in text and inline code. A
 // block's text is matched whole, so a form cut by bold or code is not taken
 // for a shorter one: only a form inside one text node becomes a link.
-function linkReferences(content: DocumentFragment, references: ReferenceMatcher) {
+// `bare`, for a message the service cut: its links made of bare text. The cut may
+// have taken the definition of a `[label][id]` still in the text, so nothing in
+// one is a link. Brackets in a link someone wrote, `[[1]](address)`, make no pair.
+const PAIR = /\[(?:[^[\]]|\[[^[\]]*\])*\]\[[^[\]]*\]/g;
+function linkReferences(content: DocumentFragment, references: ReferenceMatcher | null, bare: Set<Element> | null) {
   const blocks = new Map<Element | null, Text[]>();
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -70,14 +77,19 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
   }
   for (const nodes of blocks.values()) {
     const text = nodes.map(node => node.data).join('');
-    const found = references(text);
-    if (!found.length) continue;
+    const found = references?.(text) ?? [];
+    const pairs = bare ? [...nodes.map(node => {
+      const link = node.parentElement?.closest('a');
+      return link && !bare.has(link) ? ' '.repeat(node.length) : node.data;
+    }).join('').matchAll(PAIR)] : [];
+    if (!found.length && !pairs.length) continue;
+    const paired = (start: number, end: number) => pairs.some(p => p.index <= start && end <= p.index + p[0].length);
     // Both lists are in the order of the text
     const taken = webLinks(text);
     let next = 0;
     const free = found.filter(r => {
       while (next < taken.length && taken[next].end <= r.start) next++;
-      return next === taken.length || taken[next].start >= r.end;
+      return (next === taken.length || taken[next].start >= r.end) && !paired(r.start, r.end);
     });
     // From the last, so that the offsets before it hold
     let start = text.length;
@@ -85,6 +97,7 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
       const end = start;
       start -= node.length;
       const linked = node.parentElement?.closest('a');
+      if (linked && bare?.has(linked) && paired(start, end)) linked.replaceWith(node);
       while (free.length && free[free.length - 1].start >= start) {
         const r = free.pop()!;
         if (linked || r.end > end) continue;
@@ -159,9 +172,11 @@ const Message = memo(function Message({ text, truncated, references }: { text: s
     content.querySelectorAll('button, input').forEach(el => el.remove());
     const links = [...content.querySelectorAll('a')];
     const guessed = links.length ? guesses(kept) : [];
+    const bare = new Set<Element>();
     const refused = links.filter((el, i) => {
       const link = messageLink(el, guessed[i]);
       if (link) el.replaceWith(link);
+      if (link && guessed[i] === false) bare.add(link);
       return !link;
     });
     content.querySelectorAll('[data-mermaid]').forEach(el => {
@@ -170,7 +185,7 @@ const Message = memo(function Message({ text, truncated, references }: { text: s
       el.replaceWith(pre);
     });
     content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
-    if (references) linkReferences(content, references);
+    if (references || truncated) linkReferences(content, references, truncated ? bare : null);
     refused.forEach(el => el.replaceWith(...el.childNodes));
     if (kept.length < text.length) appendRest(content, kept, text.slice(kept.length));
     return template.innerHTML;
