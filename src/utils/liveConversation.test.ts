@@ -102,15 +102,61 @@ it.each<[string, LiveEvent[], string[], (number | null)[][]]>([
     ['exec_command requested · exec_command · Result'], [[1, null], [2, 3], [4, null]]],
   ['two turns', [call(1), call(2, {}, { turnId: 'u' }), failure(3, 'denied', { turnId: '' }), failure(4, 'denied', { turnId: '' })],
     ['1 command requested', '1 command failed · Result'], [[1, null], [2, 3], [4, null]]],
+  ['two turns, the first result without one', [call(1, { text: '{"cmd":"ls"}' }), call(2, { text: '{"cmd":"pwd"}' }, { turnId: 'u' }), failure(3, 'denied', { turnId: '' }), failure(4, 'denied', { turnId: 'u' })],
+    ['1 command requested', '1 command failed · Result'], [[1, null], [2, 3], [4, null]]],
+  ['two commands around a user message', [call(1, { text: '{"cmd":"ls"}' }), message(2, 'user'), call(3, { text: '{"cmd":"pwd"}' }), failure(4), failure(5)],
+    ['1 command requested', '1 command failed · Result'], [[1, null], [3, 4], [5, null]]],
 ])('hides no repeated failure of one ID for %s', (_, events, labels, pairs) => {
   const view = shown(events);
   expect(view.pairs).toEqual(pairs);
   expect(view.labels).toEqual(labels);
 });
 
-it('joins a repeated result while the other calls with its ID cannot own it', () => {
-  // In another turn, or made after it.
+// One ID, every transcript of up to five events: calls of two commands and a
+// failure, each in turn t, in turn u or without a turn, and user messages. The
+// later part of each is in the list too, as a page without its earlier one.
+it('hides no result of an ID with two different calls in any short transcript', () => {
+  const turns = ['t', 'u', ''];
+  const alphabet = [
+    ...['ls', 'pwd'].flatMap(text => turns.map(turnId => (seq: number) => call(seq, { text }, { turnId }))),
+    ...turns.map(turnId => (seq: number) => failure(seq, 'denied', { turnId })),
+    (seq: number) => message(seq, 'user'),
+  ];
+  const wrong: string[] = [];
+  let different = 0, single = 0;
+  const check = (events: LiveEvent[]) => {
+    const results = events.filter(e => e.kind === 'result');
+    const calls = events.filter(e => e.kind === 'tool');
+    const asked = (e: LiveEvent) => events.filter(o => o.kind === 'user' && o.seq < e.seq).length;
+    const pairs = timeline(events).flatMap(row => 'calls' in row ? row.calls.map(c => [c.event.seq, c.result?.seq ?? null]) : []);
+    const visible = pairs.flat().filter(seq => results.some(r => r.seq === seq));
+    const tell = () => wrong.push(events.map(e => e.kind === 'user' ? 'user' : `${e.text}/${e.fact!.turnId}`).join(', ') + ' shows ' + JSON.stringify(pairs));
+    if (new Set(calls.map(e => [e.text, e.fact!.turnId, asked(e)].join())).size > 1) {
+      different++;
+      if (visible.length !== results.length) tell();
+    } else if (events[0]?.kind === 'tool' && !events.some(e => e.kind === 'user')) {
+      // All records are of one call: it shows once, with one of the repeated results
+      single++;
+      const turn = calls[0].fact!.turnId;
+      const others = results.filter(r => turn && r.fact!.turnId && r.fact!.turnId !== turn).length;
+      const own = results.length > others ? 1 : 0;
+      if (pairs.length !== 1 + others || visible.length !== own + others) tell();
+    }
+  };
+  const grow = (events: LiveEvent[]) => {
+    check(events);
+    if (events.length < 5) for (const make of alphabet) grow([...events, make(events.length + 1)]);
+  };
+  grow([]);
+  expect(wrong.slice(0, 5)).toEqual([]);
+  expect([different, single].every(n => n > 1000)).toBe(true);
+}, 30_000);
+
+it('joins a repeated result only while every call with its ID is the same one', () => {
+  expect(shown([call(1), failure(2), failure(3)]).pairs).toEqual([[1, 2]]);
+  // Each other call might own it: in another turn, made after it, or asked for anew.
   expect(shown([call(1), call(2, {}, { turnId: 'u' }), failure(3, 'denied', { turnId: 'u' }), failure(4, 'denied', { turnId: 'u' })]).pairs)
-    .toEqual([[1, null], [2, 3]]);
-  expect(shown([call(1), failure(2), failure(3), call(4, { text: '{"cmd":"pwd"}' })]).pairs).toEqual([[1, 2], [4, null]]);
+    .toEqual([[1, null], [2, 3], [4, null]]);
+  expect(shown([call(1), failure(2), failure(3), call(4, { text: '{"cmd":"pwd"}' })]).pairs).toEqual([[1, 2], [3, null], [4, null]]);
+  expect(shown([call(1), message(2, 'user'), call(3), failure(4), failure(5)]).pairs).toEqual([[1, null], [3, 4], [5, null]]);
 });

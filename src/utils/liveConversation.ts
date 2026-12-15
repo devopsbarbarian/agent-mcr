@@ -71,28 +71,39 @@ function repeats(first: LiveEvent, next: LiveEvent) {
 // Claude puts a message id on the call but can leave the result's turn empty.
 export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
   const rows: (LiveEvent | Activity)[] = [];
-  const recorded: Call[][] = [];
-  // Records of one call since the last user message, and by ID all such
-  // calls, the latest last.
+  // First which calls there are: records with one identity and no user message
+  // between them are one call. By ID, all its calls in the loaded events.
+  const records = new Map<LiveEvent, Call[]>();
+  const known = new Map<string, Set<Call[]>>();
   const same = new Map<string, Call[]>();
-  const pending = new Map<string, Call[][]>();
+  for (const event of events) {
+    if (event.kind === 'user') same.clear();
+    const id = event.fact?.callId;
+    if (event.kind !== 'tool' || !id) continue;
+    const key = identity(event);
+    const call = same.get(key) ?? [];
+    same.set(key, call);
+    records.set(event, call);
+    known.set(id, (known.get(id) ?? new Set()).add(call));
+  }
+  // By ID, the latest call since the last user message.
+  const pending = new Map<string, Call[]>();
   let group: Activity | undefined;
   for (const event of events) {
     if (event.kind !== 'tool' && event.kind !== 'result') {
       rows.push(event);
       group = undefined;
-      if (event.kind === 'user') { same.clear(); pending.clear(); }
+      if (event.kind === 'user') pending.clear();
       continue;
     }
     const turn = event.fact?.turnId || '';
     const id = event.fact?.callId;
-    const sharing = (id && pending.get(id)) || [];
-    const owners = sharing.filter(([c]) => !turn || !c.event.fact?.turnId || turn === c.event.fact.turnId);
-    const calls = sharing[sharing.length - 1];
-    if (event.kind === 'result' && calls && owners.includes(calls)) {
-      // With two different calls that can own it, a repeated result can be
-      // the other one's outcome: it stays visible.
-      const copy = owners.length === 1 && calls.find(c => c.result && repeats(c.result, event));
+    const calls = id && pending.get(id);
+    const owner = calls && calls[0].event.fact?.turnId;
+    if (event.kind === 'result' && calls && (!turn || !owner || turn === owner)) {
+      // With any other call under this ID, a repeated result can be that
+      // one's outcome: it stays visible.
+      const copy = known.get(id)!.size === 1 && calls.find(c => c.result && repeats(c.result, event));
       const open = calls.find(c => !c.result);
       if (copy) copy.copies.push(event.seq);
       else if (open) open.result = event;
@@ -105,18 +116,16 @@ export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
     if (turn) group.turn = turn;
     const entry: Call = { event, copies: [] };
     group.calls.push(entry);
-    if (event.kind === 'tool' && id) {
-      const key = identity(event);
-      const records = same.get(key) ?? [];
-      if (!records.length) { same.set(key, records); recorded.push(records); }
-      records.push(entry);
-      pending.set(id, [...sharing.filter(c => c !== records), records]);
+    const call = records.get(event);
+    if (id && call) {
+      call.push(entry);
+      pending.set(id, call);
     }
   }
   // Two different results prove two calls. A further record without a result
   // of its own is a copy of the first one.
   const copies = new Set<Call>();
-  for (const [first, ...rest] of recorded) {
+  for (const [first, ...rest] of new Set(records.values())) {
     for (const entry of rest) {
       if (entry.result) continue;
       first.copies.push(entry.event.seq);
