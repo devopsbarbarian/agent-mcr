@@ -368,6 +368,11 @@ describe('heldNote', () => {
     expect(heldNote(session(true, { unread: 1, exit: { code: 0, signal: null, at: 1 } }))).toBe('');
     expect(heldNote(hosted({ unread: 1 }))).toBe('');
   });
+  it("says that the harness's own text was not sent, at the prompt too and with nothing waiting (MCR-339)", () => {
+    const unsent = (over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile: 'shell', state: 'waiting', draft: true, unsent: { what: 'task', at: 1 } } as Hosted['harness'], ...over });
+    expect(heldNote(unsent())).toBe('held: text was typed here but not sent, a permission prompt opened; look at the input box');
+    expect(heldNote(unsent({ exit: { code: 0, signal: null, at: 1 } }))).toBe('');
+  });
 });
 
 describe('pointerSpans (MCR-106)', () => {

@@ -178,6 +178,8 @@ export interface Tracked {
   role?: string;
   /** The person has an unsent line in its input box: notices and tasks wait (MCR-85) */
   draft?: boolean;
+  /** That line is the harness's own text, typed but not sent because a permission prompt opened (MCR-339) */
+  unsent?: { what: string; at: number };
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
   /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
@@ -1561,8 +1563,10 @@ export function shortPath(path: string): string {
 }
 
 /** Why a session's messages or tasks are not typed into it yet: the person has
- * a line there that is not sent, and the harness keeps out of it (MCR-85). */
+ * a line there that is not sent, and the harness keeps out of it (MCR-85).
+ * The harness's own unsent text (MCR-339) is said whether something waits or not. */
 export function heldNote(h: Hosted): string {
+  if (h.harness?.unsent && !h.exit) return 'held: text was typed here but not sent, a permission prompt opened; look at the input box';
   return h.harness?.draft && !h.exit && (h.unread || h.openTasks) ? 'held: you have an unsent line here' : '';
 }
 
