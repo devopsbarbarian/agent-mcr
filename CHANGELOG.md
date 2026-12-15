@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- In the Conversation view, web and mail links in messages open in the browser or mail app, on a click or with Enter. Hover a link to see its real address. Any other link stays plain text, and so does a bare name such as `README.md` or `example.com` (MCR-506).
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 

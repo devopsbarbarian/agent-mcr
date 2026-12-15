@@ -4,11 +4,14 @@ import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { Hosted, Tracked } from '../utils/harness';
+import { openExternal } from '../utils/tauri';
 import { timeline, type LiveEvent, type Page } from '../utils/liveConversation';
 import { LiveSession, type ReadingPlaces } from './LiveConversation';
 
 vi.mock('@tauri-apps/api/core', async original => ({ ...await original<object>(), invoke: vi.fn() }));
+vi.mock('../utils/tauri', async original => ({ ...await original<object>(), openExternal: vi.fn() }));
 const read = vi.mocked(invoke);
+const open = vi.mocked(openExternal);
 const identity = { provider: 'claude' as const, id: 'a', sessionId: 'live' };
 const event = (seq: number, kind: LiveEvent['kind'] = 'assistant', text = 'Answer ' + seq): LiveEvent =>
   ({ seq, at: '', kind, text, tool: null, truncated: false, fact: null });
@@ -24,6 +27,7 @@ beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
   vi.useFakeTimers();
   read.mockReset();
+  open.mockReset().mockResolvedValue(undefined);
   focus.mockClear();
   host = document.createElement('div');
   document.body.appendChild(host);
@@ -68,15 +72,111 @@ it('pairs parallel results across pages, keeps orphan and standalone errors visi
   expect(timeline([call(1, 'a'), call(2, 'b', 'two')])).toHaveLength(2);
 });
 
-it('renders reader Markdown without navigation, active HTML or image loads and labels clipped previews', async () => {
+it('renders reader Markdown without document navigation, active HTML or image loads and labels clipped previews', async () => {
   read.mockResolvedValue(page([{ ...event(1, 'user', '**hello** <script>x()</script> ![x](//example.test/x) [link](file:///a)'), truncated: true },
     event(2, 'assistant', '# Hi\n\n![y](https://example.test/) [web](https://example.test/)\n\n```mermaid\n<img src=x>\n```')]));
   show();
   await click('Conversation');
   expect(host.querySelector('.markdown-body strong')?.textContent).toBe('hello');
   expect(host.querySelector('h1')?.textContent).toBe('Hi');
-  expect(host.querySelector('img, script, a, [data-src], [data-mermaid]')).toBeNull();
+  expect(host.querySelector('img, script, [href], [data-src], [data-mermaid]')).toBeNull();
+  expect([...host.querySelectorAll('a')].map(a => a.textContent)).toEqual(['web']);
   expect(host.textContent).toContain('Preview truncated');
+});
+
+async function message(text: string, kind: LiveEvent['kind'] = 'assistant') {
+  read.mockResolvedValue(page([event(1, kind, text)]));
+  show();
+  await click('Conversation');
+  return [...host.querySelectorAll<HTMLElement>('.markdown-body a')];
+}
+/** Dispatches the event; true when its default action was prevented */
+const fire = (el: Element, e: Event) => { act(() => { el.dispatchEvent(e); }); return e.defaultPrevented; };
+const press = (key: string, init: KeyboardEventInit = {}) => new KeyboardEvent('keydown', { key, bubbles: true, cancelable: true, ...init });
+const mouse = (type: string, init: MouseEventInit = {}) => new MouseEvent(type, { bubbles: true, cancelable: true, ...init });
+
+it.each([
+  ['[web](http://example.test/a?b=1&c=2#d)', 'http://example.test/a?b=1&c=2#d'],
+  ['[**web**](https://example.test/a)', 'https://example.test/a'],
+  ['see https://example.test/bare.', 'https://example.test/bare'],
+  ['[mail](mailto:a@example.test?subject=hi)', 'mailto:a@example.test?subject=hi'],
+  ['[upper](HTTPS://Example.TEST/A)', 'https://example.test/A'],
+  ['[padded](<&#32;https://example.test/>)', 'https://example.test/'],
+  ['[label](https://known.test@other.test/)', 'https://known.test@other.test/'],
+])('opens the address of %s once, on a click or Enter', async (text, address) => {
+  for (const kind of ['user', 'assistant'] as const) {
+    const [link, ...more] = await message(text, kind);
+    expect(more).toEqual([]);
+    expect(link.title).toBe(address);
+    expect(link.tabIndex).toBe(0);
+    for (const e of [mouse('click'), mouse('click', { metaKey: true }), mouse('click', { ctrlKey: true }), mouse('click', { shiftKey: true }), press('Enter')]) {
+      open.mockClear();
+      expect(fire(link.firstElementChild ?? link, e)).toBe(true);
+      expect(open.mock.calls).toEqual([[address]]);
+    }
+    open.mockClear();
+    fire(link, press('Enter', { repeat: true }));
+    fire(link, press('a'));
+    fire(link, mouse('auxclick', { button: 1 }));
+    fire(link, mouse('contextmenu', { button: 2 }));
+    fire(link.closest('p')!, mouse('click'));
+    expect(open).not.toHaveBeenCalled();
+    await click('Terminal');
+  }
+});
+
+it.each([
+  ['file', '[label](file:///etc/hosts)'],
+  ['relative', '[label](docs/a.md)'],
+  ['absolute path', '[label](/etc/hosts)'],
+  ['protocol-relative', '[label](//example.test/)'],
+  ['bare protocol-relative', '//example.com/label'],
+  ['fragment', '[label](#part)'],
+  ['javascript', '[label](javascript:alert(1))'],
+  ['data', '[label](data:text/html,x)'],
+  ['data image', '[label](data:image/png;base64,AAAA)'],
+  ['mixed-case javascript', '[label](JaVaScRiPt:alert(1))'],
+  ['mixed-case file', '[label](FiLe:///etc/hosts)'],
+  ['padded javascript', '[label](<  javascript:alert(1)>)'],
+  ['padded file', '[label](<&#32;file:///etc/hosts>)'],
+  ['another scheme', '[label](vscode://file/a)'],
+  ['tel', '[label](tel:123)'],
+  ['not an address', '[label](https://)'],
+  ['a file name the reader takes for a host', 'label README.md and main.rs'],
+  ['an empty label', 'label [](https://example.test/)'],
+])('keeps a link as plain text: %s', async (_, text) => {
+  expect(await message(text)).toEqual([]);
+  const body = host.querySelector('.markdown-body')!;
+  expect(body.textContent).toContain('label');
+  expect(body.querySelector('[href], [role], [tabindex], [title]')).toBeNull();
+  fire(body.querySelector('p')!, mouse('click'));
+  fire(body.querySelector('p')!, press('Enter'));
+  expect(open).not.toHaveBeenCalled();
+});
+
+it('shows the real address, not the label or the title of the Markdown, and leaves the web view nothing to navigate to', async () => {
+  const [link, pictured] = await message('[https://known.test](https://other.test/x "https://known.test")\n\n[![shot](https://example.test/i.png "t")](https://example.test/page)');
+  expect(link.textContent).toBe('https://known.test');
+  expect(pictured.textContent).toBe('shot');
+  for (const [el, title] of [[link, 'https://other.test/x'], [pictured, 'https://example.test/page']] as const) {
+    expect(Object.fromEntries([...el.attributes].map(a => [a.name, a.value]))).toEqual({ role: 'link', tabindex: '0', title });
+  }
+  expect(host.querySelector('img, .remote-image, [href], [target], [data-src]')).toBeNull();
+  fire(pictured, mouse('click'));
+  expect(open.mock.calls).toEqual([['https://example.test/page']]);
+});
+
+it('only selects when a click ends a selection, and drops a failed open', async () => {
+  const [link] = await message('[web](https://example.test/) and text');
+  const selection = document.getSelection()!;
+  selection.selectAllChildren(link);
+  fire(link, mouse('click'));
+  expect(open).not.toHaveBeenCalled();
+  selection.removeAllRanges();
+  open.mockRejectedValueOnce(new Error('no browser'));
+  await act(async () => { link.click(); });
+  expect(open).toHaveBeenCalledOnce();
+  expect(host.querySelector('.markdown-body')?.textContent).toContain('web and text');
 });
 
 it('discards late A replies across A → B → A, revocation and foreign identity under a permission notice', async () => {

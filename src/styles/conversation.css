@@ -35,6 +35,7 @@
 .hs-conversation { background: var(--canvas); overflow: hidden; }
 .hs-conversation .hs-handoff { color: var(--warn); border-bottom: 1px solid var(--line); }
 .hs-handoff span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hs-feed [role=link] { cursor: pointer; }
 .hs-feed-scroll { overflow: auto; overflow-anchor: none; flex: 1; padding: 12px; user-select: text; overflow-wrap: anywhere; }
 .hs-feed article { max-width: 76ch; margin: auto; padding: 10px 0; font-size: var(--fs-14); }
 .hs-feed article.user { padding: 10px; background: var(--surface-1); border-radius: 8px; }

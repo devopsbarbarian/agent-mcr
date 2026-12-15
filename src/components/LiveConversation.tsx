@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
 import { parseMarkdown } from '@lambda-house/reader';
 import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
 import type { Hosted } from '../utils/harness';
@@ -6,9 +6,38 @@ import { conversationOf, failed, readPage, summary, timeline, type Conversation,
 import '../styles/conversation.css';
 import { ActivityDetail, ActivityHint } from './ActivityDetail';
 import { literal } from '../utils/activity';
+import { openExternal } from '../utils/tauri';
+
+const parsed = (address: string) => { try { return new URL(address); } catch { return null; } };
+
+// A web or mail link, rebuilt with no `href` (MCR-506): with none, the web view
+// has nothing to navigate to, preview, resolve or drag, whatever the gesture.
+// Its title is the address it opens, as the parser reads it. Null: plain text.
+function messageLink(source: Element): HTMLElement | null {
+  const url = parsed(source.getAttribute('href') ?? '');
+  const label = source.textContent ?? '';
+  if (!url || !['http:', 'https:', 'mailto:'].includes(url.protocol) || !label.trim()) return null;
+  // The reader also links text that only looks like a host, such as README.md
+  if (url.href === parsed(`http://${label}`)?.href) return null;
+  const link = document.createElement('a');
+  link.setAttribute('role', 'link');
+  link.tabIndex = 0;
+  link.title = url.href;
+  link.append(...source.childNodes);
+  return link;
+}
+
+// A failed open is dropped, as in WorkPane: the title still has the address.
+function follow(e: SyntheticEvent) {
+  const link = (e.target as Element).closest('a');
+  if (!link) return;
+  e.preventDefault();
+  void openExternal(link.title).catch(() => {});
+}
 
 // Render the reader's HTML-disabled Markdown in an inert template. No document
-// navigation, remote or local assets, diagram scripts or reader controls.
+// navigation, remote or local assets, diagram scripts or reader controls. Web
+// and mail links open outside the app.
 const Message = memo(function Message({ text }: { text: string }) {
   const html = useMemo(() => {
     const template = document.createElement('template');
@@ -16,7 +45,10 @@ const Message = memo(function Message({ text }: { text: string }) {
     const content = template.content;
     content.querySelectorAll('img, .remote-image').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
     content.querySelectorAll('button, input').forEach(el => el.remove());
-    content.querySelectorAll('a').forEach(el => el.replaceWith(...el.childNodes));
+    content.querySelectorAll('a').forEach(el => {
+      const link = messageLink(el);
+      el.replaceWith(...(link ? [link] : el.childNodes));
+    });
     content.querySelectorAll('[data-mermaid]').forEach(el => {
       const pre = document.createElement('pre');
       pre.textContent = el.getAttribute('data-mermaid');
@@ -25,7 +57,10 @@ const Message = memo(function Message({ text }: { text: string }) {
     content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
     return template.innerHTML;
   }, [text]);
-  return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}/>;
+  // A click that ends a selection only selects
+  return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}
+    onClick={e => { if (document.getSelection()?.isCollapsed !== false) follow(e); }}
+    onKeyDown={e => { if (e.key === 'Enter' && !e.repeat) follow(e); }}/>;
 });
 
 function Preview({ event }: { event: LiveEvent }) {
