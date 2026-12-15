@@ -4976,6 +4976,10 @@ type OnScreen = Box<dyn FnOnce(&Harness) + Send>;
 #[cfg(test)]
 type FolderProbe = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
+/// What a test lets happen before a launch's folder is resolved (`Harness::resolve`)
+#[cfg(test)]
+type ResolveProbe = Arc<dyn Fn(&Harness, &Path) + Send + Sync>;
+
 /// What a test lets happen at a step of `bind`
 #[cfg(test)]
 type BindStep = Arc<dyn Fn(&Harness, &str) + Send + Sync>;
@@ -5042,6 +5046,10 @@ pub struct Harness {
     /// a test's share that went away (review round 10, P2-1)
     #[cfg(test)]
     folder_probe: Mutex<Option<FolderProbe>>,
+    /// Run before the disk resolves a launch's folder: a test's share that
+    /// went away, or a folder changed in that moment (MCR-447)
+    #[cfg(test)]
+    resolve_probe: Mutex<Option<ResolveProbe>>,
     #[cfg(test)]
     launch_home: Option<PathBuf>,
     /// The Codex socket check for tests, in place of running Codex: None
@@ -5425,7 +5433,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -5879,6 +5887,14 @@ impl Harness {
     /// caller that needs only the runner's fields takes `runner_sessions`.
     #[track_caller]
     fn sessions(&self) -> Result<Vec<Value>, String> {
+        self.session_rows(true)
+    }
+
+    /// `sessions`. Without `folders` no disk is asked whether an ended
+    /// session's folder is still there, and no row has `cwdGone`: for a
+    /// launch, which holds the launches' lock and reads no such mark (MCR-447)
+    #[track_caller]
+    fn session_rows(&self, folders: bool) -> Result<Vec<Value>, String> {
         let _timer = self.perf.session_build(std::panic::Location::caller().line());
         let infos = self.runner_sessions()?;
         let ids: BTreeSet<&str> = infos.iter().filter_map(|i| i["id"].as_str()).collect();
@@ -5889,7 +5905,7 @@ impl Harness {
         // make the question hang, and nothing else may wait for it
         let gone: BTreeSet<String> = infos
             .iter()
-            .filter(|i| !i["exit"].is_null())
+            .filter(|i| folders && !i["exit"].is_null())
             .filter_map(|i| i["cwd"].as_str())
             .filter(|cwd| !self.folder_there(cwd))
             .map(str::to_owned)
@@ -6004,7 +6020,7 @@ impl Harness {
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default())?),
+                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), None, true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default())?),
             }
         };
         match started {
@@ -6158,7 +6174,7 @@ impl Harness {
     fn restart_launch(&self, plan: Resume) -> Result<Value, String> {
         let Resume { id, req, supervisor, launch, resumed, moved_agent } = plan;
         let id = id.as_str();
-        let started = self.launch_as(&req, supervisor, launch, Some(id), None, Origin::Agent, &crate::refs::Declared::default());
+        let started = self.launch_as(&req, None, supervisor, launch, Some(id), None, Origin::Agent, &crate::refs::Declared::default());
         let new = match started {
             Ok(new) => new,
             Err(e) => {
@@ -6406,18 +6422,57 @@ impl Harness {
     /// the sign-in it came in under by its caller, never read from `req` here
     fn create_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
+        // The disk is asked about the request's folders before the launches'
+        // lock is taken: one on a share that went away keeps this launch
+        // waiting, and no other (MCR-447)
+        // A launch with a worktree reads no `cwd`
+        let dir = match req["cwd"].as_str().filter(|s| !s.is_empty() && req["worktree"].is_null()) {
+            Some(cwd) => Some(self.launch_dir(&self.launch_home()?, cwd)?),
+            None => None,
+        };
+        if let Some(repo) = req["worktree"]["repo"].as_str() {
+            // Whatever the answer, `worktrees::create` decides on its own
+            let _ = self.resolve(Path::new(repo));
+        }
         let _lifecycle = lock(&self.worktree_lifecycle);
-        self.launch_as(req, supervisor, pinned, None, None, origin, declared)
+        // A restart of the runner may have begun while this waited for the lock
+        self.not_while_runner_restarts()?;
+        self.launch_as(req, dir.as_deref(), supervisor, pinned, None, None, origin, declared)
+    }
+
+    /// `path` with every link resolved, from the disk
+    fn resolve(&self, path: &Path) -> std::io::Result<PathBuf> {
+        #[cfg(test)]
+        {
+            let probe = lock(&self.resolve_probe).clone();
+            if let Some(probe) = probe {
+                probe(self, path);
+            }
+        }
+        dunce::canonicalize(path)
+    }
+
+    /// The folder a launch's `cwd` names, `~` as `home`
+    fn launch_dir(&self, home: &Path, cwd: &str) -> Result<PathBuf, String> {
+        let path = Path::new(cwd);
+        let expanded = path.strip_prefix("~").map_or_else(|_| path.to_path_buf(), |tail| home.join(tail));
+        let dir = self.resolve(&expanded).map_err(|e| format!("{cwd}: {e}"))?;
+        if !dir.is_dir() {
+            return Err(format!("Not a folder: {cwd}"));
+        }
+        Ok(dir)
     }
 
     // Each argument is settled by a caller and never read from `req` (the
-    // profile, the restart, the delivery chain, the origin, the refs)
+    // profile, the restart, the delivery chain, the origin, the refs).
+    // `checked`: what `req`'s `cwd` resolved to before the launches' lock was
+    // taken; a launch that finds another folder there is refused (MCR-447)
     #[allow(clippy::too_many_arguments)]
-    fn launch_as(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
+    fn launch_as(&self, req: &Value, checked: Option<&Path>, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared) -> Result<Value, String> {
         // A launch that fails after its worktree's branch was made says so:
         // the checkout is undone, the branch stays (MCR-233 review, P3)
         let mut branch_made = None;
-        self.launch_with(req, supervisor, pinned, replacing, below, origin, declared, &mut branch_made).map_err(|reason| match branch_made {
+        self.launch_with(req, checked, supervisor, pinned, replacing, below, origin, declared, &mut branch_made).map_err(|reason| match branch_made {
             Some(note) => format!("{reason}{note}"),
             None => reason,
         })
@@ -6427,7 +6482,7 @@ impl Harness {
     /// branch `worktrees::create` made for this launch, set once the checkout
     /// is made and cleared when the session has it
     #[allow(clippy::too_many_arguments)]
-    fn launch_with(&self, req: &Value, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared, branch_made: &mut Option<String>) -> Result<Value, String> {
+    fn launch_with(&self, req: &Value, checked: Option<&Path>, supervisor: bool, pinned: Option<crate::profiles::Launchable>, replacing: Option<&str>, below: Option<bool>, origin: Origin, declared: &crate::refs::Declared, branch_made: &mut Option<String>) -> Result<Value, String> {
         let home = self.launch_home()?;
         // A fork (MCR-125 S1): a copy of a hosted session's conversation, which that
         // session goes on with as it was. The operator's only; the conversation is the
@@ -6514,16 +6569,14 @@ impl Harness {
             let cwd = req["cwd"].as_str().filter(|s| !s.is_empty())
                 .or_else(|| found.as_ref().map(|r| r.cwd.as_str()))
                 .ok_or("A working folder is required")?;
-            let path = Path::new(cwd);
-            let expanded = path.strip_prefix("~").map_or_else(|_| path.to_path_buf(), |tail| home.join(tail));
-            let dir = dunce::canonicalize(expanded).map_err(|e| format!("{cwd}: {e}"))?;
-            if !dir.is_dir() {
-                return Err(format!("Not a folder: {cwd}"));
+            let dir = self.launch_dir(&home, cwd)?;
+            if checked.is_some_and(|checked| checked != dir) {
+                return Err(format!("Refused: {cwd} became another folder while the launch waited; try again"));
             }
             Ok(dir)
         };
         let original_dir = worktree.is_none().then(existing_dir).transpose()?;
-        let sessions = self.sessions()?;
+        let sessions = self.session_rows(false)?;
         let live = sessions.iter().filter(|s| s["exit"].is_null());
         let mut other_live = live.clone().filter(|s| replacing.is_none_or(|id| s["id"] != id));
         if other_live.clone().count() >= MAX_LIVE {
@@ -7049,7 +7102,7 @@ impl Harness {
         }
         #[cfg(test)]
         self.pause("registered");
-        let mut created = self.session(&id)?;
+        let mut created = self.session_rows(false)?.into_iter().find(|s| s["id"] == id).ok_or_else(|| format!("No session {id}"))?;
         created["task"] = json!(first_task);
         Ok(created)
     }
@@ -8283,19 +8336,86 @@ impl Harness {
         }
     }
 
+    /// The folder of the session `me` as the store has it, or the runner for a
+    /// session without a record. Read only: no reconciling, which would drop
+    /// the record of a launch going on beside it, and no runner started while
+    /// the operator restarts it (MCR-447)
+    fn folder_of(&self, me: &str) -> Result<String, String> {
+        let known = lock(&self.store).sessions.get(me).map(|t| t.cwd.clone()).filter(|cwd| !cwd.is_empty());
+        if let Some(cwd) = known {
+            return Ok(cwd);
+        }
+        let deadline = Instant::now() + BIND_LIST_WAIT;
+        let sessions = self.runner_list_on(self.bind_connect(deadline)?, deadline)?;
+        let mine = sessions.iter().find(|s| s["id"] == me).ok_or_else(|| format!("No session {me}"))?;
+        Ok(mine["cwd"].as_str().unwrap_or("").to_string())
+    }
+
+    /// In its creator's own folder `home` or below: starting an agent anywhere
+    /// else is the operator's action in the app. Compares paths only
+    fn executor_folder(dir: &Path, home: &str) -> Result<(), String> {
+        if home.is_empty() || !dir.starts_with(home) {
+            return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
+        }
+        // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
+        if dir != Path::new(home) && crate::agent::guarded(dir, dirs::home_dir().as_deref()) {
+            return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
+        }
+        Ok(())
+    }
+
     /// `executor_create` for `me`. Whether it works below a delivering lead
     /// is asked once: the ceiling's denies, the ceiling's mark and the line
     /// all follow that one answer (MCR-407 review round 8, P2-1). It is asked
     /// under the launches' lock, which `bind` takes too, and the executor is
     /// started before that lock is let go of: no bind comes between the
     /// answer and the launch (round 9, P2-1). `declared`: the refs its
-    /// caller parsed from the raw arguments first (MCR-427)
+    /// caller parsed from the raw arguments first (MCR-427).
+    ///
+    /// What the request alone decides, and every question to the disk about
+    /// its folders, comes before that lock: a folder on a share that went
+    /// away keeps this launch waiting and no other. The caller is only read
+    /// for it (`folder_of`); whether the folder is the caller's to use is
+    /// decided again under the lock, from the runner's row (MCR-447)
     fn executor_create(&self, me: &str, args: &Value, declared: &crate::refs::Declared) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
+        if let Some(task) = args["task"].as_str() {
+            plain_prompt(task)?;
+        }
+        let home = self.folder_of(me)?;
+        let wanted = args["cwd"].as_str().filter(|c| !c.is_empty());
+        let dir = match wanted {
+            Some(wanted) => {
+                let dir = self.resolve(Path::new(wanted)).map_err(|e| format!("{wanted}: {e}"))?;
+                Self::executor_folder(&dir, &home)?;
+                Some(dir)
+            }
+            None if args["worktree"].is_null() && !home.is_empty() => Some(self.resolve(Path::new(&home)).map_err(|e| format!("{home}: {e}"))?),
+            None => None,
+        };
+        // `worktrees::create` resolves the repository again and decides on that
+        if let Some(repo) = args["worktree"]["repo"].as_str().map(Path::new).filter(|repo| repo.is_absolute()) {
+            let found = self.resolve(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
+            crate::worktrees::allowed(&found, Some(Path::new(&home)), &self.launch_home()?)?;
+        }
         let _lifecycle = lock(&self.worktree_lifecycle);
-        let below = self.below_delivering_lead(me, &self.runner_sessions().unwrap_or_default());
-        let mine = self.session(me)?;
-        let profile = args["profile"].as_str().filter(|p| !p.is_empty()).unwrap_or(mine["harness"]["profile"].as_str().unwrap_or("")).to_string();
+        // A restart of the runner may have begun while this waited for the lock
+        self.not_while_runner_restarts()?;
+        let sessions = self.runner_sessions()?;
+        let below = self.below_delivering_lead(me, &sessions);
+        let mine = sessions.iter().find(|s| s["id"] == me).ok_or_else(|| format!("No session {me}"))?;
+        let home = mine["cwd"].as_str().unwrap_or("");
+        let cwd = match &dir {
+            Some(dir) if wanted.is_some() => {
+                Self::executor_folder(dir, home)?;
+                Some(dir.display().to_string())
+            }
+            None if !args["worktree"].is_null() => None,
+            // `launch_as` refuses it when it is not the folder resolved above
+            _ => Some(home.to_string()),
+        };
+        let own_adapter = lock(&self.store).sessions.get(me).map(|t| t.profile.clone());
+        let profile = args["profile"].as_str().filter(|p| !p.is_empty()).or(own_adapter.as_deref()).or(mine["meta"]["profile"].as_str()).unwrap_or("").to_string();
         // Never wider than the creator's own profile (16639 9.2, 16647 L6): an
         // agent profile, or a bare adapter taken as its bare line, is lowered to it
         let own_ref = lock(&self.store).sessions.get(me).and_then(|t| t.agent_profile.clone());
@@ -8353,31 +8473,11 @@ impl Harness {
             }
             (None, _) => (None, Vec::new()),
         };
-        if let Some(task) = args["task"].as_str() {
-            plain_prompt(task)?;
-        }
-        // In its own folder or below: starting an agent anywhere else is the operator's action in the app
-        let home = mine["cwd"].as_str().unwrap_or("");
-        let cwd = match args["cwd"].as_str().filter(|c| !c.is_empty()) {
-            Some(wanted) => {
-                let dir = dunce::canonicalize(wanted).map_err(|e| format!("{wanted}: {e}"))?;
-                if home.is_empty() || !dir.starts_with(home) {
-                    return Err(format!("Refused: an executor starts in your folder ({home}) or below it. For another folder, ask the operator to start it in the app and connect it to you."));
-                }
-                // A session in the home folder must not reach Downloads or cloud storage this way (MCR-42)
-                if dir.as_path() != Path::new(home) && crate::agent::guarded(&dir, dirs::home_dir().as_deref()) {
-                    return Err("Refused: that folder is one macOS guards (Downloads, Documents, cloud storage and the like). The operator starts sessions there in the app.".into());
-                }
-                Some(dir.display().to_string())
-            }
-            None if args["worktree"].is_null() => Some(home.to_string()),
-            None => None,
-        };
         // `create_as` under the lock already held
         let created = self.launch_as(&json!({
             "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
             "task": args["task"], "supervisor": me, "by": me,
-        }), false, launch, None, Some(below), Origin::Agent, declared)?;
+        }), dir.as_deref(), false, launch, None, Some(below), Origin::Agent, declared)?;
         let mut out = Self::brief(&created);
         out["task"] = created["task"].clone();
         if !lowered.is_empty() {
@@ -21050,12 +21150,12 @@ mod tests {
         assert!(refused(json!({"profile": "shell", "cwd": "/tmp", "task": "ls"})).contains("a task for a shell"));
         assert!(refused(json!({"profile": "pi", "cwd": "/tmp", "task": "go"})).contains("can't tell when this agent finishes"));
         // The app's start, and any other path through the launch, refuses it too (review r13, 1)
-        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "pi", "cwd": "/tmp", "task": "go"}), None, false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(e.contains("pi takes no task: the harness can't tell when it finishes a turn"), "{e}");
         // A role's retry that expects another agent than the role now resolves to is refused (review r15)
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "codex"}), None, false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(e.contains("lead@lead now starts Claude Code, not Codex"), "{e}");
-        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
+        let e = harness.launch_as(&json!({"profile": "lead@lead", "cwd": "/tmp", "agent": "claude"}), None, false, None, None, None, Origin::Operator, &crate::refs::Declared::default()).unwrap_err();
         assert!(!e.contains("now starts"), "the expected agent passes: {e}");
         assert!(lock(&harness.store).sessions.is_empty());
         // A resume names no profile: it is not taken for a shell (MCR-76), and an id without a transcript is `create`'s to refuse
@@ -26635,6 +26735,285 @@ mod tests {
         assert_eq!(out["agentProfile"]["id"], "lead@lead", "{out}");
         assert_eq!(h.mine("lead", &id).as_deref(), Ok(id.as_str()));
         stop_test_runner(&dir, server);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: the rig of the tests below: a runner that lists `lead` in
+    /// `work`, a folder beside it, and the service with `lead`'s record
+    #[cfg(unix)]
+    fn folder_rig() -> (PathBuf, PathBuf, HeldRunner, Arc<Harness>) {
+        let dir = socket_test_dir("mcr-447-");
+        std::fs::create_dir_all(dir.join("work/sub")).unwrap();
+        std::fs::create_dir_all(dir.join("outside")).unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
+        let work = dir.join("work");
+        let runner = HeldRunner::start(&dir, work.to_str().unwrap());
+        let h = Arc::new(Harness::open(&dir));
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: work.display().to_string(), ..Tracked::default() });
+        });
+        (dir, work, runner, h)
+    }
+
+    /// What a call made on a thread of its own answers
+    #[cfg(unix)]
+    type Answer = std::sync::mpsc::Receiver<Result<Value, String>>;
+
+    /// A start on a thread of its own, so a regression fails a bounded wait
+    /// instead of hanging the test. `by` none: the Supervisor's `session_create`
+    #[cfg(unix)]
+    fn start_beside(h: &Arc<Harness>, by: Option<&str>, args: Value) -> Answer {
+        let (done, answer) = std::sync::mpsc::channel();
+        let (h, by) = (h.clone(), by.map(str::to_owned));
+        std::thread::spawn(move || {
+            let _ = done.send(match by {
+                Some(by) => h.agent_tool(&by, "executor_create", &args),
+                None => h.tool("session_create", &args),
+            });
+        });
+        answer
+    }
+
+    /// MCR-447: a folder on a share that went away, asked about for one
+    /// launch, keeps that launch waiting and no other: the launches' lock is
+    /// free, and another launch and a bind go through before the disk answers
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_that_does_not_answer_keeps_only_its_own_launch_waiting() {
+        let (dir, work, runner, h) = folder_rig();
+        let slow = work.join("sub");
+        let other = h.tool("session_create", &json!({"profile": "claude", "cwd": work})).unwrap()["id"].as_str().unwrap().to_string();
+        let worktree = json!({"repo": slow, "branch": "b", "base": "main"});
+        for (what, by, args) in [
+            ("an executor's folder", Some("lead"), json!({"profile": "claude", "cwd": slow})),
+            ("an executor's repository", Some("lead"), json!({"profile": "claude", "worktree": worktree})),
+            ("a session's folder", None, json!({"profile": "claude", "cwd": slow})),
+            // A launch with a worktree reads no `cwd`: a wrong one refuses nothing
+            ("a session's repository", None, json!({"profile": "claude", "cwd": work.join("none"), "worktree": worktree})),
+        ] {
+            let (asking, asked) = std::sync::mpsc::channel();
+            let (answer, answered) = std::sync::mpsc::channel::<()>();
+            let (answered, stuck) = (Mutex::new(answered), slow.clone());
+            *lock(&h.resolve_probe) = Some(Arc::new(move |h: &Harness, path: &Path| {
+                if path == stuck {
+                    let _ = asking.send(h.worktree_lifecycle.try_lock().is_ok());
+                    // At once when the disk has answered (the sender is gone)
+                    let _ = lock(&answered).recv_timeout(Duration::from_secs(30));
+                }
+            }));
+            let waiting = start_beside(&h, by, args);
+            let free = asked.recv_timeout(Duration::from_secs(10)).unwrap_or_else(|_| panic!("{what}: the disk was not asked"));
+            let launched = start_beside(&h, Some("lead"), json!({"profile": "claude"})).recv_timeout(Duration::from_secs(10));
+            let (done, bound) = std::sync::mpsc::channel();
+            let (binder, id) = (h.clone(), other.clone());
+            std::thread::spawn(move || {
+                let _ = done.send(binder.bind(&id, Some("lead")).and_then(|_| binder.bind(&id, None)).map(|_| ()));
+            });
+            let bound = bound.recv_timeout(Duration::from_secs(10));
+            let still = waiting.try_recv().is_err();
+            drop(answer);
+            let end = waiting.recv_timeout(Duration::from_secs(20)).expect("the launch goes on once the disk answers");
+            *lock(&h.resolve_probe) = None;
+            assert!(free, "{what}: the launches' lock is held while the disk is asked");
+            assert!(matches!(launched, Ok(Ok(_))), "{what}: another launch waits for it: {launched:?}");
+            assert!(matches!(bound, Ok(Ok(()))), "{what}: a bind waits for it: {bound:?}");
+            assert!(still, "{what}: the launch did not wait for the disk");
+            // `sub` is no Git checkout: those two end at Git's refusal, after the disk's answer
+            assert_eq!(end.is_ok(), !what.contains("repository"), "{what}: {end:?}");
+            let started: Vec<Value> = runner.spawned.lock().unwrap().iter().map(|r| r["id"].clone()).filter(|id| id.as_str() != Some(other.as_str())).collect();
+            for id in started {
+                h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
+            }
+        }
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: a launch reads the session list under the launches' lock, and
+    /// asks no disk about the folders of ended sessions there
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_asks_about_no_ended_sessions_folder_with_the_launches_lock_held() {
+        let (dir, work, runner, h) = folder_rig();
+        let ended = h.tool("session_create", &json!({"profile": "claude", "cwd": work.join("sub")})).unwrap()["id"].clone();
+        h.runner(json!({"op": "signal", "id": ended, "signal": "HUP"})).unwrap();
+        let held = Arc::new(Mutex::new(Vec::new()));
+        let (seen, service) = (held.clone(), Arc::downgrade(&h));
+        *lock(&h.folder_probe) = Some(Arc::new(move |_: &str| {
+            let h = service.upgrade().unwrap();
+            let locked = h.worktree_lifecycle.try_lock().is_err();
+            lock(&seen).push(locked);
+            true
+        }));
+        for by in [Some("lead"), None] {
+            lock(&h.folders).clear();
+            start_beside(&h, by, json!({"profile": "claude", "cwd": work})).recv_timeout(Duration::from_secs(20)).expect("the launch answers").unwrap();
+            assert!(!lock(&held).contains(&true), "by {by:?}: a folder was asked about with the launches' lock held");
+        }
+        // The probe does hear of it from the list itself
+        lock(&h.folders).clear();
+        h.sessions().unwrap();
+        assert_eq!(lock(&held).last(), Some(&false));
+        *lock(&h.folder_probe) = None;
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447, the first regression of #105's round 1: the caller is looked
+    /// up before the lock, so a launch may register beside it. The lookup
+    /// only reads: by a list that the runner made before that launch, no
+    /// record is dropped
+    #[test]
+    #[cfg(unix)]
+    fn the_lookup_of_a_launchs_caller_drops_no_record() {
+        let (dir, work, runner, h) = folder_rig();
+        let beside = h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "beside"})).unwrap()["id"].as_str().unwrap().to_string();
+        // A caller without a record is looked up in the runner's list: here one without `beside`
+        h.update(|s| { s.sessions.remove("lead"); });
+        let asked = Arc::new(AtomicUsize::new(0));
+        let (count, folder) = (asked.clone(), work.clone());
+        *lock(&h.bind_connect) = Some(Arc::new(move |_: &Harness, _: &Path, _: Instant| {
+            count.fetch_add(1, Ordering::SeqCst);
+            let (ours, mut theirs) = Stream::pair().map_err(|e| e.to_string())?;
+            let folder = folder.clone();
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                let _ = BufReader::new(theirs.try_clone().unwrap()).read_line(&mut line);
+                let _ = writeln!(theirs, "{}", json!({"sessions": [{"id": "lead", "cwd": folder, "meta": {"profile": "claude"}}]}));
+            });
+            Ok(ours)
+        }));
+        let out = h.agent_tool("lead", "executor_create", &json!({})).unwrap();
+        *lock(&h.bind_connect) = None;
+        assert_eq!(asked.load(Ordering::SeqCst), 1, "the caller was not looked up before the lock");
+        // Its agent, when none is named, is its caller's by the runner's row
+        assert_eq!(lock(&h.store).sessions[out["id"].as_str().unwrap()].profile, "claude");
+        assert_eq!(lock(&h.store).sessions.get(&beside).map(|t| t.name.clone()).as_deref(), Some("beside"), "the lookup dropped the record of the launch beside it");
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447, the second regression of #105's round 1: while the operator
+    /// restarts the runner, a launch is refused before anything connects to
+    /// the runner or starts one
+    #[test]
+    #[cfg(unix)]
+    fn a_launch_during_a_runner_restart_asks_the_runner_nothing() {
+        let dir = socket_test_dir("mcr-447-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap();
+        let listener = Listener::bind(dir.join("runner.sock")).unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let h = Arc::new(Harness::open(&dir));
+        h.update(|s| {
+            s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.display().to_string(), ..Tracked::default() });
+        });
+        h.runner_restarting.store(true, Ordering::SeqCst);
+        // With a record and without one, which only the runner could name
+        for by in [Some("lead"), Some("unknown"), None] {
+            let e = start_beside(&h, by, json!({"profile": "claude", "cwd": cwd})).recv_timeout(Duration::from_secs(10)).expect("refused at once").unwrap_err();
+            assert!(e.contains("The runner is being restarted"), "{by:?}: {e}");
+        }
+        assert_eq!(listener.accept().map(|_| ()).unwrap_err().kind(), std::io::ErrorKind::WouldBlock, "a refused launch connected to the runner");
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: a runner restart that begins while a launch waits for the
+    /// launches' lock refuses that launch too
+    #[test]
+    #[cfg(unix)]
+    fn a_runner_restart_that_begins_while_a_launch_waits_refuses_it() {
+        let (dir, work, runner, h) = folder_rig();
+        for by in [Some("lead"), None] {
+            let (asking, asked) = std::sync::mpsc::channel();
+            let asking = Mutex::new(asking);
+            *lock(&h.resolve_probe) = Some(Arc::new(move |_: &Harness, _: &Path| { let _ = lock(&asking).send(()); }));
+            let held = lock(&h.worktree_lifecycle);
+            let launch = start_beside(&h, by, json!({"profile": "claude", "cwd": work}));
+            // Past the check at its entry: the disk is asked after it. A launch
+            // that asks the disk with the lock has no such sign: it gets the time
+            let _ = asked.recv_timeout(Duration::from_secs(3));
+            h.runner_restarting.store(true, Ordering::SeqCst);
+            drop(held);
+            let out = launch.recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            h.runner_restarting.store(false, Ordering::SeqCst);
+            *lock(&h.resolve_probe) = None;
+            assert!(out.as_ref().is_err_and(|e| e.contains("The runner is being restarted")), "by {by:?}: {out:?}");
+            assert!(runner.spawned.lock().unwrap().is_empty(), "by {by:?}: a session was started during the restart");
+        }
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: what the request alone decides is refused without a wait for
+    /// another launch, which may hold the launches' lock for long
+    #[test]
+    #[cfg(unix)]
+    fn a_request_that_is_refused_waits_for_no_other_launch() {
+        let (dir, work, runner, h) = folder_rig();
+        let outside = dir.join("outside");
+        let held = lock(&h.worktree_lifecycle);
+        let answers: Vec<_> = [
+            (json!({"profile": "claude", "cwd": outside}), "an executor starts in your folder"),
+            (json!({"profile": "claude", "cwd": work.join("none")}), "none: "),
+            (json!({"profile": "claude", "worktree": {"repo": outside, "branch": "b", "base": "main"}}), "Git worktrees must stay in your folder"),
+            (json!({"profile": "claude", "task": "!ls"}), "a task can't start with"),
+        ].into_iter().map(|(args, why)| (start_beside(&h, Some("lead"), args.clone()).recv_timeout(Duration::from_secs(5)), args, why)).collect();
+        drop(held);
+        for (answer, args, why) in answers {
+            assert!(matches!(&answer, Ok(Err(e)) if e.contains(why)), "{args}: {answer:?}");
+        }
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: the caller was looked up before the lock; one that ends
+    /// before the launch is decided gets no executor
+    #[test]
+    #[cfg(unix)]
+    fn a_caller_that_ends_before_its_launch_is_decided_gets_no_executor() {
+        let (dir, work, runner, h) = folder_rig();
+        let caller = h.tool("session_create", &json!({"profile": "claude", "cwd": work})).unwrap()["id"].as_str().unwrap().to_string();
+        let (ends, once) = (caller.clone(), AtomicBool::new(false));
+        *lock(&h.resolve_probe) = Some(Arc::new(move |h: &Harness, _: &Path| {
+            if !once.swap(true, Ordering::SeqCst) {
+                h.runner(json!({"op": "signal", "id": ends, "signal": "HUP"})).unwrap();
+            }
+        }));
+        let out = start_beside(&h, Some(&caller), json!({"profile": "claude", "cwd": work.join("sub")})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+        *lock(&h.resolve_probe) = None;
+        assert!(out.as_ref().is_err_and(|e| e.contains(&format!("No running session {caller}"))), "{out:?}");
+        assert_eq!(runner.last_spawned(), caller, "an executor was started for a caller that ended");
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-447: the folder was checked before the lock. One that has become a
+    /// link to another folder by the launch is refused, never followed
+    #[test]
+    #[cfg(unix)]
+    fn a_folder_that_became_another_one_after_its_check_is_refused() {
+        let (dir, work, runner, h) = folder_rig();
+        let (sub, outside) = (work.join("sub"), dir.join("outside"));
+        for by in [Some("lead"), None] {
+            // Right before the launch resolves it for the second time
+            let (times, folder, target) = (AtomicUsize::new(0), sub.clone(), outside.clone());
+            *lock(&h.resolve_probe) = Some(Arc::new(move |_: &Harness, path: &Path| {
+                if path == folder && times.fetch_add(1, Ordering::SeqCst) == 1 {
+                    std::fs::remove_dir(&folder).unwrap();
+                    std::os::unix::fs::symlink(&target, &folder).unwrap();
+                }
+            }));
+            let out = start_beside(&h, by, json!({"profile": "claude", "cwd": sub})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            *lock(&h.resolve_probe) = None;
+            let started = runner.spawned.lock().unwrap().iter().map(|r| r["cwd"].clone()).collect::<Vec<_>>();
+            assert!(out.as_ref().is_err_and(|e| e.contains("became another folder")), "by {by:?}: started in {started:?}: {out:?}");
+            assert!(started.is_empty(), "by {by:?}: {started:?}");
+            std::fs::remove_file(&sub).unwrap();
+            std::fs::create_dir(&sub).unwrap();
+        }
+        drop(runner);
         std::fs::remove_dir_all(dir).unwrap();
     }
 

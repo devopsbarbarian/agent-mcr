@@ -5,6 +5,7 @@
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 - Claude Code sessions no longer start with a warning about a `Write(…)` deny rule that never matches. Agent MCR's config folder stays closed to Claude Code's and Qwen Code's file tools, now through one `Edit(…)` rule (MCR-494).
+- Starting a session in a folder on a network share that no longer answers now holds up only that start, not every other start. When an agent asks for an executor it may not have, it is refused at once, also while another session is starting (MCR-447).
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 
