@@ -52,10 +52,11 @@ const BIND_TRIES: usize = 3;
 /// run: the connect before the launches' lock, and the request and the whole
 /// list under it, together (MCR-446)
 const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
-/// How long `task_assign` waits for the launch that started its session to
-/// write the session's record (MCR-465). Between the two are the runner's
-/// reply and one store write, so 2 s, as a bind waits for the runner; well
-/// below the app's 10 s for a call and the agents' own limits for a tool
+/// How long `task_assign` and a hook wait for the launch that started their
+/// session to write the session's record (MCR-465). Between the two are the
+/// runner's reply and one store write, so 2 s, as a bind waits for the runner;
+/// well below the app's 10 s for a call and the agents' own limits for a tool
+/// (a hook's is 5 s)
 const RECORD_WAIT: Duration = Duration::from_secs(2);
 /// How often that wait looks whether the launches' lock is free: nothing
 /// tells it, while a record that is written wakes it at once
@@ -10698,6 +10699,12 @@ impl Harness {
                     // A hook speaks for the session its process runs in, whatever it says
                     ("hook", Caller::Session { id, .. }) => {
                         let event = req["event"].as_str().unwrap_or("");
+                        // One of a session whose launch has not written its row
+                        // yet would find none and be lost, and a start comes once
+                        // (MCR-465). It is applied whatever the wait says
+                        if !lock(&self.store).sessions.contains_key(id) {
+                            let _ = self.recorded(id);
+                        }
                         self.hook(id, event, &served_payload(event, &req["payload"], *depth));
                         Ok(json!({}))
                     }
@@ -18951,6 +18958,9 @@ mod tests {
         server: Option<std::thread::JoinHandle<()>>,
         held: HeldOp,
         spawned: Arc<Mutex<Vec<Value>>>,
+        /// The process the sessions it spawned are listed with, so that one a
+        /// test connects from speaks for them; 0 for none
+        pid: Arc<AtomicUsize>,
     }
 
     #[cfg(unix)]
@@ -18959,7 +18969,8 @@ mod tests {
             let listener = Listener::bind(dir.join("runner.sock")).unwrap();
             let held: HeldOp = Arc::default();
             let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
-            let (hold, seen, folder) = (held.clone(), spawned.clone(), cwd.to_string());
+            let pid: Arc<AtomicUsize> = Arc::default();
+            let (hold, seen, folder, process) = (held.clone(), spawned.clone(), cwd.to_string(), pid.clone());
             let server = std::thread::spawn(move || {
                 let hung_up: Arc<Mutex<BTreeSet<String>>> = Arc::default();
                 for stream in listener.incoming() {
@@ -19002,6 +19013,9 @@ mod tests {
                             let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
                             sessions.extend(seen.lock().unwrap().iter().map(|r| {
                                 let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
+                                if let pid @ 1.. = process.load(Ordering::SeqCst) {
+                                    s["pid"] = json!(pid);
+                                }
                                 if gone.contains(r["id"].as_str().unwrap()) {
                                     s["exit"] = json!(0);
                                 }
@@ -19014,7 +19028,7 @@ mod tests {
                     writeln!(stream, "{out}").unwrap();
                 }
             });
-            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned }
+            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid }
         }
         /// The next `op` request is held: told with it, answered once the sender is used or dropped
         fn hold(&self, op: &'static str) -> (std::sync::mpsc::Receiver<Value>, std::sync::mpsc::Sender<()>) {
@@ -19530,6 +19544,68 @@ mod tests {
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// MCR-465 review: the agent reports its only start between the spawn and
+    /// the record, over the hook's own connection. The hook waits for the
+    /// record as the task does, so the session becomes idle and the task is
+    /// typed, once. A hook of a session that has no record and gets none is
+    /// answered without a wait while no launch is under way
+    #[cfg(unix)]
+    #[test]
+    fn a_start_reported_before_the_record_still_lets_the_task_be_typed() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let start = |conversation: &str| {
+            let (mut agent, service) = Stream::pair().unwrap();
+            std::thread::scope(|scope| {
+                let served = scope.spawn(|| h.handle(service, now_ms()));
+                let payload = json!({"hook_event_name": "SessionStart", "session_id": conversation, "source": "startup"});
+                writeln!(agent, "{}", json!({"op": "hook", "session": "any", "event": "SessionStart", "payload": payload})).unwrap();
+                let mut answer = String::new();
+                BufReader::new(agent.try_clone().unwrap()).read_line(&mut answer).unwrap();
+                drop(agent);
+                served.join().unwrap().unwrap();
+                assert_eq!(answer, "{}\n");
+            });
+        };
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (id, conversation) = std::thread::scope(|scope| {
+            let (go, h, start) = (go, &h, &start);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = runner.last_spawned();
+            // The conversation the launch gave its agent: a UUID on its line
+            let line = runner.spawned.lock().unwrap().last().unwrap()["argv"].to_string();
+            let conversation = line.split(|c: char| !c.is_ascii_hexdigit() && c != '-').find(|word| word.len() == 36).unwrap().to_string();
+            let (waiting, _) = hold_at(h, "unrecorded");
+            let to = id.clone();
+            let given = scope.spawn(move || h.tool("task_assign", &json!({"session": to, "text": "One"})).unwrap());
+            waiting.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let (waiting, _) = hold_at(h, "unrecorded");
+            let own = conversation.clone();
+            let hook = scope.spawn(move || start(&own));
+            waiting.recv_timeout(crate::memory::tests::HEARD).expect("the hook did not wait for the record");
+            assert!(!lock(&h.store).sessions.contains_key(&id));
+            go.send(()).unwrap();
+            hook.join().unwrap();
+            given.join().unwrap();
+            launch.join().unwrap();
+            (id, conversation)
+        });
+        h.pump(&id);
+        assert_eq!(typed_lines(&h, &id), ["One"]);
+        assert_eq!(lock(&h.store).tasks.values().map(|t| t.state.clone()).collect::<Vec<_>>(), ["working"]);
+        assert_eq!(lock(&h.store).sessions[&id].agent_session, Some(conversation.clone()));
+        // Its record is lost: no launch is under way, so none comes
+        h.update(|s| s.sessions.remove(&id));
+        let (waited, _) = hold_at(&h, "waited");
+        start(&conversation);
+        assert!(waited.try_recv().is_err(), "it waited with no launch under way");
+        assert!(!lock(&h.store).sessions.contains_key(&id));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MCR-465: a session the runner hosts and the service never recorded (a
