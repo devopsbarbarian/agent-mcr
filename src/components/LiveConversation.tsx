@@ -1,4 +1,5 @@
 import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import MarkdownIt from 'markdown-it';
 import { parseMarkdown } from '@lambda-house/reader';
 import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
 import type { Hosted } from '../utils/harness';
@@ -24,11 +25,17 @@ function linkTo(address: string): HTMLElement | null {
   return link;
 }
 
-function messageLink(source: Element): HTMLElement | null {
-  const link = linkTo(source.getAttribute('href') ?? '');
-  const label = source.textContent ?? '';
-  // The reader also links text that only looks like a host, such as README.md
-  if (!link || !label.trim() || link.title === parsed(`http://${label}`)?.href) return null;
+// The reader also links bare text that only looks like a host, such as README.md
+// or example.com/a, and its HTML does not tell that from a link someone wrote.
+// The tokens do: the same parser gives the same links in the same order. True: a
+// guess, whose text does not name the http address it got.
+const parser = new MarkdownIt({ linkify: true });
+const guesses = (text: string) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
+  t.type !== 'link_open' ? [] : [t.markup === 'linkify' && /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
+
+function messageLink(source: Element, guessed: boolean): HTMLElement | null {
+  const link = guessed ? null : linkTo(source.getAttribute('href') ?? '');
+  if (!link || !source.textContent?.trim()) return null;
   link.append(...source.childNodes);
   return link;
 }
@@ -41,20 +48,31 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
-    const block = node.parentElement?.closest('p, li, td, th, h1, h2, h3, h4, h5, h6, pre') ?? null;
-    blocks.set(block, [...blocks.get(block) ?? [], node]);
+    if (node.parentElement?.closest('pre, .code-block-header')) continue;
+    const block = node.parentElement?.closest('p, li, td, th, h1, h2, h3, h4, h5, h6') ?? null;
+    const nodes = blocks.get(block);
+    if (nodes) nodes.push(node); else blocks.set(block, [node]);
   }
   for (const nodes of blocks.values()) {
     const text = nodes.map(node => node.data).join('');
+    const found = references(text);
+    if (!found.length) continue;
+    // Both lists are in the order of the text
     const taken = webLinks(text);
-    const found = references(text).filter(r => !taken.some(t => t.start < r.end && r.start < t.end));
-    let end = 0;
-    for (const node of nodes) {
-      const start = end;
-      end += node.length;
-      if (node.parentElement?.closest('a, pre, .code-block-header')) continue;
-      // From the last, so that the offsets before it hold
-      for (const r of found.filter(r => r.start >= start && r.end <= end).reverse()) {
+    let next = 0;
+    const free = found.filter(r => {
+      while (next < taken.length && taken[next].end <= r.start) next++;
+      return next === taken.length || taken[next].start >= r.end;
+    });
+    // From the last, so that the offsets before it hold
+    let start = text.length;
+    for (const node of nodes.reverse()) {
+      const end = start;
+      start -= node.length;
+      const linked = node.parentElement?.closest('a');
+      while (free.length && free[free.length - 1].start >= start) {
+        const r = free.pop()!;
+        if (linked || r.end > end) continue;
         const link = linkTo(r.url);
         if (!link) continue;
         const form = node.splitText(r.start - start);
@@ -71,6 +89,10 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
 function follow(e: SyntheticEvent) {
   const link = (e.target as Element).closest('a');
   if (!link) return;
+  // A click that ends a selection in this link only selects. One elsewhere does
+  // not count: a click from assistive technology leaves it standing.
+  const selection = document.getSelection();
+  if (e.type === 'click' && selection?.isCollapsed === false && selection.getRangeAt(0).intersectsNode(link)) return;
   e.preventDefault();
   void openExternal(link.title).catch(() => {});
 }
@@ -85,8 +107,10 @@ const Message = memo(function Message({ text, references }: { text: string; refe
     const content = template.content;
     content.querySelectorAll('img, .remote-image').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
     content.querySelectorAll('button, input').forEach(el => el.remove());
-    const refused = [...content.querySelectorAll('a')].filter(el => {
-      const link = messageLink(el);
+    const links = [...content.querySelectorAll('a')];
+    const guessed = links.length ? guesses(text) : [];
+    const refused = links.filter((el, i) => {
+      const link = messageLink(el, guessed[i]);
       if (link) el.replaceWith(link);
       return !link;
     });
@@ -100,9 +124,8 @@ const Message = memo(function Message({ text, references }: { text: string; refe
     refused.forEach(el => el.replaceWith(...el.childNodes));
     return template.innerHTML;
   }, [text, references]);
-  // A click that ends a selection only selects
   return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}
-    onClick={e => { if (document.getSelection()?.isCollapsed !== false) follow(e); }}
+    onClick={follow}
     onKeyDown={e => { if (e.key === 'Enter' && !e.repeat) follow(e); }}/>;
 });
 

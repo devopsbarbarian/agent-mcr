@@ -119,6 +119,12 @@ it.each([
   ['[upper](HTTPS://Example.TEST/A)', 'https://example.test/A'],
   ['[padded](<&#32;https://example.test/>)', 'https://example.test/'],
   ['[label](https://known.test@other.test/)', 'https://known.test@other.test/'],
+  ['[example.com](http://example.com/)', 'http://example.com/'],
+  ['[example.com](http://example.com)', 'http://example.com/'],
+  ['[README.md][1]\n\n[1]: http://README.md', 'http://readme.md/'],
+  ['[localhost:8000](http://localhost:8000)', 'http://localhost:8000/'],
+  ['<http://example.com>', 'http://example.com/'],
+  ['http://example.com/%41', 'http://example.com/%41'],
 ])('opens the address of %s once, on a click or Enter', async (text, address) => {
   for (const kind of ['user', 'assistant'] as const) {
     const [link, ...more] = await message(text, kind);
@@ -159,6 +165,8 @@ it.each([
   ['tel', '[label](tel:123)'],
   ['not an address', '[label](https://)'],
   ['a file name the reader takes for a host', 'label README.md and main.rs'],
+  ['a guessed host with a path', 'label example.com/%41 example.com/a%20b example.com/a?b=c'],
+  ['a guessed host in a heading, a list, a quote and a table', '# label README.md\n\n- **example.com/a**\n\n> example.com/a\n\n| a |\n|---|\n| example.com/a |'],
   ['an empty label', 'label [](https://example.test/)'],
 ])('keeps a link as plain text: %s', async (_, text) => {
   expect(await message(text)).toEqual([]);
@@ -182,6 +190,12 @@ it('shows the real address, not the label or the title of the Markdown, and leav
   expect(open.mock.calls).toEqual([['https://example.test/page']]);
 });
 
+it('tells a written link from a guessed one beside it, whatever stands between them', async () => {
+  const links = await message('example.com [example.com](http://example.com) ![example.com](http://example.com/i) `example.com`\n\n'
+    + '```\nexample.com\n```\n\n| [x](docs/a) | example.com/a |\n|---|---|\n| <http://example.com/b> | a@example.com |\n\n[![example.com](i.png)](http://example.com/c) example.com/d');
+  expect(links.map(a => a.title)).toEqual(['http://example.com/', 'http://example.com/b', 'mailto:a@example.com', 'http://example.com/c']);
+});
+
 it('only selects when a click ends a selection, and drops a failed open', async () => {
   const [link] = await message('[web](https://example.test/) and text');
   const selection = document.getSelection()!;
@@ -193,6 +207,33 @@ it('only selects when a click ends a selection, and drops a failed open', async 
   await act(async () => { link.click(); });
   expect(open).toHaveBeenCalledOnce();
   expect(host.querySelector('.markdown-body')?.textContent).toContain('web and text');
+});
+
+it('holds a click back only for a selection that touches its link', async () => {
+  read.mockResolvedValue(page([event(1, 'user', 'other message'), event(2, 'assistant', 'before [**web**](https://example.test/) after')]));
+  show();
+  await click('Conversation');
+  const [other, body] = host.querySelectorAll('.markdown-body p');
+  const link = host.querySelector('a')!;
+  const label = link.querySelector('strong')!.firstChild!;
+  const selection = document.getSelection()!;
+  // Assistive technology clicks without clearing the selection first
+  for (const [from, start, to, end, opens] of [
+    [other.firstChild!, 0, other.firstChild!, 5, 1],
+    [body.firstChild!, 0, body.firstChild!, 4, 1],
+    [body.lastChild!, 1, body.lastChild!, 4, 1],
+    [label, 1, label, 2, 0],
+    [other.firstChild!, 0, label, 2, 0],
+    [label, 2, body.lastChild!, 4, 0],
+    [other.firstChild!, 0, body.lastChild!, 4, 0],
+    [label, 1, label, 1, 1],
+  ] as const) {
+    open.mockClear();
+    selection.setBaseAndExtent(from, start, to, end);
+    act(() => link.click());
+    expect(open, `${start}-${end} ${selection}`).toHaveBeenCalledTimes(opens);
+  }
+  selection.removeAllRanges();
 });
 
 const SETTINGS: ReferenceSettings = {
@@ -247,6 +288,23 @@ it('keeps as text a form the setting does not name, one in a code block or a ref
   // A link keeps its own address; the form beside it has its own
   const links = await message('[see MCR-1](https://example.test/) https://example.test/MCR-2 MCR-3');
   expect(links.map(a => a.title)).toEqual(['https://example.test/', 'https://example.test/MCR-2', 'https://jira.test/browse/MCR-3']);
+});
+
+it('links a short form in a link the Markdown parser refuses, whose text stays as written (MCR-506)', async () => {
+  references = rules('/hub');
+  for (const address of ['file:///tmp/test', 'javascript:alert(1)', 'data:text/html,x']) {
+    const links = await message(`[MCR-1](${address})`);
+    expect(links.map(a => [a.textContent, a.title])).toEqual([['MCR-1', 'https://jira.test/browse/MCR-1']]);
+    expect(host.querySelector('.markdown-body')!.textContent!.trim()).toBe(`[MCR-1](${address})`);
+    await click('Terminal');
+  }
+});
+
+it('does not look for short forms in a code block', async () => {
+  const matcher = vi.fn(rules('/hub')!);
+  references = matcher;
+  await message('MCR-1\n\n```MCR-2\nMCR-3 https://example.test/))))\n```\n\n    MCR-4\n\n```mermaid\nMCR-5\n```');
+  expect(matcher.mock.calls.map(([text]) => text.trim()).filter(Boolean)).toEqual(['MCR-1']);
 });
 
 it('leaves the short forms of tool detail and errors as text', async () => {
