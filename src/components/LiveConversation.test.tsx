@@ -87,6 +87,19 @@ it('renders reader Markdown without document navigation, active HTML or image lo
   expect(host.textContent).toContain('Preview truncated');
 });
 
+it('shows no speaker label but Error, and names the speaker for a screen reader (MCR-507)', async () => {
+  read.mockResolvedValue(page([event(1, 'user', 'question'), event(2, 'assistant', 'answer'), event(3, 'error', 'agent failed')]));
+  show();
+  await click('Conversation');
+  const articles = [...host.querySelectorAll('article')];
+  // What a person sees: everything but the text the stylesheet hides by this class
+  expect(articles.map(a => [...a.children].filter(c => !c.matches('.hs-speaker')).map(c => c.textContent!.trim()))).toEqual([['question'], ['answer'], ['Error', 'agent failed']]);
+  // First in its article, and in no way taken from assistive technology
+  expect(articles.map(a => a.firstElementChild!.textContent)).toEqual(['You', 'Assistant', 'Error']);
+  expect(host.querySelectorAll('.hs-speaker')).toHaveLength(2);
+  expect(host.querySelector('article [aria-hidden], article [hidden]')).toBeNull();
+});
+
 async function message(text: string, kind: LiveEvent['kind'] = 'assistant') {
   read.mockResolvedValue(page([event(1, kind, text)]));
   show();

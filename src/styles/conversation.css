@@ -37,8 +37,13 @@
 .hs-handoff span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .hs-feed [role=link] { cursor: pointer; }
 .hs-feed-scroll { overflow: auto; overflow-anchor: none; flex: 1; padding: 12px; user-select: text; overflow-wrap: anywhere; }
-.hs-feed article { max-width: 76ch; margin: auto; padding: 10px 0; font-size: var(--fs-14); }
-.hs-feed article.user { padding: 10px; background: var(--surface-1); border-radius: 8px; }
+.hs-feed article { position: relative; max-width: 76ch; margin: auto; padding: 14px 0; font-size: var(--fs-14); }
+/* The background alone shows the person's own message (MCR-507). --input is also the reader's code header and, in the dark theme, its lines: other tokens take their place here. */
+.hs-feed article.user { margin-block: 8px; padding: 12px 14px; background: var(--input); border-radius: 8px; }
+.hs-feed article.user .markdown-body { --input: var(--surface-1); --line: var(--line-strong); }
+.hs-feed article.user small { color: var(--text); }
+/* The speaker, for a screen reader only: not shown, and not in a selection */
+.hs-feed .hs-speaker { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; -webkit-user-select: none; user-select: none; }
 .hs-feed strong:not(.markdown-body *) { font-size: var(--fs-12); color: var(--text-muted); }
 .hs-feed .error, .hs-feed .error strong { color: var(--danger); }
 .hs-feed section { padding: 6px 12px; border-left: 2px solid var(--line); }
@@ -47,5 +52,6 @@
 .hs-feed table { display: block; overflow-x: auto; overflow-wrap: break-word; }
 .hs-feed table :is(th, td) { padding-inline: var(--sp-2); }
 .hs-feed :is(th, td) .hs-reference { white-space: nowrap; }
+.hs-feed .markdown-body > :first-child { margin-top: 0; }
 .hs-feed .markdown-body > :last-child { margin-bottom: 0; }
 .hs-feed .hs-latest { position: absolute; bottom: 8px; right: 16px; background: var(--surface-1); border: 1px solid var(--line); }

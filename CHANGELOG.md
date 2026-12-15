@@ -6,6 +6,7 @@
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 - In the Conversation view, table columns no longer collapse to one letter per line: words stay whole, a ticket key that is a link stays on one line, cells have less space at their sides, and a table too wide for the pane scrolls sideways. Bold text in a message has the size of the text around it (MCR-505).
+- The Conversation view no longer labels messages You and Assistant: your own messages have a clearer background instead. A screen reader still reads who wrote each one (MCR-507).
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 

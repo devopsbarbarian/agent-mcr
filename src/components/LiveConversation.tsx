@@ -125,7 +125,7 @@ function Entry({ row, open, toggle, provider, latest, references }: {
   provider: Conversation['provider']; row: Row; open: boolean; toggle: () => void; latest: boolean; references: ReferenceMatcher | null;
 }) {
   if ('kind' in row) return <article data-seq={row.seq} className={row.kind}>
-    <strong>{row.kind === 'user' ? 'You' : row.kind === 'assistant' ? 'Assistant' : 'Error'}</strong>
+    {row.kind === 'error' ? <strong>Error</strong> : <span className="hs-speaker">{row.kind === 'user' ? 'You' : 'Assistant'}</span>}
     <Preview event={row} references={references}/>
   </article>;
   const failures = row.calls.filter(({ event, result }) => failed(event) || (result && failed(result)));
