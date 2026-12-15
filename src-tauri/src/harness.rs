@@ -2742,8 +2742,8 @@ impl Store {
         }
     }
 
-    /// At open (MCR-465): a row without a profile, which an earlier build's
-    /// `task_assign` made, says nothing of its agent, so a task queued there
+    /// At open, after a whole read of the file (MCR-465): a row without a
+    /// profile, which an earlier build's `task_assign` made, says nothing of its agent, so a task queued there
     /// would be typed unproven and count as delivered. It ends as failed, and
     /// its assigner is told as of any (`told` stays as it is). One without an
     /// inbox (the root Supervisor, or a session whose row is gone) cannot be:
@@ -2786,9 +2786,11 @@ impl Store {
     /// reports nothing, so it takes one only when its terminal shows the
     /// prompt (`at_prompt`): text typed into a start-up question would answer it.
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
-        // Never into a conversation the session did not start (MCR-179)
+        // Never into a conversation the session did not start (MCR-179), nor
+        // into a session without a profile, which would pass for a shell: its
+        // tasks stay queued in a run that could not end them (MCR-465)
         let ready = self.sessions.get(session).is_some_and(|t| {
-            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
+            registered(t) && t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
         });
         if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
             return None;
@@ -5490,8 +5492,10 @@ impl Harness {
         // The durable pair decides the numbers, before the store mutex exists
         // (D3); the mark is the only file written here
         seq::open(dir, &mut store, read, clean, frozen);
-        // After the numbers took the file as it was, so the change is numbered like any other
-        let ended = store.end_unrecorded();
+        // After the numbers took the file as it was, so the change is numbered
+        // like any other. Not from a file that was not read whole: what is
+        // missing may be what says otherwise, and `next` types none of them
+        let ended = !noticed && store.end_unrecorded();
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
@@ -9332,6 +9336,8 @@ impl Harness {
             if left.is_zero() {
                 return Err(STILL_LAUNCHING.into());
             }
+            #[cfg(test)]
+            self.pause("waits");
             if self.wait_for(left.min(RECORD_LOOK), there).is_some() {
                 return Ok(());
             }
@@ -19406,7 +19412,9 @@ mod tests {
     /// only. A restart's replacement runs before its launch registers it
     /// (the `spawned` pause): a task with refs for it waits then (MCR-465),
     /// and nothing is queued, tracked or bound; once it is registered, the
-    /// task is taken and its refs stand against those of the handover
+    /// task is taken and its refs stand against those of the handover. The
+    /// launch goes on only after the assign said that it waits (the `waits`
+    /// pause); one that answers without a wait fails the test
     #[cfg(unix)]
     #[test]
     fn refs_for_a_replacement_are_taken_once_it_is_registered_and_not_before() {
@@ -19426,7 +19434,10 @@ mod tests {
         let h = h;
         let assign = |id: &str| h.tool("task_assign", &json!({"session": id, "text": "Next", "refs": ["demo/w-2"]}));
         let (heard, go) = hold_at(&h, "spawned");
-        let (waiting, _) = hold_at(&h, "unrecorded");
+        // Whichever comes first: the assign begins to wait, or it answers
+        let (came, first) = std::sync::mpsc::channel();
+        let waits = came.clone();
+        lock(&h.pauses).insert("waits", Box::new(move || waits.send(None).unwrap()));
         let (restarted, task) = std::thread::scope(|scope| {
             let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
@@ -19434,13 +19445,14 @@ mod tests {
             // The runner hosts the replacement; the service has not registered it
             let new = runner.last_spawned();
             let to = new.clone();
-            let given = scope.spawn(move || assign(&to));
-            waiting.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            scope.spawn(move || came.send(Some(assign(&to))).unwrap());
+            let early = first.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            assert!(early.is_none(), "the assign answered before the session was registered: {early:?}");
             let store = lock(&h.store);
             assert!(!store.sessions.contains_key(&new) && !store.tasks.values().any(|t| t.session == new));
             drop(store);
             go.send(()).unwrap();
-            (restart.join().unwrap(), given.join().unwrap().unwrap())
+            (restart.join().unwrap(), first.recv_timeout(crate::memory::tests::HEARD).unwrap().unwrap().unwrap())
         });
         let new = restarted["id"].as_str().unwrap().to_string();
         assert_ne!(new, worker);
@@ -19780,6 +19792,80 @@ mod tests {
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: of a state file that was not read whole nothing is
+    /// ended and nothing reported, in memory or on disk, and such a task is
+    /// not typed in that run either. The next open that reads the file whole
+    /// ends it, once
+    #[cfg(unix)]
+    #[test]
+    fn a_state_file_not_read_whole_ends_no_task() {
+        use std::os::unix::fs::PermissionsExt;
+        let rights = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        // `kept`: whether the file could be kept aside; `again`: whether the next open too finds it not whole
+        for (what, change, kept, again) in [
+            ("a later schema", json!({"schema": STORE_SCHEMA + 1}), true, false),
+            ("a malformed entry", json!({"notes": "damaged"}), true, false),
+            ("a malformed entry, not kept aside", json!({"notes": "damaged"}), false, true),
+            ("layout 3, not kept aside", json!({"schema": 3}), false, false),
+        ] {
+            let (dir, cwd, runner, h) = unrecorded_rig();
+            h.update(|s| {
+                // What the two rows of an earlier build say of themselves: idle after a turn, or nothing yet
+                for (id, state) in [("lead", "idle"), ("quiet", "unknown")] {
+                    s.sessions.insert(id.into(), Tracked { state: state.into(), cwd: cwd.clone(), ..Tracked::default() });
+                    s.tasks.insert(format!("t-{id}"), Task { id: format!("t-{id}"), session: id.into(), text: "do it".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false, refs: Vec::new() });
+                }
+            });
+            drop(h);
+            let file = dir.join(STATE_FILE);
+            let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
+            let mut state = on_disk();
+            for (k, v) in change.as_object().unwrap() {
+                state[k.as_str()] = v.clone();
+            }
+            let before = state.to_string();
+            std::fs::write(&file, &before).unwrap();
+            if !kept {
+                rights(&dir, 0o500);
+            }
+            for open in 0..1 + usize::from(again) {
+                let h = Harness::open(&dir);
+                rights(&dir, 0o700);
+                let frozen = !kept && open == 0;
+                assert!(lock(&h.store).notice.is_some() && h.frozen == frozen, "{what}, open {open}");
+                *lock(&h.typed) = Some(Vec::new());
+                for id in ["lead", "quiet"] {
+                    h.pump(id);
+                    assert_eq!(typed_lines(&h, id), Vec::<String>::new(), "{what}, open {open}: typed into {id}");
+                }
+                h.tell_assigners();
+                let store = lock(&h.store);
+                assert!(store.tasks.len() == 2 && store.tasks.values().all(|t| t.state == "queued" && t.result.is_none()), "{what}, open {open}: {:?}", store.tasks);
+                assert!(store.reports.is_empty() && store.sessions["lead"].attention.is_none(), "{what}, open {open}: {:?}", store.reports);
+                drop(store);
+                if frozen {
+                    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{what}");
+                } else {
+                    let now = on_disk();
+                    assert!(["t-lead", "t-quiet"].iter().all(|t| now["tasks"][t]["state"] == "queued") && now["reports"].as_array().is_none_or(Vec::is_empty), "{what}, open {open}: {now}");
+                }
+            }
+            // Read whole: both end, each session has one report, and a later open repeats nothing
+            let mut first = None;
+            for _ in 0..2 {
+                let h = Harness::open(&dir);
+                let store = lock(&h.store);
+                assert!(store.tasks.len() == 2 && store.tasks.values().all(|t| t.state == "failed" && t.result.as_deref() == Some(UNRECORDED_TASK)), "{what}: {:?}", store.tasks);
+                let told: Vec<_> = store.reports.iter().map(|r| (r.id.clone(), r.session.clone())).collect();
+                assert_eq!(told.iter().map(|(_, s)| s.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["lead", "quiet"]), "{what}");
+                assert_eq!(told.len(), 2, "{what}");
+                assert_eq!(first.get_or_insert_with(|| told.clone()), &told, "{what}");
+            }
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
     }
 
     /// MCR-465 review: what came between the last look at the session and the
