@@ -1913,8 +1913,6 @@ const NO_RECORD: &str = "Refused: Agent MCR has no record of this session's star
 fn at_prompt(text: &str) -> String {
     format!("Refused: the session is waiting for the operator ({text}). Only the human answers permission prompts.")
 }
-/// What becomes of a task an earlier build queued for such a session (`Store::end_unrecorded`)
-const UNRECORDED_TASK: &str = "Not typed into the session: Agent MCR has no record of the session's start. Give the task to a new session";
 
 /// What a session works on now (MCR-427), as the task its assigner gave it
 /// named it, with the sign-in the call came in under (`refs::Declared`,
@@ -2742,38 +2740,6 @@ impl Store {
         }
     }
 
-    /// At open, after a whole read of the file (MCR-465): a row without a
-    /// profile, which an earlier build's `task_assign` made, says nothing of its agent, so a task queued there
-    /// would be typed unproven and count as delivered. It ends as failed, and
-    /// its assigner is told as of any (`told` stays as it is). One without an
-    /// inbox (the root Supervisor, or a session whose row is gone) cannot be:
-    /// for its tasks the operator gets one `needs_human` report on the
-    /// session, by the tasks' ids and never with their text. The row stays:
-    /// it holds what the session's hooks, waits and supervisor gave it, and
-    /// takes no new task (`registered`). A task already typed (working) stays
-    /// too: nothing types it again, and the turn's or the session's end ends it.
-    /// Returns whether a task ended: the caller writes that and the report at
-    /// once, so the next open finds neither to do again
-    fn end_unrecorded(&mut self) -> bool {
-        let sessions = &self.sessions;
-        let mut any = false;
-        let mut untold: BTreeMap<String, Vec<String>> = BTreeMap::new();
-        for task in self.tasks.values_mut().filter(|t| t.state == "queued" && sessions.get(&t.session).is_some_and(|s| !registered(s))) {
-            task.state = "failed".into();
-            task.finished = now_ms();
-            task.result = Some(UNRECORDED_TASK.into());
-            any = true;
-            if !sessions.contains_key(&task.by) {
-                untold.entry(task.session.clone()).or_default().push(task.id.clone());
-            }
-        }
-        for (session, tasks) in untold {
-            let text: String = format!("Tasks queued for this session that were not typed into it: {}. Agent MCR has no record of the session's start, so it takes no task. Have the work given to a new session (task ids: {}).", tasks.len(), tasks.join(", ")).chars().take(MAX_NOTE_TEXT).collect();
-            let _ = self.record_report(&session, "needs_human", &text);
-        }
-        any
-    }
-
     /// A queued task for a session, for tests.
     #[cfg(test)]
     fn add_task_for_test(&mut self, session: &str, text: &str) {
@@ -2787,8 +2753,8 @@ impl Store {
     /// prompt (`at_prompt`): text typed into a start-up question would answer it.
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
         // Never into a conversation the session did not start (MCR-179), nor
-        // into a session without a profile, which would pass for a shell: its
-        // tasks stay queued in a run that could not end them (MCR-465)
+        // into a session without a profile, which would pass for a shell: a
+        // task an earlier build queued there stays queued (MCR-465)
         let ready = self.sessions.get(session).is_some_and(|t| {
             registered(t) && t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
         });
@@ -3196,24 +3162,17 @@ impl Store {
     /// session already waits on a prompt. A `status` report is recorded only:
     /// it marks nothing, and the Board shows the session's latest one.
     fn report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
+        let now = now_ms();
         let status = kind == "status";
         // Counted apart, so that a status never takes the room of a needs_human
         // A plan is the harness's record, not a report the session sent
-        if self.reports.iter().filter(|r| r.session == session && r.kind != "plan" && (r.kind == "status") == status && r.created >= now_ms().saturating_sub(600_000)).count() >= MAX_REPORTS_SENT {
+        if self.reports.iter().filter(|r| r.session == session && r.kind != "plan" && (r.kind == "status") == status && r.created >= now.saturating_sub(600_000)).count() >= MAX_REPORTS_SENT {
             return Err(if status {
                 format!("Refused: this session reported its status {MAX_REPORTS_SENT} times in ten minutes. A status report is for an assessment or the end of a review round, not for every step.")
             } else {
                 format!("Refused: this session reported {MAX_REPORTS_SENT} times in ten minutes. Progress that needs nobody belongs in set_status.")
             });
         }
-        self.record_report(session, kind, text)
-    }
-
-    /// `report` without its limit, which is for what an agent sends: also the
-    /// harness's own report on a session (`end_unrecorded`)
-    fn record_report(&mut self, session: &str, kind: &str, text: &str) -> Result<Report, String> {
-        let now = now_ms();
-        let status = kind == "status";
         let executors = if status { self.executor_lines(session) } else { Vec::new() };
         let tracked = self.sessions.get_mut(session).ok_or("This session is not tracked")?;
         let report = Report {
@@ -5492,10 +5451,6 @@ impl Harness {
         // The durable pair decides the numbers, before the store mutex exists
         // (D3); the mark is the only file written here
         seq::open(dir, &mut store, read, clean, frozen);
-        // After the numbers took the file as it was, so the change is numbered
-        // like any other. Not from a file that was not read whole: what is
-        // missing may be what says otherwise, and `next` types none of them
-        let ended = !noticed && store.end_unrecorded();
         // No bridge is connected to a service that just started; they come back on their own
         store.sessions.values_mut().for_each(|t| t.tools = false);
         // Who asked whom is not in the file: the questions kept there tell it again (MCR-291, review 17940)
@@ -5521,9 +5476,6 @@ impl Harness {
             // and without the parts left out: the next start finds a file it
             // reads whole, keeps no second copy, and still says what
             // happened. `write` does nothing in a run that kept no file
-            harness.write(&mut lock(&harness.store));
-        } else if ended {
-            // The ended tasks and the report of them, in one write (MCR-465)
             harness.write(&mut lock(&harness.store));
         }
         harness
@@ -9336,11 +9288,11 @@ impl Harness {
             if left.is_zero() {
                 return Err(STILL_LAUNCHING.into());
             }
-            #[cfg(test)]
-            self.pause("waits");
             if self.wait_for(left.min(RECORD_LOOK), there).is_some() {
                 return Ok(());
             }
+            #[cfg(test)]
+            self.pause("waited");
         }
     }
 
@@ -19413,8 +19365,9 @@ mod tests {
     /// (the `spawned` pause): a task with refs for it waits then (MCR-465),
     /// and nothing is queued, tracked or bound; once it is registered, the
     /// task is taken and its refs stand against those of the handover. The
-    /// launch goes on only after the assign said that it waits (the `waits`
-    /// pause); one that answers without a wait fails the test
+    /// launch goes on only after the assign waited for one whole look and
+    /// found no record (the `waited` pause); one that answers before that, or
+    /// looks again without waiting, fails the test
     #[cfg(unix)]
     #[test]
     fn refs_for_a_replacement_are_taken_once_it_is_registered_and_not_before() {
@@ -19434,10 +19387,13 @@ mod tests {
         let h = h;
         let assign = |id: &str| h.tool("task_assign", &json!({"session": id, "text": "Next", "refs": ["demo/w-2"]}));
         let (heard, go) = hold_at(&h, "spawned");
-        // Whichever comes first: the assign begins to wait, or it answers
-        let (came, first) = std::sync::mpsc::channel();
-        let waits = came.clone();
-        lock(&h.pauses).insert("waits", Box::new(move || waits.send(None).unwrap()));
+        // When the assign found no record and when it had waited for one look, or its answer
+        let (came, heard_of) = std::sync::mpsc::channel();
+        for at in ["unrecorded", "waited"] {
+            let came = came.clone();
+            lock(&h.pauses).insert(at, Box::new(move || came.send(Ok(Instant::now())).unwrap()));
+        }
+        let next = || heard_of.recv_timeout(crate::memory::tests::HEARD).unwrap();
         let (restarted, task) = std::thread::scope(|scope| {
             let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
@@ -19445,14 +19401,14 @@ mod tests {
             // The runner hosts the replacement; the service has not registered it
             let new = runner.last_spawned();
             let to = new.clone();
-            scope.spawn(move || came.send(Some(assign(&to))).unwrap());
-            let early = first.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            assert!(early.is_none(), "the assign answered before the session was registered: {early:?}");
+            scope.spawn(move || came.send(Err(assign(&to))).unwrap());
+            let [began, waited] = [(); 2].map(|_| next().expect("the assign answered before the session was registered"));
+            assert!(waited - began >= RECORD_LOOK, "it looked again without waiting");
             let store = lock(&h.store);
             assert!(!store.sessions.contains_key(&new) && !store.tasks.values().any(|t| t.session == new));
             drop(store);
             go.send(()).unwrap();
-            (restart.join().unwrap(), first.recv_timeout(crate::memory::tests::HEARD).unwrap().unwrap().unwrap())
+            (restart.join().unwrap(), next().unwrap_err().unwrap())
         });
         let new = restarted["id"].as_str().unwrap().to_string();
         assert_ne!(new, worker);
@@ -19695,177 +19651,52 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-465: the state file of an earlier build holds a row without a
-    /// profile, with a task typed (working) and one queued. The queued one
-    /// ends as failed at the start and its assigner is told why; nothing is
-    /// typed, by the timer, a hook or a message; the typed one ends with its
-    /// turn. The row stays, with what its hooks say, and takes no new task
+    /// MCR-465: the state file of an earlier build holds rows without a
+    /// profile, with tasks queued. The service leaves those queued, also over
+    /// a start, and types nothing there: not by the timer, after a turn end
+    /// or for a message. A task already typed ends with its turn, no new one
+    /// is taken, and the session's end ends the queued one
     #[cfg(unix)]
     #[test]
     fn a_row_without_a_profile_from_an_earlier_build_is_never_typed_into() {
         let (dir, cwd, runner, h) = unrecorded_rig();
-        let task = |id: &str, state: &str| Task { id: id.into(), session: "lead".into(), text: "do it".into(), state: state.into(), created: 1, started: 0, finished: 0, result: None, by: "boss".into(), told: false, refs: Vec::new() };
+        let task = |id: &str, session: &str, state: &str| Task { id: id.into(), session: session.into(), text: "do it".into(), state: state.into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false, refs: Vec::new() };
         h.update(|s| {
-            s.sessions.insert("boss".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
-            s.sessions.insert("lead".into(), Tracked { state: "working".into(), supervisor: Some("boss".into()), cwd: cwd.clone(), ..Tracked::default() });
-            s.tasks.insert("t1".into(), task("t1", "working"));
-            s.tasks.insert("t2".into(), task("t2", "queued"));
+            for (id, state) in [("lead", "working"), ("quiet", "unknown")] {
+                s.sessions.insert(id.into(), Tracked { state: state.into(), cwd: cwd.clone(), ..Tracked::default() });
+            }
+            for t in [task("t1", "lead", "working"), task("t2", "lead", "queued"), task("t3", "quiet", "queued")] {
+                s.tasks.insert(t.id.clone(), t);
+            }
         });
         drop(h);
         let mut h = Harness::open(&dir);
         h.record_wait = Some(crate::memory::tests::HEARD);
         *lock(&h.typed) = Some(Vec::new());
         let of = |id: &str| { let t = lock(&h.store).tasks[id].clone(); (t.state, t.result) };
-        assert_eq!(of("t2"), ("failed".to_string(), Some(UNRECORDED_TASK.to_string())));
-        assert_eq!(of("t1").0, "working");
-        assert!(lock(&h.store).notice.is_none());
-        h.tell_assigners();
-        let inbox: Vec<String> = lock(&h.store).messages.values().filter(|m| m.to == "boss").map(|m| m.text.clone()).collect();
-        assert!(matches!(&inbox[..], [one] if one.contains("t2") && one.contains("failed") && one.contains(UNRECORDED_TASK)), "{inbox:?}");
+        let queued = ("queued".to_string(), None);
         // Its turn ends, it is idle, and a message waits for it
         h.hook("lead", "Stop", &json!({"hook_event_name": "Stop", "last_assistant_message": "done"}));
         assert_eq!(of("t1"), ("completed".to_string(), Some("done".to_string())));
+        assert_eq!(lock(&h.store).sessions["lead"].state, "idle");
         h.update(|s| s.post(Message { to: "lead".into(), text: "hello".into(), ..Message::default() }));
-        h.pump("lead");
-        h.nudge("lead");
+        for id in ["lead", "quiet"] {
+            h.pump(id);
+            h.nudge(id);
+        }
         for args in [json!({"session": "lead", "text": "do it"}), json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]})] {
             assert_eq!(h.tool("task_assign", &args).unwrap_err(), NO_RECORD);
         }
         let why = h.tool("session_restart", &json!({"session": "lead", "force": true})).unwrap_err();
         assert!(why.contains("Only an agent session"), "{why}");
-        assert_eq!(typed_lines(&h, "lead"), Vec::<String>::new());
-        assert!(lock(&h.typed).as_ref().unwrap().iter().all(|(id, _)| id != "lead"), "not an Enter either");
-        assert_eq!(lock(&h.store).sessions["lead"].state, "idle");
-        assert_eq!(lock(&h.store).tasks.len(), 2);
+        assert_eq!((of("t2"), of("t3")), (queued.clone(), queued));
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "not an Enter either");
+        h.runner_event(&json!({"id": "lead", "event": "exited"}));
+        assert_eq!(of("t2"), ("failed".to_string(), Some("The session ended".to_string())));
+        assert_eq!(lock(&h.store).tasks.len(), 3);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// MCR-465 review: the root Supervisor (`by` empty) has no inbox, and an
-    /// assigner whose row is gone has none either. The operator is told of
-    /// their tasks by one report on the session, which the next opens neither
-    /// repeat nor lose, also when nothing else was written between them
-    #[cfg(unix)]
-    #[test]
-    fn a_task_of_the_supervisor_ended_at_open_is_reported_once() {
-        const TEXT: &str = "rotate the demo key";
-        let (dir, cwd, runner, h) = unrecorded_rig();
-        let task = |id: &str, state: &str, by: &str| Task { id: id.into(), session: "lead".into(), text: TEXT.into(), state: state.into(), created: 1, started: 0, finished: 0, result: None, by: by.into(), told: false, refs: Vec::new() };
-        h.update(|s| {
-            s.sessions.insert("boss".into(), Tracked { profile: "claude".into(), state: "working".into(), ..Tracked::default() });
-            s.sessions.insert("lead".into(), Tracked { state: "working".into(), supervisor: Some("boss".into()), cwd: cwd.clone(), ..Tracked::default() });
-            for t in [task("t1", "queued", ""), task("t2", "queued", "gone"), task("t3", "queued", "boss"), task("t4", "working", "")] {
-                s.tasks.insert(t.id.clone(), t);
-            }
-        });
-        drop(h);
-        let mut first = None;
-        for open in 1..=3 {
-            let h = Harness::open(&dir);
-            let store = lock(&h.store);
-            let of = |id: &str| { let t = &store.tasks[id]; (t.state.clone(), t.result.clone()) };
-            for id in ["t1", "t2", "t3"] {
-                assert_eq!(of(id), ("failed".to_string(), Some(UNRECORDED_TASK.to_string())), "open {open}");
-            }
-            assert_eq!(of("t4").0, "working");
-            let [told] = &store.reports[..] else { panic!("open {open}: {:?}", store.reports) };
-            assert_eq!((told.session.as_str(), told.kind.as_str(), told.cwd.as_str()), ("lead", "needs_human", cwd.as_str()));
-            assert!(["t1", "t2"].iter().all(|id| told.text.contains(id)) && !told.text.contains("t3") && !told.text.contains("t4"), "{}", told.text);
-            assert!(!told.text.contains(TEXT) && !store.sessions["lead"].attention.as_ref().unwrap().text.contains(TEXT));
-            assert_eq!(store.open_report("lead").map(|r| &r.id), Some(&told.id));
-            assert_eq!(first.get_or_insert_with(|| told.id.clone()), &told.id, "open {open}");
-            drop(store);
-            // Between the second and the third open the service also works and writes
-            if open == 2 {
-                h.tell_assigners();
-                h.update(|s| s.sessions.get_mut("lead").unwrap().state = "idle".into());
-                assert_eq!(lock(&h.store).messages.values().filter(|m| m.to == "boss").count(), 1);
-            }
-        }
-        // What the Supervisor gets when it asks
-        let h = Harness::open(&dir);
-        let seen = h.tool("task_status", &json!({"task": "t1"})).unwrap();
-        assert_eq!((seen["state"].as_str(), seen["result"].as_str()), (Some("failed"), Some(UNRECORDED_TASK)));
-        let listed = h.tool("reports_list", &json!({"open": true})).unwrap();
-        assert!(matches!(listed["reports"].as_array().map(Vec::as_slice), Some([one]) if one["session"] == "lead"), "{listed}");
-        drop(h);
-        drop(runner);
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    /// MCR-465 review: of a state file that was not read whole nothing is
-    /// ended and nothing reported, in memory or on disk, and such a task is
-    /// not typed in that run either. The next open that reads the file whole
-    /// ends it, once
-    #[cfg(unix)]
-    #[test]
-    fn a_state_file_not_read_whole_ends_no_task() {
-        use std::os::unix::fs::PermissionsExt;
-        let rights = |path: &Path, mode: u32| std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
-        // `kept`: whether the file could be kept aside; `again`: whether the next open too finds it not whole
-        for (what, change, kept, again) in [
-            ("a later schema", json!({"schema": STORE_SCHEMA + 1}), true, false),
-            ("a malformed entry", json!({"notes": "damaged"}), true, false),
-            ("a malformed entry, not kept aside", json!({"notes": "damaged"}), false, true),
-            ("layout 3, not kept aside", json!({"schema": 3}), false, false),
-        ] {
-            let (dir, cwd, runner, h) = unrecorded_rig();
-            h.update(|s| {
-                // What the two rows of an earlier build say of themselves: idle after a turn, or nothing yet
-                for (id, state) in [("lead", "idle"), ("quiet", "unknown")] {
-                    s.sessions.insert(id.into(), Tracked { state: state.into(), cwd: cwd.clone(), ..Tracked::default() });
-                    s.tasks.insert(format!("t-{id}"), Task { id: format!("t-{id}"), session: id.into(), text: "do it".into(), state: "queued".into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false, refs: Vec::new() });
-                }
-            });
-            drop(h);
-            let file = dir.join(STATE_FILE);
-            let on_disk = || serde_json::from_slice::<Value>(&std::fs::read(&file).unwrap()).unwrap();
-            let mut state = on_disk();
-            for (k, v) in change.as_object().unwrap() {
-                state[k.as_str()] = v.clone();
-            }
-            let before = state.to_string();
-            std::fs::write(&file, &before).unwrap();
-            if !kept {
-                rights(&dir, 0o500);
-            }
-            for open in 0..1 + usize::from(again) {
-                let h = Harness::open(&dir);
-                rights(&dir, 0o700);
-                let frozen = !kept && open == 0;
-                assert!(lock(&h.store).notice.is_some() && h.frozen == frozen, "{what}, open {open}");
-                *lock(&h.typed) = Some(Vec::new());
-                for id in ["lead", "quiet"] {
-                    h.pump(id);
-                    assert_eq!(typed_lines(&h, id), Vec::<String>::new(), "{what}, open {open}: typed into {id}");
-                }
-                h.tell_assigners();
-                let store = lock(&h.store);
-                assert!(store.tasks.len() == 2 && store.tasks.values().all(|t| t.state == "queued" && t.result.is_none()), "{what}, open {open}: {:?}", store.tasks);
-                assert!(store.reports.is_empty() && store.sessions["lead"].attention.is_none(), "{what}, open {open}: {:?}", store.reports);
-                drop(store);
-                if frozen {
-                    assert_eq!(std::fs::read_to_string(&file).unwrap(), before, "{what}");
-                } else {
-                    let now = on_disk();
-                    assert!(["t-lead", "t-quiet"].iter().all(|t| now["tasks"][t]["state"] == "queued") && now["reports"].as_array().is_none_or(Vec::is_empty), "{what}, open {open}: {now}");
-                }
-            }
-            // Read whole: both end, each session has one report, and a later open repeats nothing
-            let mut first = None;
-            for _ in 0..2 {
-                let h = Harness::open(&dir);
-                let store = lock(&h.store);
-                assert!(store.tasks.len() == 2 && store.tasks.values().all(|t| t.state == "failed" && t.result.as_deref() == Some(UNRECORDED_TASK)), "{what}: {:?}", store.tasks);
-                let told: Vec<_> = store.reports.iter().map(|r| (r.id.clone(), r.session.clone())).collect();
-                assert_eq!(told.iter().map(|(_, s)| s.as_str()).collect::<BTreeSet<_>>(), BTreeSet::from(["lead", "quiet"]), "{what}");
-                assert_eq!(told.len(), 2, "{what}");
-                assert_eq!(first.get_or_insert_with(|| told.clone()), &told, "{what}");
-            }
-            drop(runner);
-            let _ = std::fs::remove_dir_all(&dir);
-        }
     }
 
     /// MCR-465 review: what came between the last look at the session and the
