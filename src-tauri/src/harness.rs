@@ -52,15 +52,17 @@ const BIND_TRIES: usize = 3;
 /// run: the connect before the launches' lock, and the request and the whole
 /// list under it, together (MCR-446)
 const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
-/// How long `task_assign` and a hook wait for the launch that started their
-/// session to write the session's record (MCR-465). Between the two are the
-/// runner's reply and one store write, so 2 s, as a bind waits for the runner;
-/// well below the app's 10 s for a call and the agents' own limits for a tool
-/// (a hook's is 5 s)
+/// How long `task_assign` waits for the launch that started its session to
+/// write the session's record (MCR-465). Between the two are the runner's
+/// reply and one store write, so 2 s, as a bind waits for the runner; well
+/// below the app's 10 s for a call and the agents' own limits for a tool
 const RECORD_WAIT: Duration = Duration::from_secs(2);
 /// How often that wait looks whether the launches' lock is free: nothing
 /// tells it, while a record that is written wakes it at once
 const RECORD_LOOK: Duration = Duration::from_millis(100);
+/// How many hooks of one session are kept until its launch has written its
+/// record (`Early`, MCR-465): an agent reports a few in that time
+const EARLY_HOOKS: usize = 16;
 /// How long Close session waits for the runner's list when the session
 /// holds a managed worktree: the connect before the launches' lock, and the
 /// request and the whole list under it, together (MCR-233)
@@ -2247,6 +2249,16 @@ fn with_former(ids: &[String], more: impl IntoIterator<Item = String>) -> Vec<St
 const MAX_NOTE_TEXT: usize = 2000;
 const MAX_NOTE_HOURS: u64 = 336;
 
+/// The hooks a session reported before its launch wrote its record, with
+/// their payloads, in the order the service received them (MCR-465). They
+/// may hold a plan or a prompt: in memory only, never in a log or an answer
+#[derive(Default)]
+struct Early {
+    hooks: std::collections::VecDeque<(String, Value)>,
+    /// `Harness::launched` applies them now; a later hook goes behind them
+    applying: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Store {
@@ -2298,6 +2310,11 @@ struct Store {
     /// What the service left out, or could not read at all, when it last
     /// loaded this file, until the operator has seen it (MCR-99)
     notice: Option<StoreNotice>,
+    /// The sessions whose launch is under way, or whose early hooks are still
+    /// applied: their hooks are kept here and no task is claimed for them.
+    /// Opened before the spawn, closed by `Harness::launched` (MCR-465)
+    #[serde(skip)]
+    early: BTreeMap<String, Early>,
     /// Connected `mcr` bridges per session; `Tracked.tools` follows it
     #[serde(skip)]
     bridges: BTreeMap<String, usize>,
@@ -2755,8 +2772,9 @@ impl Store {
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
         // Never into a conversation the session did not start (MCR-179), nor
         // into a session without a profile, which would pass for a shell: a
-        // task an earlier build queued there stays queued (MCR-465)
-        let ready = self.sessions.get(session).is_some_and(|t| {
+        // task an earlier build queued there stays queued (MCR-465). Nor
+        // before its early hooks are applied: one may be a permission prompt (D6)
+        let ready = !self.early.contains_key(session) && self.sessions.get(session).is_some_and(|t| {
             registered(t) && t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
         });
         if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
@@ -5393,8 +5411,10 @@ impl crate::upgrade::RunnerRestart for Harness {
         runner::ensure(&runner_socket(&self.dir)).map(drop)
     }
     fn resume(&self, plan: Resume) -> Result<String, String> {
-        let _lifecycle = lock(&self.worktree_lifecycle);
-        self.restart_launch(plan).map(|new| new["id"].as_str().unwrap_or("").to_string())
+        let lifecycle = lock(&self.worktree_lifecycle);
+        let started = self.restart_launch(plan);
+        self.launched(lifecycle);
+        started.map(|new| new["id"].as_str().unwrap_or("").to_string())
     }
     fn give_up(&self, id: &str) {
         // As if it had ended now, whoever took it out of `restarting` (a
@@ -6041,12 +6061,16 @@ impl Harness {
         // again with it (r6, 3)
         let started = {
             self.not_while_runner_restarts()?;
-            let _lifecycle = lock(&self.worktree_lifecycle);
+            let lifecycle = lock(&self.worktree_lifecycle);
             self.not_while_runner_restarts()?;
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), None, true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default())?),
+                None => {
+                    let new = self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), None, true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default());
+                    self.launched(lifecycle);
+                    Ok(new?)
+                }
             }
         };
         match started {
@@ -6092,7 +6116,7 @@ impl Harness {
     /// old process is ended.
     fn restart(&self, id: &str, force: bool, refresh: bool) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
         // A bare Supervisor of an earlier build restarts as its role, perhaps
         // on another agent (MCR-406): that agent is looked for in the folder
@@ -6107,7 +6131,9 @@ impl Harness {
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
-        self.restart_launch(plan)
+        let started = self.restart_launch(plan);
+        self.launched(lifecycle);
+        started
     }
 
     /// No other launch while the person's runner restart runs (MCR-251 S3):
@@ -6461,10 +6487,12 @@ impl Harness {
             // Whatever the answer, `worktrees::create` decides on its own
             let _ = self.resolve(Path::new(repo));
         }
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         // A restart of the runner may have begun while this waited for the lock
         self.not_while_runner_restarts()?;
-        self.launch_as(req, dir.as_deref(), supervisor, pinned, None, None, origin, declared)
+        let started = self.launch_as(req, dir.as_deref(), supervisor, pinned, None, None, origin, declared);
+        self.launched(lifecycle);
+        started
     }
 
     /// `path` with every link resolved, from the disk
@@ -6490,6 +6518,63 @@ impl Harness {
         }
         crate::worktrees::folder_text(&dir)?;
         Ok(dir)
+    }
+
+    /// The end of every launch, done or failed: what its session reported
+    /// before its record was there is applied (MCR-465), and dropped when no
+    /// record was written. The launches' lock is let go of first, as applying
+    /// a hook asks the disk and types (MCR-447); while it is held, a session
+    /// not yet applied is this launch's own.
+    fn launched(&self, lifecycle: std::sync::MutexGuard<'_, ()>) {
+        let mut mine = Vec::new();
+        {
+            let mut store = lock(&self.store);
+            let Store { early, sessions, .. } = &mut *store;
+            early.retain(|id, _| sessions.contains_key(id));
+            for (id, kept) in early.iter_mut().filter(|(_, kept)| !kept.applying) {
+                kept.applying = true;
+                mine.push(id.clone());
+            }
+        }
+        drop(lifecycle);
+        for id in mine {
+            while let Some((event, payload)) = self.next_early(&id) {
+                #[cfg(test)]
+                self.pause("applying");
+                self.apply(&id, &event, &payload);
+            }
+            self.pump(&id);
+            self.nudge(&id);
+        }
+    }
+
+    /// The next hook kept for a session. After the last one its hooks are no
+    /// longer kept, decided under the same lock
+    fn next_early(&self, session: &str) -> Option<(String, Value)> {
+        let mut store = lock(&self.store);
+        let next = store.early.get_mut(session)?.hooks.pop_front();
+        if next.is_none() {
+            store.early.remove(session);
+        }
+        next
+    }
+
+    /// Keeps a hook of a session that has no record yet, or whose earlier
+    /// hooks are still applied; false when it is to be applied now. Over the
+    /// limit the whole list goes, never a part of it: a start without the
+    /// prompt that followed it would let a task be typed there (D6). With the
+    /// record there is no limit: the list is about to be applied, and its
+    /// start may be already
+    fn keep_early(&self, session: &str, event: &str, payload: &Value) -> bool {
+        let mut store = lock(&self.store);
+        let recorded = store.sessions.contains_key(session);
+        let Some(kept) = store.early.get_mut(session) else { return false };
+        if recorded || kept.hooks.len() < EARLY_HOOKS {
+            kept.hooks.push_back((event.to_string(), payload.clone()));
+        } else {
+            store.early.remove(session);
+        }
+        true
     }
 
     // Each argument is settled by a caller and never read from `req` (the
@@ -7012,6 +7097,8 @@ impl Harness {
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
+        // And its first hook finds where it is kept (MCR-465)
+        lock(&self.store).early.insert(id.clone(), Early::default());
         let spawn = self.runner(json!({
             "op": "spawn",
             "id": id,
@@ -7672,7 +7759,7 @@ impl Harness {
         }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
-            if !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
+            if s.early.contains_key(session) || !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
             let mut from: Vec<String> = Vec::new();
@@ -8421,7 +8508,7 @@ impl Harness {
             let found = self.resolve(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
             crate::worktrees::allowed(&found, Some(Path::new(&home)), &self.launch_home()?)?;
         }
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         // A restart of the runner may have begun while this waited for the lock
         self.not_while_runner_restarts()?;
         let sessions = self.runner_sessions()?;
@@ -8502,7 +8589,9 @@ impl Harness {
         let created = self.launch_as(&json!({
             "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
             "task": args["task"], "supervisor": me, "by": me,
-        }), dir.as_deref(), false, launch, None, Some(below), Origin::Agent, declared)?;
+        }), dir.as_deref(), false, launch, None, Some(below), Origin::Agent, declared);
+        self.launched(lifecycle);
+        let created = created?;
         let mut out = Self::brief(&created);
         out["task"] = created["task"].clone();
         if !lowered.is_empty() {
@@ -9345,9 +9434,18 @@ impl Harness {
         // The Antigravity plugin's hooks change nothing yet (MCR-319): the
         // rules that read them come with the next slice, and until then a
         // plugin somebody installed by hand must not reach the generic rules
-        if event == crate::agent_plugin::HOOK {
+        if event == crate::agent_plugin::HOOK || self.keep_early(session, event, payload) {
             return;
         }
+        if self.apply(session, event, payload) {
+            self.pump(session);
+            self.nudge(session);
+        }
+    }
+
+    /// Applies a hook to its session's record; whether the session may take
+    /// its next task or message now
+    fn apply(&self, session: &str, event: &str, payload: &Value) -> bool {
         // Whether a Codex turn end is the session's own thread or a subagent's
         let mut payload = payload.clone();
         // An OpenCode conversation dates itself by its id, here by the
@@ -9427,10 +9525,7 @@ impl Harness {
         if foreign {
             self.tell_foreign(session);
         }
-        if ready {
-            self.pump(session);
-            self.nudge(session);
-        }
+        ready
     }
 
     /// Terminal events from the runner: exits, and notifications of sessions
@@ -10699,12 +10794,6 @@ impl Harness {
                     // A hook speaks for the session its process runs in, whatever it says
                     ("hook", Caller::Session { id, .. }) => {
                         let event = req["event"].as_str().unwrap_or("");
-                        // One of a session whose launch has not written its row
-                        // yet would find none and be lost, and a start comes once
-                        // (MCR-465). It is applied whatever the wait says
-                        if !lock(&self.store).sessions.contains_key(id) {
-                            let _ = self.recorded(id);
-                        }
                         self.hook(id, event, &served_payload(event, &req["payload"], *depth));
                         Ok(json!({}))
                     }
@@ -18961,6 +19050,9 @@ mod tests {
         /// The process the sessions it spawned are listed with, so that one a
         /// test connects from speaks for them; 0 for none
         pid: Arc<AtomicUsize>,
+        /// The next spawn starts its session and then answers with an error,
+        /// once the sender is used or dropped; other requests go on meanwhile
+        lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
     #[cfg(unix)]
@@ -18970,7 +19062,8 @@ mod tests {
             let held: HeldOp = Arc::default();
             let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
             let pid: Arc<AtomicUsize> = Arc::default();
-            let (hold, seen, folder, process) = (held.clone(), spawned.clone(), cwd.to_string(), pid.clone());
+            let lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::default();
+            let (hold, seen, folder, process, losing) = (held.clone(), spawned.clone(), cwd.to_string(), pid.clone(), lost.clone());
             let server = std::thread::spawn(move || {
                 let hung_up: Arc<Mutex<BTreeSet<String>>> = Arc::default();
                 for stream in listener.incoming() {
@@ -19001,6 +19094,13 @@ mod tests {
                         "hello" => json!({"protocol": runner::PROTOCOL}),
                         "spawn" => {
                             seen.lock().unwrap().push(req.clone());
+                            if let Some(go) = losing.lock().unwrap().take() {
+                                std::thread::spawn(move || {
+                                    let _ = go.recv();
+                                    let _ = writeln!(stream, "{}", json!({"error": "The spawn failed"}));
+                                });
+                                continue;
+                            }
                             json!({})
                         }
                         "signal" => {
@@ -19028,7 +19128,7 @@ mod tests {
                     writeln!(stream, "{out}").unwrap();
                 }
             });
-            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid }
+            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid, lost }
         }
         /// The next `op` request is held: told with it, answered once the sender is used or dropped
         fn hold(&self, op: &'static str) -> (std::sync::mpsc::Receiver<Value>, std::sync::mpsc::Sender<()>) {
@@ -19546,63 +19646,256 @@ mod tests {
         }
     }
 
-    /// MCR-465 review: the agent reports its only start between the spawn and
-    /// the record, over the hook's own connection. The hook waits for the
-    /// record as the task does, so the session becomes idle and the task is
-    /// typed, once. A hook of a session that has no record and gets none is
-    /// answered without a wait while no launch is under way
+    /// One hook of the session that runs in this process, over a connection
+    /// of its own, answered before this returns
+    #[cfg(unix)]
+    fn send(h: &Harness, event: &str, payload: &Value) {
+        let (mut agent, service) = Stream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| h.handle(service, now_ms()));
+            writeln!(agent, "{}", json!({"op": "hook", "session": "any", "event": event, "payload": payload})).unwrap();
+            let mut answer = String::new();
+            BufReader::new(agent.try_clone().unwrap()).read_line(&mut answer).unwrap();
+            drop(agent);
+            served.join().unwrap().unwrap();
+            assert_eq!(answer, "{}\n");
+        });
+    }
+
+    /// A hook of the session spawned last, in the conversation its launch gave it
+    #[cfg(unix)]
+    fn report(h: &Harness, runner: &HeldRunner, event: &str, more: Value) {
+        let line = runner.spawned.lock().unwrap().last().unwrap()["argv"].to_string();
+        let conversation = line.split(|c: char| !c.is_ascii_hexdigit() && c != '-').find(|word| word.len() == 36).unwrap().to_string();
+        let mut payload = json!({"hook_event_name": event, "session_id": conversation});
+        payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        send(h, event, &payload);
+    }
+
+    /// MCR-465 review: a start and then a permission prompt, both reported
+    /// before the record. The prompt stands, whatever the older start says, so
+    /// no task is given and nothing is typed (D6)
     #[cfg(unix)]
     #[test]
-    fn a_start_reported_before_the_record_still_lets_the_task_be_typed() {
+    fn a_prompt_reported_before_the_record_stands_over_the_start_before_it() {
         let (dir, cwd, runner, h) = unrecorded_rig();
         runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
-        let start = |conversation: &str| {
-            let (mut agent, service) = Stream::pair().unwrap();
-            std::thread::scope(|scope| {
-                let served = scope.spawn(|| h.handle(service, now_ms()));
-                let payload = json!({"hook_event_name": "SessionStart", "session_id": conversation, "source": "startup"});
-                writeln!(agent, "{}", json!({"op": "hook", "session": "any", "event": "SessionStart", "payload": payload})).unwrap();
-                let mut answer = String::new();
-                BufReader::new(agent.try_clone().unwrap()).read_line(&mut answer).unwrap();
-                drop(agent);
-                served.join().unwrap().unwrap();
-                assert_eq!(answer, "{}\n");
-            });
-        };
         let (spawned, go) = hold_at(&h, "spawned");
-        let (id, conversation) = std::thread::scope(|scope| {
-            let (go, h, start) = (go, &h, &start);
+        std::thread::scope(|scope| {
+            let go = go;
             let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
             spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            let id = runner.last_spawned();
-            // The conversation the launch gave its agent: a UUID on its line
-            let line = runner.spawned.lock().unwrap().last().unwrap()["argv"].to_string();
-            let conversation = line.split(|c: char| !c.is_ascii_hexdigit() && c != '-').find(|word| word.len() == 36).unwrap().to_string();
-            let (waiting, _) = hold_at(h, "unrecorded");
-            let to = id.clone();
-            let given = scope.spawn(move || h.tool("task_assign", &json!({"session": to, "text": "One"})).unwrap());
-            waiting.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            let (waiting, _) = hold_at(h, "unrecorded");
-            let own = conversation.clone();
-            let hook = scope.spawn(move || start(&own));
-            waiting.recv_timeout(crate::memory::tests::HEARD).expect("the hook did not wait for the record");
-            assert!(!lock(&h.store).sessions.contains_key(&id));
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            report(&h, &runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            assert!(lock(&h.store).sessions.is_empty());
             go.send(()).unwrap();
-            hook.join().unwrap();
-            given.join().unwrap();
             launch.join().unwrap();
-            (id, conversation)
         });
+        let id = runner.last_spawned();
+        let t = lock(&h.store).sessions[&id].clone();
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.kind)), ("waiting", Some("permission".into())));
+        let refused = h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap_err();
+        assert!(refused.contains("waiting for the operator"), "{refused}");
         h.pump(&id);
+        assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: the agent reports its only start, and the record comes
+    /// later than `RECORD_WAIT` after it. A task given then is typed, for each
+    /// launch an agent or the operator can ask for
+    #[cfg(unix)]
+    #[test]
+    fn a_start_reported_long_before_the_record_lets_a_later_task_be_typed() {
+        for way in ["session_create", "executor_create", "session_restart"] {
+            let (dir, cwd, runner, mut h) = unrecorded_rig();
+            h.record_wait = None;
+            let h = h;
+            h.update(|s| s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "working".into(), cwd: cwd.clone(), ..Tracked::default() }));
+            let old = (way == "session_restart").then(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap()["id"].clone());
+            runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+            let (spawned, go) = hold_at(&h, "spawned");
+            std::thread::scope(|scope| {
+                let go = go;
+                let launch = scope.spawn(|| match way {
+                    "session_create" => h.tool(way, &json!({"profile": "claude", "cwd": cwd})),
+                    "executor_create" => h.agent_tool("lead", way, &json!({"profile": "claude", "name": "worker"})),
+                    _ => h.tool(way, &json!({"session": old, "force": true})),
+                }.unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+                std::thread::sleep(RECORD_WAIT + RECORD_LOOK);
+                go.send(()).unwrap();
+                launch.join().unwrap();
+            });
+            let id = runner.last_spawned();
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            // An executor is told first whose it is; its turn end lets the task in
+            if way == "executor_create" {
+                report(&h, &runner, "Stop", json!({"last_assistant_message": "read"}));
+            }
+            assert_eq!(typed_lines(&h, &id).last().map(String::as_str), Some("One"), "{way}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-465 review: while the early hooks are applied, nothing is claimed
+    /// between a start and the prompt behind it, neither a task nor a message
+    /// notice, and a hook that comes meanwhile is applied after them: its
+    /// turn end lets the task in, once, where the prompt would have stood last
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_comes_while_the_early_ones_are_applied_is_applied_after_them() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        let id = std::thread::scope(|scope| {
+            let (go, start, h, runner) = (go, start, &h, &runner);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            report(h, runner, "SessionStart", json!({"source": "startup"}));
+            report(h, runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            assert!(h.worktree_lifecycle.try_lock().is_ok(), "applied under the launches' lock");
+            let id = runner.last_spawned();
+            assert_eq!(h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap()["state"], "queued");
+            let (applying, prompt) = hold_at(h, "applying");
+            start.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            // The start is applied, the prompt is on the screen and not yet on the record
+            assert_eq!(lock(&h.store).sessions[&id].state, "idle");
+            h.pump(&id);
+            h.notice(&id, "A message".into());
+            assert_eq!(typed_lines(h, &id), Vec::<String>::new(), "typed at the permission prompt");
+            report(h, runner, "Stop", json!({"last_assistant_message": "done"}));
+            assert_eq!(lock(&h.store).sessions[&id].state, "idle", "applied before the prompt");
+            assert_eq!(typed_lines(h, &id), Vec::<String>::new());
+            prompt.send(()).unwrap();
+            launch.join().unwrap();
+            id
+        });
         assert_eq!(typed_lines(&h, &id), ["One"]);
-        assert_eq!(lock(&h.store).tasks.values().map(|t| t.state.clone()).collect::<Vec<_>>(), ["working"]);
-        assert_eq!(lock(&h.store).sessions[&id].agent_session, Some(conversation.clone()));
-        // Its record is lost: no launch is under way, so none comes
-        h.update(|s| s.sessions.remove(&id));
-        let (waited, _) = hold_at(&h, "waited");
-        start(&conversation);
-        assert!(waited.try_recv().is_err(), "it waited with no launch under way");
-        assert!(!lock(&h.store).sessions.contains_key(&id));
+        let store = lock(&h.store);
+        assert_eq!((store.sessions[&id].state.as_str(), store.sessions[&id].attention.is_none()), ("working", true));
+        assert!(store.early.is_empty());
+        drop(store);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: as many early hooks as are kept are all applied. One
+    /// more, and none is, not the start alone: the task stays queued, and the
+    /// session's next hook after the record counts as ever
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_over_the_limit_are_dropped_as_a_whole() {
+        for over in [false, true] {
+            let (dir, cwd, runner, h) = unrecorded_rig();
+            runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+            let (spawned, go) = hold_at(&h, "spawned");
+            std::thread::scope(|scope| {
+                let go = go;
+                let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                let (registered, on) = hold_at(&h, "registered");
+                report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+                for _ in 0..EARLY_HOOKS - 2 + usize::from(over) {
+                    report(&h, &runner, "PostToolUse", json!({"tool_name": "Read"}));
+                }
+                report(&h, &runner, "Stop", json!({"last_assistant_message": "ready"}));
+                go.send(()).unwrap();
+                registered.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                if !over {
+                    // With the record there, one more is no longer too many
+                    report(&h, &runner, "Stop", json!({"last_assistant_message": "ready"}));
+                }
+                on.send(()).unwrap();
+                launch.join().unwrap();
+            });
+            let id = runner.last_spawned();
+            let t = lock(&h.store).sessions[&id].clone();
+            assert_eq!((t.state.as_str(), t.hooked), if over { ("starting", false) } else { ("idle", true) });
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            let typed = if over { Vec::new() } else { vec!["One".to_string()] };
+            assert_eq!(typed_lines(&h, &id), typed);
+            report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+            assert_eq!(typed_lines(&h, &id), ["One"]);
+            assert!(lock(&h.store).early.is_empty());
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-465 review: a launch that fails with its session already running
+    /// writes no record. What the session reported is dropped, also what it
+    /// reports after that, and nothing of it is left in memory or in a row
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_of_a_launch_that_fails_are_dropped() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (fail, failing) = std::sync::mpsc::channel();
+        *runner.lost.lock().unwrap() = Some(failing);
+        std::thread::scope(|scope| {
+            let fail = fail;
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})));
+            let until = Instant::now() + crate::memory::tests::HEARD;
+            while runner.spawned.lock().unwrap().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            assert_eq!(lock(&h.store).early[&runner.last_spawned()].hooks.len(), 1);
+            fail.send(()).unwrap();
+            assert!(launch.join().unwrap().unwrap_err().contains("The spawn failed"));
+        });
+        assert!(lock(&h.store).early.is_empty());
+        report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        let store = lock(&h.store);
+        assert!(store.early.is_empty() && store.sessions.is_empty());
+        drop(store);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: the session ends after its record is written and before
+    /// its early start is applied. It stays ended, the task queued for it has
+    /// failed with it, and nothing is typed
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_of_a_session_that_ended_change_nothing() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        std::thread::scope(|scope| {
+            let (go, start) = (go, start);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = runner.last_spawned();
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": id, "exit": 0}));
+            start.send(()).unwrap();
+            launch.join().unwrap();
+        });
+        let id = runner.last_spawned();
+        assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
+        let store = lock(&h.store);
+        assert_eq!(store.sessions[&id].state, ENDED);
+        assert_eq!(store.tasks.values().map(|t| t.state.as_str()).collect::<Vec<_>>(), ["failed"]);
+        assert!(store.early.is_empty());
+        drop(store);
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);

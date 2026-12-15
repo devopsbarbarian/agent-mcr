@@ -1004,6 +1004,7 @@ Ties a hosted session to the work items it works on, two ways: what the one who 
 **A task for a session without a record** (MCR-465). The runner hosts a session from its spawn, and some are never registered (the spawn's reply was lost). A task for one would be typed with no proof of readiness or of the conversation, so `assign` queues only for a registered session, with refs or without, and makes no row for another.
 
 - A launch holds `worktree_lifecycle` from before its spawn until its record is written. `recorded` relies on it: a free lock and no record means that none comes.
+- Hooks that arrive before the record are kept in memory and applied in their order once it is there, before any task is claimed: a lost start would leave a task queued for ever, and one applied late would clear a newer permission prompt (D6).
 - Known limits: a task that an earlier build queued on a row without a profile stays queued and is never typed, and nobody is told. A session without a record cannot be adopted ([MCR-477](https://teob.atlassian.net/browse/MCR-477)).
 
 **Dated events, never state** (review r1 of PR #96, design MCR-427 comment 19281). What the harness sees is not what is true now: other installs write to memory too, replies come late, the pane's rows are kept 30 s. So the harness never says who holds an item; memory's own row says that, as memory gives it. What it keeps is a fact that cannot go stale-wrong: "session X called claim on demo/w-5 at T".
