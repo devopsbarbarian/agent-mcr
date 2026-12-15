@@ -8850,6 +8850,18 @@ impl Harness {
         Ok(())
     }
 
+    /// Where an executor starts when its creator names no folder: only the one
+    /// the creator was started in. Every launch resolves its folder before it is
+    /// recorded as `home`, so a `home` that resolves to another path has been
+    /// moved or replaced by a link since (MCR-508). Stricter than
+    /// `executor_folder`, which a folder below `home` passes. Compares paths only
+    fn own_folder(dir: &Path, home: &str) -> Result<(), String> {
+        if dir != Path::new(home) {
+            return Err(format!("Refused: the path of your folder ({home}) now leads to another folder than the one this session was started in. Ask the operator to put the folder back, or to start this session again."));
+        }
+        Ok(())
+    }
+
     /// `executor_create` for `me`. Whether it works below a delivering lead
     /// is asked once: the ceiling's denies, the ceiling's mark and the line
     /// all follow that one answer (MCR-407 review round 8, P2-1). It is asked
@@ -8877,7 +8889,12 @@ impl Harness {
                 Self::executor_folder(&dir, &home)?;
                 Some(dir)
             }
-            None if args["worktree"].is_null() && !home.is_empty() => Some(self.resolve(Path::new(&home)).map_err(|e| format!("{home}: {e}"))?),
+            None if args["worktree"].is_null() => {
+                let dir = self.launch_dir(&self.launch_home()?, &home).map_err(|_| format!("Refused: your folder ({home}) is not there or cannot be read now. Ask the operator to put it back, or to start this session again."))?;
+                Self::own_folder(&dir, &home)?;
+                Some(dir)
+            }
+            // `worktrees::create` keeps the checkout in the caller's folder
             None => None,
         };
         // `worktrees::create` resolves the repository again and decides on that
@@ -8899,9 +8916,12 @@ impl Harness {
                 // again: a link may name another folder by now
                 wanted.map(str::to_owned)
             }
-            None if !args["worktree"].is_null() => None,
-            // `launch_as` refuses it when its path is not the one resolved above
-            _ => Some(home.to_string()),
+            // `launch_as` resolves it again and refuses it when it leads elsewhere by now
+            Some(dir) => {
+                Self::own_folder(dir, home)?;
+                Some(home.to_string())
+            }
+            None => None,
         };
         let own_adapter = lock(&self.store).sessions.get(me).map(|t| t.profile.clone());
         let profile = args["profile"].as_str().filter(|p| !p.is_empty()).or(own_adapter.as_deref()).or(mine["meta"]["profile"].as_str()).unwrap_or("").to_string();
@@ -29193,6 +29213,193 @@ mod tests {
             assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
             std::fs::remove_file(&sub).unwrap();
             std::fs::create_dir(&sub).unwrap();
+        }
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// The folder `at` moved to `to`, and a link to `target` put in its place
+    #[cfg(unix)]
+    fn replace_by_link(at: &Path, to: &Path, target: &Path) {
+        std::fs::rename(at, to).unwrap();
+        std::os::unix::fs::symlink(target, at).unwrap();
+    }
+
+    /// MCR-508: a caller whose own folder was replaced by a link gets no
+    /// executor in the link's target, whether it names no folder, its own, one
+    /// below it or a repository there. Refused before the launches' lock
+    #[test]
+    #[cfg(unix)]
+    fn a_callers_folder_replaced_by_a_link_starts_no_executor() {
+        let (dir, work, runner, h) = folder_rig();
+        let (outside, moved) = (dir.join("outside"), dir.join("moved"));
+        std::fs::create_dir(outside.join("sub")).unwrap();
+        crate::worktrees::tests::init(&outside.join("repo"));
+        crate::worktrees::tests::init(&work.join("repo"));
+        let own = "now leads to another folder";
+        let mut targets = vec![("another folder", outside.clone()), ("the same folder, moved", moved.clone())];
+        if cfg!(target_os = "macos") {
+            targets.push(("a folder macOS guards", "/Volumes".into()));
+        }
+        for (what, target) in targets {
+            replace_by_link(&work, &moved, &target);
+            let mut asks = vec![(json!({"profile": "claude"}), own), (json!({"profile": "claude", "cwd": ""}), own), (json!({"profile": "claude", "cwd": work}), "an executor starts in your folder")];
+            if target.join("sub").is_dir() {
+                asks.push((json!({"profile": "claude", "cwd": work.join("sub")}), "an executor starts in your folder"));
+                let tree = json!({"repo": work.join("repo"), "branch": "lane", "base": "main"});
+                asks.push((json!({"profile": "claude", "worktree": tree}), "Git worktrees must stay in your folder"));
+                asks.push((json!({"profile": "claude", "cwd": work.join("sub"), "worktree": tree}), "an executor starts in your folder"));
+            }
+            let held = lock(&h.worktree_lifecycle);
+            let answers: Vec<_> = asks.into_iter().map(|(args, why)| (start_beside(&h, Some("lead"), args.clone()).recv_timeout(Duration::from_secs(5)), args, why)).collect();
+            drop(held);
+            for (answer, args, why) in answers {
+                assert!(matches!(&answer, Ok(Err(e)) if e.contains(why) && !e.contains(target.to_str().unwrap())), "{what}, {args}: {answer:?}");
+            }
+            std::fs::remove_file(&work).unwrap();
+            std::fs::rename(&moved, &work).unwrap();
+        }
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        // The folder is back, and so is the default
+        h.agent_tool("lead", "executor_create", &json!({"profile": "claude"})).unwrap();
+        assert_eq!(runner.spawned.lock().unwrap().last().unwrap()["cwd"], json!(work));
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-508: the caller's folder is replaced after its check, before the
+    /// launch resolves it for the second time
+    #[test]
+    #[cfg(unix)]
+    fn a_callers_folder_replaced_after_its_check_starts_no_executor() {
+        let (dir, work, runner, h) = folder_rig();
+        let (times, folder, moved, target) = (AtomicUsize::new(0), work.clone(), dir.join("moved"), dir.join("outside"));
+        *lock(&h.resolve_probe) = Some(Arc::new(move |_: &Harness, path: &Path| {
+            if path == folder && times.fetch_add(1, Ordering::SeqCst) == 1 {
+                replace_by_link(&folder, &moved, &target);
+            }
+        }));
+        let out = start_beside(&h, Some("lead"), json!({"profile": "claude"})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+        *lock(&h.resolve_probe) = None;
+        assert!(out.as_ref().is_err_and(|e| e.contains("became another folder")), "{out:?}");
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-508: the folder checked before the launches' lock is checked against
+    /// the runner's row under it too: here the row names a link to the folder
+    /// that the service's record names. A record that is a link itself, which
+    /// no launch writes, is refused as well
+    #[test]
+    #[cfg(unix)]
+    fn a_callers_folder_is_checked_against_the_runners_row_too() {
+        let dir = socket_test_dir("mcr-508-");
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let dir = dunce::canonicalize(&dir).unwrap();
+        let (work, link) = (dir.join("work"), dir.join("link"));
+        std::os::unix::fs::symlink(&work, &link).unwrap();
+        let runner = HeldRunner::start(&dir, link.to_str().unwrap());
+        let h = Arc::new(Harness::open(&dir));
+        for recorded in [&work, &link] {
+            h.update(|s| {
+                s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: recorded.display().to_string(), ..Tracked::default() });
+            });
+            let out = start_beside(&h, Some("lead"), json!({"profile": "claude"})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            assert!(out.as_ref().is_err_and(|e| e.contains("now leads to another folder")), "{recorded:?}: {out:?}");
+        }
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-508: a caller whose own folder is gone, or is a file by now, is told
+    /// so in plain words, before the launches' lock
+    #[test]
+    #[cfg(unix)]
+    fn a_callers_folder_that_is_gone_is_refused_in_plain_words() {
+        let (dir, work, runner, h) = folder_rig();
+        let held = lock(&h.worktree_lifecycle);
+        std::fs::remove_dir_all(&work).unwrap();
+        for what in ["gone", "a file"] {
+            let out = start_beside(&h, Some("lead"), json!({"profile": "claude"})).recv_timeout(Duration::from_secs(5)).expect("the call answers");
+            assert!(out.as_ref().is_err_and(|e| e.contains("is not there or cannot be read now") && !e.contains("os error")), "{what}: {out:?}");
+            std::fs::write(&work, "").unwrap();
+        }
+        drop(held);
+        assert!(runner.spawned.lock().unwrap().is_empty());
+        drop(runner);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-508: however a launch's folder is written, the path recorded for the
+    /// session resolves to itself, so its own folder is never refused: the
+    /// `\\?\` form on Windows, upper case where the volume ignores case
+    #[test]
+    fn a_recorded_folder_resolves_to_itself() {
+        let dir = socket_test_dir("mcr-508-");
+        std::fs::create_dir_all(dir.join("work")).unwrap();
+        let h = Harness::open(&dir);
+        let work = dir.join("work");
+        let mut asked = vec![work.clone(), std::fs::canonicalize(&work).unwrap(), dir.join("WORK"), work.join(".")];
+        asked.retain(|p| p.is_dir());
+        assert!(asked.len() > 3 || !cfg!(windows));
+        for path in asked {
+            let recorded = h.launch_dir(&dir, path.to_str().unwrap()).unwrap().display().to_string();
+            assert_eq!(recorded, dunce::canonicalize(&work).unwrap().display().to_string(), "{path:?}");
+            Harness::own_folder(&h.launch_dir(&dir, &recorded).unwrap(), &recorded).unwrap();
+        }
+        drop(h);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// MCR-508: a session started through a link, or by another spelling of its
+    /// folder, or from History, is recorded with the folder that led to, by the
+    /// runner and the service. Its executors start there, also once the link
+    /// leads elsewhere; a caller in a folder that macOS guards, where the
+    /// operator started it, has them there too
+    #[test]
+    #[cfg(unix)]
+    fn an_executor_without_a_folder_starts_where_its_caller_was_started() {
+        let (dir, work, runner, mut h) = folder_rig();
+        Arc::get_mut(&mut h).unwrap().launch_home = Some(dir.join("home"));
+        let link = dir.join("link");
+        let point = |target: &Path| {
+            let _ = std::fs::remove_file(&link);
+            std::os::unix::fs::symlink(target, &link).unwrap();
+        };
+        let start = |by: &str| {
+            h.agent_tool(by, "executor_create", &json!({"profile": "claude"})).unwrap();
+            runner.spawned.lock().unwrap().last().unwrap()["cwd"].clone()
+        };
+        point(&work);
+        let caller = h.tool("session_create", &json!({"profile": "claude", "cwd": link})).unwrap()["id"].as_str().unwrap().to_string();
+        assert_eq!(runner.spawned.lock().unwrap().last().unwrap()["cwd"], json!(work));
+        assert_eq!(lock(&h.store).sessions[&caller].cwd, work.display().to_string());
+        assert_eq!(start(&caller), json!(work));
+        point(&dir.join("outside"));
+        assert_eq!(start(&caller), json!(work), "the moved link was followed");
+        // Back by a detour
+        std::os::unix::fs::symlink(&work, dir.join("detour")).unwrap();
+        point(&dir.join("detour"));
+        assert_eq!(start(&caller), json!(work));
+        point(&work);
+        let conversation = "0b5c1d2e-1111-4000-a000-000000000508";
+        let project = dir.join("home/.claude/projects/-w");
+        std::fs::create_dir_all(&project).unwrap();
+        std::fs::write(project.join(format!("{conversation}.jsonl")), format!("{}\n", json!({"type": "user", "cwd": link, "sessionId": conversation, "message": {"role": "user", "content": "go"}}))).unwrap();
+        let text = work.to_str().unwrap();
+        let mut asks = vec![json!({"resume": conversation})];
+        // `/tmp` and `/private/tmp`, and upper case, where they name this folder
+        asks.extend([text.trim_start_matches("/private").to_string(), dir.join("WORK").display().to_string()].into_iter().filter(|p| Path::new(p).is_dir()).map(|p| json!({"profile": "claude", "cwd": p})));
+        for ask in asks {
+            let caller = h.tool("session_create", &ask).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(lock(&h.store).sessions[&caller].cwd, text, "{ask}");
+            assert_eq!(start(&caller), json!(work), "{ask}");
+        }
+        if cfg!(target_os = "macos") {
+            let guarded = h.tool("session_create", &json!({"profile": "claude", "cwd": "/Volumes"})).unwrap()["id"].as_str().unwrap().to_string();
+            assert_eq!(start(&guarded), json!("/Volumes"));
         }
         drop(runner);
         std::fs::remove_dir_all(dir).unwrap();
