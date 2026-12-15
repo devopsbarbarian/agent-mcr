@@ -2316,8 +2316,20 @@ struct Early {
     hooks: std::collections::VecDeque<(u64, String, Value)>,
     /// When the hook that is applied now came
     came: u64,
+    /// The last permission mark one of them set, and not over a newer one of
+    /// the terminal's: it is as old as its hook, not as its `since` (MCR-521)
+    marked: Option<Attention>,
     /// `Harness::launched` applies them now; a later hook goes behind them
     applying: bool,
+}
+
+impl Early {
+    /// Whether the terminal asked what this permission mark says after the
+    /// hook that is applied now came. A subagent's dialog is known from hooks
+    /// alone, and among hooks their order decides
+    fn older_than(&self, mark: &Attention) -> bool {
+        mark.since > self.came && !mark.child && self.marked.as_ref() != Some(mark)
+    }
 }
 
 #[derive(Serialize, Deserialize, Default)]
@@ -2858,6 +2870,21 @@ impl Store {
             Some(mark) => mark.was = state.into(),
             None => self.set_state_as(session, state, source),
         }
+    }
+
+    /// `apply_hook`, and for a kept one, which permission mark it set
+    /// (`Early::marked`). Set over a question the terminal asked after the
+    /// hook came, the mark stands for that question, and is not noted
+    fn apply_kept(&mut self, session: &str, event: &str, payload: &Value) -> bool {
+        let mark = |s: &Store| s.sessions.get(session).and_then(|t| t.attention.clone()).filter(|a| a.kind == "permission");
+        let before = mark(self);
+        let over = self.early.get(session).is_some_and(|kept| before.as_ref().is_some_and(|a| kept.older_than(a)));
+        let ready = apply_hook(self, session, event, payload);
+        let after = mark(self);
+        if let Some(kept) = self.early.get_mut(session).filter(|_| !over && after != before) {
+            kept.marked = after;
+        }
+        ready
     }
 
     /// The turn ended: the working task of this session is done.
@@ -4471,13 +4498,17 @@ fn held_info(harness: &Value, now: u64) -> Value {
 /// reported itself (`report`) stays until the operator acts on it, and the
 /// mark of a delivery not taken until its sign (`took`, MCR-292): a
 /// subagent's or an old turn's hook moves nothing on.
-fn drop_prompt(tracked: &mut Tracked) {
+/// `came`: when the hook that says so came, if it was kept (MCR-465).
+fn drop_prompt(tracked: &mut Tracked, came: Option<u64>) {
     // A subagent's dialog stays open whatever the foreground does (MCR-285 review 18022, 3)
     if tracked.attention.as_ref().is_some_and(|a| a.child) && !tracked.child_asks.is_empty() {
         return;
     }
     if tracked.attention.as_ref().is_some_and(|a| a.report.is_none() && !untaken_mark(a)) {
-        answered(tracked, now_ms());
+        // A line begun after a kept hook came is not the answer it tells of (MCR-85, MCR-521)
+        if came.is_none_or(|came| tracked.typed <= came) {
+            answered(tracked, now_ms());
+        }
         tracked.attention = None;
     }
 }
@@ -5117,12 +5148,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
     }
     // A prompt seen in the terminal after this hook was kept is not answered
-    // by it (MCR-465, D6). Asked of a start, and of every hook of Codex with
-    // automatic review, whose prompts only the terminal shows (MCR-518). Any
-    // other agent's prompt is a kept hook too, marked when it is applied: the
-    // order of the hooks decides there, not the time of the mark
-    let asked_since = (event == "SessionStart" || tracked.codex_auto_review)
-        && store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came));
+    // by it (MCR-465, MCR-521, D6). Nor does a kept start answer one that
+    // another kept hook told of: that mark is set only as its hook is applied
+    let kept = store.early.get(session);
+    let came = kept.map(|kept| kept.came);
+    let asked_since = kept.is_some_and(|kept| {
+        tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && (kept.older_than(a) || (event == "SessionStart" && a.since > kept.came)))
+    });
     match event {
         "SessionStart" => {
             tracked.precise = true;
@@ -5133,7 +5165,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             if asked_since {
                 return false;
             }
-            drop_prompt(tracked);
+            drop_prompt(tracked, came);
             // `waiting` here is the start-up question (see `stalled`), now answered
             if ["starting", "unknown", "waiting"].contains(&tracked.state.as_str()) {
                 let busy = store.tasks.values().any(|t| t.session == session && t.state == "working");
@@ -5145,7 +5177,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
             if !asked_since {
-                drop_prompt(tracked);
+                drop_prompt(tracked, came);
             }
             // A prompt the harness did not type is the operator's: they have
             // seen the report. A mark of what was not taken goes only with
@@ -5201,12 +5233,12 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             let message = text(&payload["last_assistant_message"]).or_else(|| text(&payload["last-assistant-message"]));
             tracked.precise = true;
             if !asked_since {
-                drop_prompt(tracked);
+                drop_prompt(tracked, came);
             }
             // An agent that reports no prompts (Codex): a later turn the harness
             // did not start was the operator's, and so their answer to the report
             let since = tracked.attention.as_ref().map(|a| a.since).unwrap_or(0);
-            if !adapter(&tracked.profile).reports_from_start() && tracked.turn_ended > since && tracked.injected < tracked.turn_ended {
+            if !asked_since && !adapter(&tracked.profile).reports_from_start() && tracked.turn_ended > since && tracked.injected < tracked.turn_ended {
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
             }
             tracked.turn_ended = now_ms();
@@ -9852,7 +9884,7 @@ impl Harness {
                 if event == crate::agents::CODEX_HOOK && s.sessions.contains_key(session) {
                     s.codex_hooks_seen = program.clone();
                 }
-                let ready = apply_hook(s, session, event, payload);
+                let ready = s.apply_kept(session, event, payload);
                 let tracked = s.sessions.get(session);
                 let now_waiting = tracked.filter(|t| t.state == "waiting" && before.as_ref().map(|b| b.0.as_str()) != Some("waiting")).cloned();
                 let now_foreign = tracked.is_some_and(|t| t.foreign.is_some() && before.as_ref().map(|b| &b.1) != Some(&t.foreign));
@@ -16395,7 +16427,7 @@ mod tests {
         let view = h.tool("cockpit_read", &json!({"view": "needs"})).unwrap();
         assert!(view["needs"].as_array().unwrap().iter().any(|n| n["id"] == "prompt:a"));
         assert!(view["needs"].as_array().unwrap().iter().any(|n| n["id"] == format!("report:{r}")));
-        h.update(|s| drop_prompt(s.sessions.get_mut("a").unwrap()));
+        h.update(|s| drop_prompt(s.sessions.get_mut("a").unwrap(), None));
         {
             let s = lock(&h.store);
             let mark = s.sessions["a"].attention.as_ref().unwrap();
@@ -29562,6 +29594,152 @@ mod tests {
                 t.stop();
             }
         }
+    }
+
+    /// Launches a Codex session of `profile` that reports `hooks` before its
+    /// record is there, and gives it a task. `before` runs with the record
+    /// there and no hook applied, `between` after the first of several
+    #[cfg(unix)]
+    fn kept_by_codex(t: &UnderRoot, profile: &str, hooks: &[(&str, Value)], before: &dyn Fn(&str), between: &dyn Fn(&str)) -> String {
+        let (spawned, go) = hold_at(&t.h, "spawned");
+        let (applying, start) = hold_at(&t.h, "applying");
+        *lock(&t.h.typed) = Some(Vec::new());
+        std::thread::scope(|scope| {
+            let (go, start) = (go, start);
+            let launch = scope.spawn(|| t.start(profile, json!({})));
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = lock(&t.spawned).last().unwrap()["id"].as_str().unwrap().to_string();
+            // Began after the launch, in its folder: its own conversation (MCR-179)
+            let began = format!("{:012x}", now_ms());
+            let conversation = format!("{}-{}-7a1b-8e2f-5a6b7c8d9e0f", &began[..8], &began[8..]);
+            for (event, payload) in hooks {
+                let mut payload = payload.clone();
+                payload["thread-id"] = json!(conversation);
+                payload["session_id"] = json!(conversation);
+                payload["conversation-here"] = json!(true);
+                t.h.hook(&id, event, &payload);
+            }
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            lock(&t.h.shown).insert(id.clone(), String::new());
+            t.h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            // What comes now is newer than the hooks, by the clock both are told by
+            std::thread::sleep(Duration::from_millis(5));
+            before(&id);
+            if hooks.len() > 1 {
+                let (applying, next) = hold_at(&t.h, "applying");
+                start.send(()).unwrap();
+                applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                between(&id);
+                next.send(()).unwrap();
+            } else {
+                start.send(()).unwrap();
+            }
+            launch.join().unwrap()
+        })
+    }
+
+    #[cfg(unix)]
+    fn turn_ended() -> (&'static str, Value) {
+        ("codex-notify", json!({"type": "agent-turn-complete"}))
+    }
+
+    #[cfg(unix)]
+    fn codex_hook(name: &str) -> (&'static str, Value) {
+        (crate::agents::CODEX_HOOK, json!({"hook_event_name": name, "tool_name": "Bash"}))
+    }
+
+    /// MCR-521 (D6): no kept hook takes away the mark of a question the
+    /// terminal asked after it, however many there are and whoever reviews
+    /// the requests, and the waiting task is not typed into it. A request
+    /// that was kept too does not make the question one of the kept hooks'.
+    /// Answered, the session goes on from where its hooks left it
+    #[test]
+    #[cfg(unix)]
+    fn no_kept_hook_of_codex_clears_a_question_newer_than_it() {
+        let (end, hook) = (turn_ended, codex_hook);
+        let rows: [Vec<(&str, Value)>; 5] = [
+            vec![end()],
+            vec![end(), end()],
+            vec![hook("UserPromptSubmit"), end()],
+            vec![hook("PostToolUse"), end()],
+            vec![hook("PermissionRequest"), end(), end()],
+        ];
+        for hooks in &rows {
+            for (profile, reviewed) in [("codex", true), ("implementer@codex", false)] {
+                for notified in [false, true] {
+                    let what = format!("{hooks:?}, automatic review: {reviewed}, notified: {notified}");
+                    let t = UnderRoot::new("mcr-521-");
+                    let id = kept_by_codex(&t, profile, hooks, &|id| {
+                        assert_eq!(t.row(id).codex_auto_review, reviewed, "{what}");
+                        match notified {
+                            true => t.h.runner_event(&json!({"event": "notify", "id": id, "title": "", "body": "Approval requested: cargo test"})),
+                            false => t.h.look(id, "[ ! ] Action Required | repo", None),
+                        }
+                        assert_eq!(t.row(id).state, "waiting", "{what}");
+                    }, &|_| ());
+                    let row = t.row(&id);
+                    assert_eq!((row.state.as_str(), row.attention.map(|a| a.kind).as_deref()), ("waiting", Some("permission")), "{what}");
+                    assert_eq!(typed_lines(&t.h, &id), Vec::<String>::new(), "{what}");
+                    // The title, or the turn's end, says that it was answered
+                    if notified {
+                        let own = row.agent_session.unwrap();
+                        t.h.hook(&id, "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": own}));
+                    } else {
+                        t.h.look(&id, "[ ! ] Action Required | repo", None);
+                        t.h.look(&id, "Ready | repo", None);
+                        assert_eq!((t.row(&id).state.as_str(), t.row(&id).attention.is_none()), ("idle", true), "{what}");
+                    }
+                    assert!(t.row(&id).attention.is_none(), "{what}");
+                    t.stop();
+                }
+            }
+        }
+    }
+
+    /// MCR-521: a kept hook that came after the question still answers it,
+    /// and so does one behind a kept request, whose mark is set only as it is
+    /// applied: no mark stays for a hook that was kept
+    #[test]
+    #[cfg(unix)]
+    fn a_kept_hook_newer_than_the_question_clears_it() {
+        for (profile, reviewed) in [("codex", true), ("implementer@codex", false)] {
+            let t = UnderRoot::new("mcr-521-");
+            let id = kept_by_codex(&t, profile, &[turn_ended(), turn_ended()], &|id| t.h.look(id, "[ ! ] Action Required | repo", None), &|id| {
+                // The first is applied, the question stands, and the turn ends after it
+                assert_eq!((t.row(id).state.as_str(), t.row(id).attention.is_some()), ("waiting", true), "{profile}");
+                std::thread::sleep(Duration::from_millis(5));
+                let own = t.row(id).agent_session.unwrap();
+                t.h.hook(id, "codex-notify", &json!({"type": "agent-turn-complete", "thread-id": own}));
+                assert!(t.row(id).attention.is_some(), "{profile}: applied before the ones kept earlier");
+            });
+            let row = t.row(&id);
+            assert_eq!((row.codex_auto_review, row.attention.is_none()), (reviewed, true), "{profile}");
+            t.stop();
+        }
+        let t = UnderRoot::new("mcr-521-");
+        let id = kept_by_codex(&t, "implementer@codex", &[codex_hook("PermissionRequest"), turn_ended()], &|_| (), &|id| {
+            assert_eq!(t.row(id).state, "waiting");
+        });
+        assert!(t.row(&id).attention.is_none());
+        t.stop();
+    }
+
+    /// MCR-521, MCR-85: the line the operator began after the kept hooks came
+    /// is no answer to the request one of them made, so the hook that ends
+    /// the request leaves the line, and the waiting task is not typed into it
+    #[test]
+    #[cfg(unix)]
+    fn no_kept_hook_takes_away_a_line_the_operator_began_after_it() {
+        let t = UnderRoot::new("mcr-521-");
+        let hooks = [codex_hook("PermissionRequest"), turn_ended()];
+        let id = kept_by_codex(&t, "implementer@codex", &hooks, &|id| {
+            assert_eq!(t.h.control(&json!({"op": "operator_draft", "id": id, "draft": true})).unwrap()["draft"], true);
+        }, &|_| ());
+        let row = t.row(&id);
+        assert_eq!((row.state.as_str(), row.attention.is_none(), row.draft), ("idle", true, true));
+        assert_eq!(typed_lines(&t.h, &id), Vec::<String>::new());
+        t.stop();
     }
 
     /// D6 (owner, 15 Dec 2026, MCR-518): the role of the agent profile keeps
