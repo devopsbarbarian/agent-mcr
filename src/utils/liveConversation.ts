@@ -72,9 +72,10 @@ function repeats(first: LiveEvent, next: LiveEvent) {
 export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
   const rows: (LiveEvent | Activity)[] = [];
   const recorded: Call[][] = [];
-  // Records of one call since the last user message, and the latest by ID.
+  // Records of one call since the last user message, and by ID all such
+  // calls, the latest last.
   const same = new Map<string, Call[]>();
-  const pending = new Map<string, Call[]>();
+  const pending = new Map<string, Call[][]>();
   let group: Activity | undefined;
   for (const event of events) {
     if (event.kind !== 'tool' && event.kind !== 'result') {
@@ -85,10 +86,13 @@ export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
     }
     const turn = event.fact?.turnId || '';
     const id = event.fact?.callId;
-    const calls = id && pending.get(id);
-    const called = calls && calls[0].event.fact?.turnId;
-    if (event.kind === 'result' && calls && (!turn || !called || turn === called)) {
-      const copy = calls.find(c => c.result && repeats(c.result, event));
+    const sharing = (id && pending.get(id)) || [];
+    const owners = sharing.filter(([c]) => !turn || !c.event.fact?.turnId || turn === c.event.fact.turnId);
+    const calls = sharing[sharing.length - 1];
+    if (event.kind === 'result' && calls && owners.includes(calls)) {
+      // With two different calls that can own it, a repeated result can be
+      // the other one's outcome: it stays visible.
+      const copy = owners.length === 1 && calls.find(c => c.result && repeats(c.result, event));
       const open = calls.find(c => !c.result);
       if (copy) copy.copies.push(event.seq);
       else if (open) open.result = event;
@@ -106,7 +110,7 @@ export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
       const records = same.get(key) ?? [];
       if (!records.length) { same.set(key, records); recorded.push(records); }
       records.push(entry);
-      pending.set(id, records);
+      pending.set(id, [...sharing.filter(c => c !== records), records]);
     }
   }
   // Two different results prove two calls. A further record without a result

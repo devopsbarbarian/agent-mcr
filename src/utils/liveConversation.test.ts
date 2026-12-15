@@ -91,3 +91,26 @@ it('joins a result to a later copy of its call only once the call itself is load
   expect(shown(page).pairs).toEqual([[2, null], [3, null]]);
   expect(shown([call(1), ...page]).pairs).toEqual([[1, 2]]);
 });
+
+// Either call can own the second result, so it proves a second failure.
+it.each<[string, LiveEvent[], string[], (number | null)[][]]>([
+  ['two commands', [call(1, { text: '{"cmd":"ls"}' }), call(2, { text: '{"cmd":"pwd"}' }), failure(3), failure(4)],
+    ['1 command requested · 1 command failed · Result'], [[1, null], [2, 3], [4, null]]],
+  ['two commands, one recorded twice', [call(1, { text: '{"cmd":"ls"}' }), call(2, { text: '{"cmd":"pwd"}' }), call(3, { text: '{"cmd":"ls"}' }), failure(4), failure(5), failure(6)],
+    ['2 commands failed · 1 command requested · Result'], [[1, 4], [2, null], [3, 5], [6, null]]],
+  ['two clipped commands', [call(1, { truncated: true }), call(2, { truncated: true }), failure(3), failure(4)],
+    ['exec_command requested · exec_command · Result'], [[1, null], [2, 3], [4, null]]],
+  ['two turns', [call(1), call(2, {}, { turnId: 'u' }), failure(3, 'denied', { turnId: '' }), failure(4, 'denied', { turnId: '' })],
+    ['1 command requested', '1 command failed · Result'], [[1, null], [2, 3], [4, null]]],
+])('hides no repeated failure of one ID for %s', (_, events, labels, pairs) => {
+  const view = shown(events);
+  expect(view.pairs).toEqual(pairs);
+  expect(view.labels).toEqual(labels);
+});
+
+it('joins a repeated result while the other calls with its ID cannot own it', () => {
+  // In another turn, or made after it.
+  expect(shown([call(1), call(2, {}, { turnId: 'u' }), failure(3, 'denied', { turnId: 'u' }), failure(4, 'denied', { turnId: 'u' })]).pairs)
+    .toEqual([[1, null], [2, 3]]);
+  expect(shown([call(1), failure(2), failure(3), call(4, { text: '{"cmd":"pwd"}' })]).pairs).toEqual([[1, 2], [4, null]]);
+});
