@@ -26,6 +26,41 @@ describe('web addresses in terminal text', () => {
     expect(urls('(https://en.wikipedia.org/wiki/Rust_(programming_language))')).toEqual(['https://en.wikipedia.org/wiki/Rust_(programming_language)']);
   });
 
+  // The rule as it was first written, which counted the brackets again for each character it took off (MCR-506)
+  const before = (text: string) => {
+    const count = (part: string, char: string) => part.split(char).length - 1;
+    for (let end = text.length; ; end--) {
+      const last = text[end - 1], opener = ({ ')': '(', ']': '[', '}': '{' } as Record<string, string>)[last];
+      if ('.,;:!?*_~…'.includes(last)) continue;
+      if (opener && count(text.slice(0, end), last) > count(text.slice(0, end), opener)) continue;
+      return text.slice(0, end);
+    }
+  };
+
+  it('takes off the same end as the first rule, for every short end and many long ones', () => {
+    const same = (end: string, start = 'https://a.test/') => {
+      const url = before(start + end);
+      expect(urls(start + end), start + end).toEqual(webTarget(url) ? [url] : []);
+    };
+    let ends = [''];
+    for (let length = 0; length < 5; length++) ends = ends.flatMap(end => [...'()[].a'].map(char => end + char));
+    ends.forEach(end => same(end));
+    let seed = 506;
+    const random = (below: number) => (seed = (seed * 48271) % 2147483647) % below;
+    for (let i = 0; i < 20000; i++) {
+      // Few kinds in one text, so that long runs of brackets and punctuation come up
+      const kinds = Array.from({ length: 1 + random(5) }, () => '()[]{}.,;:!?*_~…a/é'[random(19)]);
+      same(Array.from({ length: random(60) }, () => kinds[random(kinds.length)]).join(''), ['https://a.test/', 'https://a.test/(([{', 'https://', 'http://[::1'][random(4)]);
+    }
+  });
+
+  it('reads an address with a long run of closing brackets once', () => {
+    const started = performance.now();
+    expect(urls('https://a.test/' + ')'.repeat(50000))).toEqual(['https://a.test/']);
+    expect(urls('https://a.test/' + ')]}.'.repeat(12500))).toEqual(['https://a.test/']);
+    expect(performance.now() - started).toBeLessThan(500);
+  });
+
   it('ends an address at the frame an agent draws', () => {
     expect(urls('│ https://example.com/a│')).toEqual(['https://example.com/a']);
   });

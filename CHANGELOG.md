@@ -2,8 +2,11 @@
 
 ## Unreleased
 
+- In the Conversation view, web and mail links in messages open in the browser or mail app, on a click or with Enter. Hover a link to see its real address. Any other link stays plain text, and so does a bare name such as `README.md` or `example.com/page`. `MCR-417`, `#88`, `!42` and a commit hash open there too, as in a terminal, when Settings → Links names them for the session's folder. A message over 12,000 characters is cut, and there only links written as Markdown links open (MCR-506).
 - The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
+- In the Conversation view, table columns no longer collapse to one letter per line: words stay whole, a ticket key that is a link, short or written in full, stays on one line, cells have less space at their sides, and a table too wide for the pane scrolls sideways. Bold text in a message has the size of the text around it (MCR-505).
+- The Conversation view no longer labels messages You and Assistant: your own messages have a clearer background instead. A screen reader still reads who wrote each one (MCR-507).
 - Agent MCR itself no longer adds the `Write(…)` deny rule that Claude Code never matches and warns of at each start (MCR-494).
 - A new session or executor in a folder or repository on a network share that no longer answers holds up only itself, not other starts. Not covered: a session resumed from History or restarted in such a folder, a share that goes away while the start is under way, and an auto-mode root on such a share (MCR-447).
 - Conversation: a tool call that the transcript records twice no longer shows as both requested and failed (MCR-504).

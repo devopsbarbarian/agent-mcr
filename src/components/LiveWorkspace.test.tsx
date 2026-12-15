@@ -18,6 +18,8 @@ import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { useReferenceLinks } from '../utils/referenceLinks';
 
 vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
@@ -136,6 +138,30 @@ it('only renders the previous and next session rows when selection changes', asy
   await act(async () => rowButton('Third session').click());
   expect(vi.mocked(hostedDetail).mock.calls.map(([session]) => session.id).sort()).toEqual(['r1', 'r3']);
   expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Third session');
+});
+
+it("links the short forms of a session's own folder in its Conversation view, and follows a changed setting (MCR-506)", async () => {
+  const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
+  vi.mocked(harnessApi.list).mockResolvedValue([chat]);
+  const setting = (url: string) => ({ jira: [], repos: [{ folder: '/work', kind: 'github' as const, url: 'https://github.test/o/all' }, { folder: '/work/repo', kind: 'github' as const, url }] });
+  useReferenceLinks.setState({ settings: setting('https://github.test/o/repo') });
+  mockIPC((command, args) => {
+    if (command !== 'live_conversation') throw new Error(command);
+    const { sessionId, provider, id } = args as Record<string, string>;
+    return { sessionId, provider, id, revision: 'r', reset: true, hasOlder: false, hasNewer: false, events: [{ seq: 1, at: '', kind: 'assistant', text: 'See #88', tool: null, truncated: false, fact: null }] };
+  });
+  try {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
+    await act(async () => rows()[0].querySelector('button')!.click()); await flush();
+    await act(async () => byText('Conversation').click()); await flush();
+    const link = () => host.querySelector<HTMLElement>('.hs-feed a');
+    expect([link()?.textContent, link()?.title]).toEqual(['#88', 'https://github.test/o/repo/issues/88']);
+    await act(async () => useReferenceLinks.getState().loaded({ settings: setting('https://github.test/o/moved') }));
+    expect(link()?.title).toBe('https://github.test/o/moved/issues/88');
+  } finally {
+    clearMocks();
+    useReferenceLinks.setState({ settings: { jira: [], repos: [] } });
+  }
 });
 
 it('advances hosted row and Supervisor ages while the list stamp stays the same', async () => {
