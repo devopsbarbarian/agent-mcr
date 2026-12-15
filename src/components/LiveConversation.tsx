@@ -59,6 +59,7 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
         if (!link) continue;
         const form = node.splitText(r.start - start);
         form.splitText(r.end - r.start);
+        link.className = 'hs-reference';
         form.replaceWith(link);
         link.append(form);
       }

@@ -200,7 +200,7 @@ it('links the short forms to the addresses the terminal\'s matcher gives, in tex
       const said = [...forms, ...forms.flatMap(f => [f, f, f]), ...forms, forms[0], forms[1], forms[0]];
       expect(links.map(a => [a.textContent, a.title])).toEqual(said.map(f => [f, references!(f)[0].url]));
       expect(links.filter(a => a.parentElement!.tagName === 'CODE').map(a => a.textContent)).toEqual(forms);
-      expect(Object.fromEntries([...links[0].attributes].map(a => [a.name, a.value]))).toEqual({ role: 'link', tabindex: '0', title: links[0].title });
+      expect(Object.fromEntries([...links[0].attributes].map(a => [a.name, a.value]))).toEqual({ role: 'link', tabindex: '0', title: links[0].title, class: 'hs-reference' });
       // Nothing is added to the text, for copying
       expect(host.querySelector('.markdown-body p')!.textContent).toBe(text);
       open.mockClear();

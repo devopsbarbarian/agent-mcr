@@ -39,9 +39,13 @@
 .hs-feed-scroll { overflow: auto; overflow-anchor: none; flex: 1; padding: 12px; user-select: text; overflow-wrap: anywhere; }
 .hs-feed article { max-width: 76ch; margin: auto; padding: 10px 0; font-size: var(--fs-14); }
 .hs-feed article.user { padding: 10px; background: var(--surface-1); border-radius: 8px; }
-.hs-feed strong { font-size: var(--fs-12); color: var(--text-muted); }
+.hs-feed strong:not(.markdown-body *) { font-size: var(--fs-12); color: var(--text-muted); }
 .hs-feed .error, .hs-feed .error strong { color: var(--danger); }
 .hs-feed section { padding: 6px 12px; border-left: 2px solid var(--line); }
 .hs-feed pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-12); }
+/* `anywhere` lets a column shrink to one letter. Whole words set the width here, and a short form that is a link (MCR-505) is one word; a table too wide for the feed scrolls by itself. */
+.hs-feed table { display: block; overflow-x: auto; overflow-wrap: break-word; }
+.hs-feed table :is(th, td) { padding-inline: var(--sp-2); }
+.hs-feed :is(th, td) .hs-reference { white-space: nowrap; }
 .hs-feed .markdown-body > :last-child { margin-bottom: 0; }
 .hs-feed .hs-latest { position: absolute; bottom: 8px; right: 16px; background: var(--surface-1); border: 1px solid var(--line); }
