@@ -12,6 +12,9 @@ use std::time::{Duration, Instant};
 const OWNER_FILE: &str = "agent-mcr-owner";
 const OUTPUT_LIMIT: usize = 4 * 1024 * 1024;
 
+/// What a `worktree` that is no `Request` is refused with
+pub const NOT_A_REQUEST: &str = "worktree must be {repo, branch, base} or {repo, commit}, with string values";
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 pub enum Request {
@@ -270,6 +273,28 @@ pub fn operator_request(repo: &Path, branch: &str, base: Option<&str>) -> Result
     Ok(serde_json::json!({"repo": repo, "branch": branch, "base": base}))
 }
 
+/// A worktree's repository, Git folder or track stays in `within`, when one
+/// is given, or below it. Compares paths only
+pub fn allowed(path: &Path, within: Option<&Path>, home: &Path) -> Result<(), String> {
+    if let Some(within) = within {
+        if !path.starts_with(within)
+            || (path != within && crate::agent::guarded(path, Some(home)))
+        {
+            return Err(format!(
+                "Refused: Git worktrees must stay in your folder ({}) or below it",
+                within.display()
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The path of a session's folder as the runner gets it. One that is not text
+/// is refused: its text names another folder (MCR-447)
+pub fn folder_text(dir: &Path) -> Result<&str, String> {
+    dir.to_str().ok_or_else(|| format!("{} has a name that is not text, so no session is started there", dir.display()))
+}
+
 pub fn create(
     request: Request,
     track: Option<&Path>,
@@ -286,19 +311,7 @@ pub fn create(
         return Err("worktree.repo must be an absolute path".into());
     }
     let repo = canonical(repo)?;
-    let allowed = |path: &Path| {
-        if let Some(within) = within {
-            if !path.starts_with(within)
-                || (path != within && crate::agent::guarded(path, Some(home)))
-            {
-                return Err(format!(
-                    "Refused: Git worktrees must stay in your folder ({}) or below it",
-                    within.display()
-                ));
-            }
-        }
-        Ok(())
-    };
+    let allowed = |path: &Path| allowed(path, within, home);
     allowed(&repo)?;
     let deadline = Instant::now() + Duration::from_secs(8);
     if git_path(&repo, "--show-toplevel", deadline)? != repo {
@@ -317,6 +330,9 @@ pub fn create(
             .to_path_buf(),
     };
     allowed(&track)?;
+    // Before the branch and the checkout are made: the rollback reads Git's
+    // answers as text, so it could not undo a checkout there
+    folder_text(&track)?;
     let root = track.join("wt");
     allowed(&root)?;
     if root.starts_with(&common) {
