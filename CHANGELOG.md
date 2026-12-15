@@ -2,10 +2,25 @@
 
 ## Unreleased
 
+- The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
+- Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
+
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
 - Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
+## Agent MCR 202612.13.1 (2026-12-13)
+
+The first release with a Linux package, beside the macOS disk image and the Windows installer.
+
+### Linux (preview)
+
+- Each release now also carries a .deb for 64-bit Linux (x86_64), built on Ubuntu 22.04, so it runs there and on later Debian and Ubuntu releases, such as Debian 12. Install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; it does not update itself. The release workflow installs it in a clean Ubuntu 22.04 container and removes it again; the Linux build has not yet been validated on a Linux desktop.
+
+## Agent MCR 202612.12.1 (2026-12-12)
+
+Agent MCR now numbers releases by calendar date. This is the first build for 12 December 2026. It includes the changes prepared for 0.4.0 and 0.4.1 since the published 0.3.2 preview.
 
 ### A session on its own branch (Beta)
 
@@ -18,20 +33,21 @@
 - It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
 - Not in this version: a setting for where worktrees go and how they are named.
 
-### Agents working together
-
-- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
-
 ### Memory beside a session
 
 - The **Documents** button of a session's pane is now **Memory**. The pane opens on the memory notes Claude Code keeps for the session's folder: the index (`MEMORY.md`) first, then the notes by type (feedback, project, reference, user), the newest first. The folder's CLAUDE.md, AGENTS.md, rules, plans and skills follow, as before.
 - A session in a git work tree, or in a subfolder of a repository, now shows the memory of the repository's main work tree: Claude Code keeps one memory for a repository. Before, such a session showed no memory notes.
 - An open note shows its type, its description, when it changed and which session wrote it. A `[[name]]` link in a note opens the note it names; a name with no note stays text.
 - A description with quotation marks inside it no longer shows backslashes.
+- In the Memory index, links and their descriptions flow together in normal Markdown lists.
 
-## Agent MCR 0.4.1 (2026-12-11)
+### Ask about a selection (Beta)
 
-0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
+- Select lines in an agent's terminal, right-click and choose **Ask in a sub-session…** (or press Cmd+Shift+C), then type your question. A new session answers it in a pane beside the one you asked in.
+- By default the answer comes from a copy of that session's conversation, so it already knows what the lines are about; the session itself goes on as it was. Claude Code, Codex and Qwen Code can be copied. For another agent, or if you choose, a new session answers with only the lines you selected.
+- The new session is listed under the one you asked in, which is not told of it: its reports reach you only. A Claude Code session starts in plan mode, because a copy works in the same folder; Codex and Qwen Code have no plan mode and start in their usual mode. You can turn both off in the dialog.
+- **Copy as task** is still there, beside Ask. Text that looks like a token or a key is refused, as before.
+- It is a Beta feature: Settings → Features shows it as **Ask about a selection**.
 
 ### Features: Stable, Beta and Experimental
 
@@ -130,7 +146,7 @@
 - The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
 - It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
 - With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
-- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+- After Claude compacts a session, Usage shows the token count recorded at compaction. When the transcript omits that count, Usage estimates it from the summary. Existing session history is reread once after updating (MCR-317).
 
 ### Smaller answers from the mcr tools
 
@@ -139,6 +155,7 @@
 
 ### Agents working together
 
+- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
 - A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
 - A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, a client that says it gave up only after the answer was already on its way, and a client that closed its side of a bridge that is still running. `read_inbox` with `all` still shows such a message. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
 - The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.

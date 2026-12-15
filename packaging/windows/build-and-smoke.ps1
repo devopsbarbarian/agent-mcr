@@ -29,8 +29,7 @@ to the repository root.
 
 .PARAMETER Version
 The version the build must carry: the release passes the tag's. Without it,
-the version in src-tauri/tauri.conf.json. Either way tauri.conf.json must say
-it.
+the public version in VERSION. tauri.conf.json carries its canonical SemVer.
 
 .PARAMETER OutDir
 Where the installer and SHA256SUMS go, relative to the repository root.
@@ -52,10 +51,32 @@ function Fail([string] $Message) {
 $root = (Resolve-Path (Join-Path $PSScriptRoot '..\..')).Path
 Set-Location -LiteralPath $root
 
+$public = (Get-Content -Raw -LiteralPath 'VERSION').Trim()
+if ($Version -eq '') { $Version = $public }
+if ($Version -cne $public) { Fail "VERSION says '$public', expected '$Version'" }
+if ($public -cnotmatch '^([0-9]{4})(0[1-9]|1[0-2])\.(0[1-9]|[12][0-9]|3[01])\.([1-9][0-9]?)$') {
+  Fail "VERSION must be YYYYMM.DD.N with a release sequence from 1 through 99"
+}
+$year = $Matches[1]
+$month = $Matches[2]
+$day = [int]$Matches[3]
+$sequence = [int]$Matches[4]
+$canonical = "${year}${month}.$day.$sequence"
+$fixed = "$year.$([int]$month).$day.$sequence"
 $configured = (Get-Content -Raw -LiteralPath 'src-tauri\tauri.conf.json' | ConvertFrom-Json).version
-if ($Version -eq '') { $Version = $configured }
-if ($Version -notmatch '^[0-9]+\.[0-9]+\.[0-9]+$') { Fail "The version '$Version' is not MAJOR.MINOR.PATCH" }
-if ($configured -ne $Version) { Fail "src-tauri/tauri.conf.json says version '$configured', not $Version" }
+if ($configured -cne $canonical) { Fail "tauri.conf.json says '$configured', expected '$canonical' for $public" }
+
+function Test-ReleaseVersion([string] $File) {
+  $info = (Get-Item -LiteralPath $File).VersionInfo
+  if ($info.ProductVersion -cne $public -or $info.FileVersion -cne $public) {
+    Fail "$File must display '$public' (product '$($info.ProductVersion)', file '$($info.FileVersion)')"
+  }
+  $productParts = "$($info.ProductMajorPart).$($info.ProductMinorPart).$($info.ProductBuildPart).$($info.ProductPrivatePart)"
+  $fileParts = "$($info.FileMajorPart).$($info.FileMinorPart).$($info.FileBuildPart).$($info.FilePrivatePart)"
+  if ($productParts -cne $fixed -or $fileParts -cne $fixed) {
+    Fail "$File must carry '$fixed' in its fixed fields (product '$productParts', file '$fileParts')"
+  }
+}
 
 $dir = Join-Path $env:LOCALAPPDATA 'Agent MCR'
 $exe = Join-Path $dir 'agent-mcr.exe'
@@ -82,6 +103,7 @@ $out = Join-Path $root $OutDir
 New-Item -ItemType Directory -Force -Path $out | Out-Null
 $setup = Join-Path $out $name
 Copy-Item -LiteralPath $found[0].FullName -Destination $setup
+Test-ReleaseVersion $setup
 $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $setup).Hash.ToLowerInvariant()
 [IO.File]::WriteAllText((Join-Path $out 'SHA256SUMS'), "$hash  $name`n")
 Write-Output "$hash  $name"
@@ -90,8 +112,7 @@ Write-Output "$hash  $name"
 $install = Start-Process -FilePath $setup -ArgumentList '/S' -Wait -PassThru
 if ($install.ExitCode -ne 0) { Fail "The silent install exited with $($install.ExitCode)" }
 if (-not (Test-Path -LiteralPath $exe -PathType Leaf)) { Fail "The install left no $exe" }
-$product = (Get-Item -LiteralPath $exe).VersionInfo.ProductVersion
-if ($product -ne $Version) { Fail "The installed app says version '$product', not $Version" }
+Test-ReleaseVersion $exe
 if (-not (Test-Path -LiteralPath $key)) { Fail "The install wrote no per-user uninstall entry ($key)" }
 $display = Get-ItemPropertyValue -LiteralPath $key -Name DisplayVersion
 if ($display -ne $Version) { Fail "The per-user uninstall entry says version '$display', not $Version" }
@@ -99,7 +120,7 @@ if (Test-Path -LiteralPath $machineKey) {
   Fail 'The installer wrote a machine-wide uninstall entry: it is meant to install for the current user only'
 }
 if (Get-Process -Name 'agent-mcr' -ErrorAction SilentlyContinue) { Fail 'The silent install started the app' }
-Write-Output "Installed $exe, version $product"
+Write-Output "Installed $exe, version $public ($fixed)"
 
 $uninstall = Start-Process -FilePath (Join-Path $dir 'uninstall.exe') -ArgumentList '/S' -Wait -PassThru
 if ($uninstall.ExitCode -ne 0) { Fail "The silent uninstall exited with $($uninstall.ExitCode)" }

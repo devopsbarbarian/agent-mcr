@@ -300,6 +300,11 @@ pub struct Launch<'a> {
     /// A new conversation id chosen by the harness, so the transcript link is exact
     pub agent_session: Option<&'a str>,
     pub resume: Option<&'a str>,
+    /// With `resume`: continue a copy of that conversation, under the new id
+    /// in `agent_session` where the agent takes one, and leave the original
+    /// as it was (MCR-125 S1). Only for an agent whose envelope says
+    /// `history.fork`; `command_line` and `windows_args` refuse it otherwise
+    pub fork: bool,
     pub task: Option<&'a str>,
     /// Pass the hooks that the agent runs only after the person trusted them
     /// in the agent itself (Codex, MCR-74). Unix only for now: see
@@ -984,7 +989,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
         supervision: true,
     },
     inference: &[Api::AnthropicMessages],
-    history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true },
+    history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true, fork: true },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };
 
@@ -1022,7 +1027,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
         supervision: false,
     },
     inference: &[Api::OpenaiResponses],
-    history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true },
+    history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true, fork: true },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 
@@ -1068,7 +1073,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     // No endpoint until Qwen Code can skip the person's home and upward
     // `.env` and settings files (owner, 10 Dec 2026; MCR-428)
     inference: &[],
-    history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
+    history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true, fork: true },
     stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
 };
 
@@ -1085,7 +1090,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: envelope::NO_SURFACE,
     inference: &[],
-    history: History { store: Store::None, resume: false },
+    history: History { store: Store::None, resume: false, fork: false },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 
@@ -1255,11 +1260,7 @@ impl Adapter for Claude {
         if l.note {
             args.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => args.extend(["--resume".into(), id.to_owned()]),
-            (None, Some(id)) if is_uuid(id) => args.extend(["--session-id".into(), id.to_owned()]),
-            _ => {}
-        }
+        args.extend(conversation_words(l));
         Ok(args)
     }
     fn input_box(&self, screen: &str) -> bool {
@@ -1294,10 +1295,9 @@ impl Adapter for Claude {
         if l.note {
             cmd += &format!(" --append-system-prompt {}", sh(PEER_NOTE));
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => cmd += &format!(" --resume {id}"),
-            (None, Some(id)) if is_uuid(id) => cmd += &format!(" --session-id {id}"),
-            _ => {}
+        // Fixed flags and ids checked as UUIDs (`command_line`, `conversation_words`): unquoted, as before
+        for word in conversation_words(l) {
+            cmd += &format!(" {word}");
         }
         if let Some(t) = l.task {
             cmd += &format!(" -- {}", sh(t));
@@ -1660,7 +1660,7 @@ impl Adapter for Codex {
         let mut args: Vec<String> = Vec::new();
         args.push("codex".into());
         if l.resume.is_some() {
-            args.push("resume".into());
+            args.push(if l.fork { "fork" } else { "resume" }.into());
         }
         // The Windows sandbox is not Seatbelt and its managed network is
         // not verified: under a root it keeps plain workspace-write (MCR-162)
@@ -1718,7 +1718,7 @@ impl Adapter for Codex {
         }
         let mut cmd = format!("{}{head}", exec_words(l, &self.env(l))?);
         if l.resume.is_some() {
-            cmd += " resume";
+            cmd += if l.fork { " fork" } else { " resume" };
         }
         cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools} -c {}", sh(&notify), sh(l.codex_reviewer_word()));
         if l.codex_uses_auto_review() {
@@ -2096,11 +2096,7 @@ impl Qwen {
         if l.note {
             w.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => w.extend(["--resume".into(), id.to_owned()]),
-            (None, Some(id)) if is_uuid(id) => w.extend(["--session-id".into(), id.to_owned()]),
-            _ => {}
-        }
+        w.extend(conversation_words(l));
         Ok(w)
     }
 }
@@ -2473,6 +2469,20 @@ impl Adapter for Shell {
     }
 }
 
+/// Which conversation a Claude Code or Qwen Code launch holds: the one to
+/// continue (`--resume`), a copy of it under the harness's new id
+/// (`--fork-session`, MCR-125 S1), or a new one under that id
+fn conversation_words(l: &Launch) -> Vec<String> {
+    let new = l.agent_session.filter(|id| is_uuid(id));
+    match (l.resume, new) {
+        (Some(id), Some(new)) if l.fork => vec!["--resume".into(), id.to_owned(), "--fork-session".into(), "--session-id".into(), new.to_owned()],
+        (Some(id), None) if l.fork => vec!["--resume".into(), id.to_owned(), "--fork-session".into()],
+        (Some(id), _) => vec!["--resume".into(), id.to_owned()],
+        (None, Some(new)) => vec!["--session-id".into(), new.to_owned()],
+        (None, None) => Vec::new(),
+    }
+}
+
 const BUILT_INS: &[&dyn Adapter] = &[&Claude, &Codex, &Qwen, &Shell];
 
 pub fn adapters() -> impl Iterator<Item = &'static dyn Adapter> {
@@ -2514,6 +2524,7 @@ pub fn for_page() -> Vec<serde_json::Value> {
                 "inference": e.inference,
                 "history": match e.history.store { Store::Jsonl { .. } => "jsonl", Store::Database => "database", Store::None => "none" },
                 "resume": e.history.resume,
+                "fork": e.history.fork,
                 "isAgent": a.is_agent(),
                 "takesTasks": a.is_agent() && level >= crate::profiles::Level::C2,
                 "canSupervise": a.can_supervise(),
@@ -2572,6 +2583,16 @@ pub fn known_adapter(profile: &str) -> Option<&'static dyn Adapter> {
     adapters().find(|a| a.id() == profile)
 }
 
+/// A fork continues a conversation's copy: only with one to copy, and only
+/// for an agent whose command line can (`history.fork`). Any other agent
+/// would continue the conversation itself, beside the session that holds it
+fn may_fork(agent: &dyn Adapter, l: &Launch) -> Result<(), String> {
+    if l.fork && (l.resume.is_none() || !agent.envelope().history.fork) {
+        return Err(format!("{} cannot continue a copy of a conversation", agent.envelope().label));
+    }
+    Ok(())
+}
+
 /// The command line run in the login shell (empty for a plain shell).
 #[cfg(any(unix, test))]
 pub fn command_line(l: &Launch) -> Result<String, String> {
@@ -2582,6 +2603,7 @@ pub fn command_line(l: &Launch) -> Result<String, String> {
     if l.resume.is_some_and(|id| !is_uuid(id)) {
         return Err("Invalid session id to resume".into());
     }
+    may_fork(agent, l)?;
     profile_fits(agent, l)?;
     let task = l.task.map(str::trim).filter(|t| !t.is_empty());
     agent.command_line(agent.profile().command, &Launch { task, ..*l })
@@ -2662,6 +2684,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
     if l.resume.is_some_and(|id| !is_uuid(id)) {
         return Err("Invalid session id to resume".into());
     }
+    may_fork(agent, l)?;
     profile_fits(agent, l)?;
     // An endpoint session's environment is an allowlist (`exec_words`),
     // which the Windows runner cannot start yet (owner, 10 Dec 2026)
@@ -4199,9 +4222,10 @@ mod tests {
         read_only.permissions.mode = Some("read-only".into());
         let id = "019a3c48-7d0e-7d61-b1f5-6a1f0c6d2b3e";
         let base = Launch { profile: "codex", exe: "/app/mcr", auto_root: Some("~/work"), cwd: Some("/work/two words"), codex_review: Some(Ok(())), codex_socket_granted: true, ..Default::default() };
-        for resume in [None, Some(id)] {
+        // New, resumed and forked (MCR-125 S1)
+        for (resume, fork) in [(None, false), (Some(id), false), (Some(id), true)] {
             for agent in [None, Some(&implementer)] {
-                let launch = Launch { resume, agent, ..base };
+                let launch = Launch { resume, fork, agent, ..base };
                 for os in ["macos", "linux", "windows"] {
                     let argv = if os == "windows" {
                         windows_args(&launch).unwrap()
@@ -4210,7 +4234,8 @@ mod tests {
                     };
                     assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='auto_review'"]), "{argv:?}");
                     assert!(argv.windows(2).any(|w| w == ["--ask-for-approval", "on-request"]), "{argv:?}");
-                    assert_eq!(argv.iter().any(|w| w == "resume"), resume.is_some());
+                    assert_eq!(argv.iter().any(|w| w == "resume"), resume.is_some() && !fork);
+                    assert_eq!(argv.iter().any(|w| w == "fork"), fork);
                     assert!(argv.windows(2).any(|w| w == ["--cd", "/work/two words"]));
                     assert_eq!(argv.iter().any(|w| w == "network_proxy"), os == "macos");
                     assert_eq!(argv.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), os != "macos");
@@ -4234,6 +4259,9 @@ mod tests {
             Launch { below_delivering_lead: true, ..base },
             Launch { sockets_refused: Some("no proxy"), network_off_checked: false, ..base },
             Launch { agent: Some(&read_only), ..base },
+            Launch { resume: Some(id), fork: true, ..refused },
+            // Nobody decided: operator review
+            Launch { resume: Some(id), fork: true, codex_review: None, ..base },
             refused,
         ] {
             assert!(!ineligible.codex_uses_auto_review());

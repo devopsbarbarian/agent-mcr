@@ -1,5 +1,6 @@
 import { invoke } from '@tauri-apps/api/core';
 import { homeDir } from '@tauri-apps/api/path';
+import releaseVersion from '../../VERSION?raw';
 import type { CloseRequest } from '@lambda-house/reader';
 import type { AgentWorkspace, ReadSnapshot } from '@lambda-house/agents';
 
@@ -113,11 +114,9 @@ export async function openInExplorer(path: string): Promise<void> {
   return invoke('open_in_explorer', { path });
 }
 
-/** The installed version ("1.1.0"); null outside the app. */
+/** The public release label; null outside the app. */
 export async function getAppVersion(): Promise<string | null> {
-  if (!isTauri()) return null;
-  const { getVersion } = await import('@tauri-apps/api/app');
-  return getVersion();
+  return isTauri() ? releaseVersion.trim() : null;
 }
 
 /**

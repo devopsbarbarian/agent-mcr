@@ -23,7 +23,9 @@ on:
       - .github/workflows/release.yml
       - .github/workflows/windows-installer.yml
       - packaging/**
+      - VERSION
       - scripts/release-version.sh
+      - scripts/release-version.mjs
       - src-tauri/tauri*.json
       # They pin @tauri-apps/cli, whose NSIS template decides the install
       # folder, the uninstall key and uninstall.exe that the smoke test checks,

@@ -1,11 +1,15 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
-import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { ArrowLeft, ArrowRight, BarChart3, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
+import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
+import type { ConversationDrafts } from './ConversationComposer';
+import { LiveSession, type ReadingPlaces } from './LiveConversation';
 import TerminalPane, { keep } from './TerminalPane';
+import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
-import SessionStats from './SessionStats';
+import SessionProfile from './SessionProfile';
+import { readSidePane, saveSidePane, saveUsageOpen, type SidePane } from '../utils/sidePane';
 import ChangesPane from './ChangesPane';
 import { DocumentsPane } from './SessionDocuments';
 import CockpitPanel, { SessionBoard, useCockpit } from './CockpitPanel';
@@ -75,7 +79,6 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 };
 
 /** The pane beside a terminal */
-type SidePane = '' | 'usage' | 'changes' | 'documents';
 
 interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string; disabled?: boolean }
 /** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
@@ -278,7 +281,8 @@ function useOnScreen(ref: React.RefObject<HTMLElement | null>, watching: boolean
 
 /**
  * A session pane's body: the terminal attaches only while the body is on screen with some size.
- * The panes beside it are told the same, so they read nothing while it is clipped (review 18379).
+ * The panes beside it are told the same, so they can read nothing while it is clipped (review 18379;
+ * the Usage pane's app counters did, until they moved to the top bar in MCR-495).
  */
 function PaneBody({ watching, terminal, children }: { watching: boolean; terminal: () => React.ReactNode; children: (onScreen: boolean) => React.ReactNode }) {
   const ref = useRef<HTMLDivElement>(null);
@@ -314,6 +318,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // The background processes are not allowed: never asked ('new'), or stopped by the person
   const [gate, setGate] = useState<'new' | 'stopped' | null>(null);
   const [hosted, setHosted] = useState<Hosted[]>([]);
+  const conversationDrafts = useRef<ConversationDrafts>(new Map());
+  const readingPlaces = useRef<ReadingPlaces>(new Map());
+  useEffect(() => { if (!sessionAccess) readingPlaces.current.clear(); }, [sessionAccess]);
   const metrics = useSessionMetrics(active, hosted, sessionAccess);
   // The hosted conversations' titles come with their figures, every ten seconds; the index's (for earlier
   // sessions) with the Sessions workspace's snapshot, which it reads seldom while Live is shown (MCR-139)
@@ -390,6 +397,8 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   const supervisionOn = useFeature(FEATURE.supervision);
   /** Plan first is the default only while its feature is on; the dialog's box still decides for one session */
   const planFirstOn = useFeature(FEATURE.planFirst);
+  /** Ask in a sub-session (MCR-125 S1): offered only while its feature is on */
+  const askOn = useFeature(FEATURE.askInSession);
   /** The plan answer for a start without the dialog: none (the agent's own default) while plan first is on, else not in plan */
   const quickPlan = (profile: string) => !planFirstOn && status?.profiles.find(p => p.id === profile)?.planFirst ? false : undefined;
   const [copied, setCopied] = useState(false);
@@ -423,26 +432,42 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setColouring('');
     setLiveList(p => { const colours = colourSession(p.colours, h, colour); return colours === p.colours ? p : { ...p, colours }; });
   };
-  // The pane beside the terminal, usage, changes (MCR-176) or documents, or none: this viewer's preference.
-  // 'hs-stats' is the older key, from when usage was the only one; 'hs-changes-tab' is from when
-  // the documents were a tab of the Changes pane.
-  const [side, setSide] = useState<SidePane>(() => {
-    try {
-      const kept = localStorage.getItem('hs-side');
-      if (kept === 'changes' && localStorage.getItem('hs-changes-tab') === 'documents') return 'documents';
-      if (kept === 'usage' || kept === 'changes' || kept === 'documents' || kept === '') return kept;
-      return localStorage.getItem('hs-stats') === '1' ? 'usage' : '';
-    } catch { return ''; }
+  // The pane beside the terminal, profile (with usage, MCR-495), changes (MCR-176) or documents, or none,
+  // and whether Usage is unfolded in the profile: this viewer's preference. `readSidePane` reads the older values.
+  const [kept] = useState(() => { try { return readSidePane(localStorage); } catch { return { side: '' as SidePane, usageOpen: true }; } });
+  const [side, setSide] = useState<SidePane>(kept.side);
+  const [usageOpen, setUsageOpen] = useState(kept.usageOpen);
+  const showSide = (next: SidePane) => {
+    setSide(next);
+    try { saveSidePane(localStorage, next); } catch { /* not kept */ }
+  };
+  const openUsage = (open: boolean) => { setUsageOpen(open); try { saveUsageOpen(localStorage, open); } catch { /* not kept */ } };
+  const stats = side === 'profile';
+  // A pane's buttons say what that pane shows: the side pane opens beside the focused pane only, so in a split
+  // only that one is pressed (review P3). A press moves the focus to its pane before the click lands, so the click
+  // goes by what was pressed at the press: on the other pane it opens there, not closes. A key's click has no press.
+  // The layout takes the focus in a capture `pointerdown` on the pane's leaf (LayoutView), and a pane's content is a
+  // portal inside that leaf, so React sees the press only after the leaf's listener and its re-render (in a browser
+  // React renders between the two listeners). The press is read from the DOM in a capture listener on the window,
+  // which runs before any listener below it
+  const pressedAtDown = useRef<boolean | null>(null);
+  useEffect(() => {
+    const read = (e: PointerEvent) => {
+      const button = e.target instanceof Element ? e.target.closest('[data-side-pane]') : null;
+      pressedAtDown.current = button ? button.getAttribute('aria-pressed') === 'true' : null;
+    };
+    window.addEventListener('pointerdown', read, true);
+    return () => window.removeEventListener('pointerdown', read, true);
+  }, []);
+  const sideButton = (pane: Exclude<SidePane, ''>, open: boolean) => ({
+    'aria-pressed': open,
+    'data-side-pane': pane,
+    onClick: (e: ReactMouseEvent) => {
+      const was = e.detail > 0 && pressedAtDown.current !== null ? pressedAtDown.current : open;
+      pressedAtDown.current = null;
+      showSide(was ? '' : pane);
+    },
   });
-  const toggleSide = (pane: Exclude<SidePane, ''>) => setSide(open => {
-    const next = open === pane ? '' : pane;
-    try { localStorage.setItem('hs-side', next); } catch { /* not kept */ }
-    return next;
-  });
-  const stats = side === 'usage';
-  const toggleStats = () => toggleSide('usage');
-  const toggleChanges = () => toggleSide('changes');
-  const toggleDocuments = () => toggleSide('documents');
   // Sessions to forget after exit and any report acknowledgement. The value says whether the pane was cleared.
   const closing = useRef(new Map<string, boolean>());
   // Of those, the ones the person closed with Close session: only their forget checks a managed worktree (MCR-233)
@@ -722,6 +747,26 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     setFocusedPane(id);
     pluginRegistry.emitEvent('pane:split', { leafId, dir });
   }, [setLayout, setFocusedPane]);
+  // Ask in a sub-session (MCR-125 S1): the new session opens in a pane split off the source's,
+  // or where sessions open when the source's pane is gone
+  const openBeside = useCallback((source: string, id: string) => {
+    setOpened(o => o.includes(id) ? o : [...o, id]);
+    setSelected(id);
+    const pane = newPaneId('p');
+    const item: PaneItem = { kind: 'session', id };
+    setLayout(prev => {
+      const from = findLeafByItem(prev, { kind: 'session', id: source });
+      return from ? splitLeaf(prev, from.id, 'row', 'after', { kind: 'leaf', id: pane, pane: paneOf(item) }, newPaneId('s')) : addSlot(prev, pane, item);
+    });
+    setFocusedPane(pane);
+    pluginRegistry.emitEvent('session:selected', { id });
+  }, [setLayout, setFocusedPane]);
+  /** Ask in a sub-session, for an agent's session: the installed agents that take a question */
+  const askSetup = (h: Hosted): AskSetup | undefined => {
+    if (!askOn || !isAgent(h)) return undefined;
+    const agents = offered(knownAgents(), foundAgents).filter(a => a.takesTasks && startable.some(p => p.id === a.id)).map(a => ({ id: a.id, label: a.label, fork: !!a.fork }));
+    return { agent: h.harness?.profile || h.meta.profile || '', agents, onAsked: id => { void refresh(); openBeside(h.id, id); } };
+  };
   const closePane = useCallback((leafId: string) => {
     setLayout(prev => closeLeaf(prev, leafId));
     pluginRegistry.emitEvent('pane:closed', { leafId });
@@ -1666,9 +1711,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                     <span title={h.cwd}>{h.cwd}</span>
                     <ProgramLine hosted={h} compact/>
                     <div className="hs-pane-tools">
-                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} aria-pressed={side === 'changes'} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)" onClick={toggleChanges}>Changes</Button>
-                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} aria-pressed={side === 'documents'} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills" onClick={toggleDocuments}>Memory</Button>
-                      <Button variant="ghost" size="xs" icon={<BarChart3 size={13}/>} aria-pressed={stats} title="Tokens, context size, tools and skills of this session" onClick={toggleStats}>Usage</Button>
+                      <Button variant="ghost" size="xs" icon={<GitCompare size={13}/>} {...sideButton('changes', side === 'changes' && isFocused)} title="This session's git work tree: branch, commits, uncommitted work and diffs (read only)">Changes</Button>
+                      <Button variant="ghost" size="xs" icon={<Brain size={13}/>} {...sideButton('documents', side === 'documents' && isFocused)} title="The memory notes of this session's folder, then its CLAUDE.md, AGENTS.md, rules, plans and skills">Memory</Button>
+                      <Button variant="ghost" size="xs" icon={<IdCard size={13}/>} {...sideButton('profile', stats && isFocused)} title="The profile this session was started with, and its usage: tokens, context size, tools and skills">Profile</Button>
                       {paneTools?.({ leafId: node.id, multiPane, controller })}
                       <PaneMenu/>
                     </div>
@@ -1691,7 +1736,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                 return (
                   <>
                     {!parked && (sessionHeaderOverride
-                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats, toggleStats, changesOpen: side === 'changes', toggleChanges, documentsOpen: side === 'documents', toggleDocuments, controller, defaultRender: defaultHeader })
+                      ? sessionHeaderOverride({ session: h, leafId: node.id, multiPane, isFocused, statsOpen: stats && isFocused, toggleStats: () => showSide(stats && isFocused ? '' : 'profile'), changesOpen: side === 'changes' && isFocused, toggleChanges: () => showSide(side === 'changes' && isFocused ? '' : 'changes'), documentsOpen: side === 'documents' && isFocused, toggleDocuments: () => showSide(side === 'documents' && isFocused ? '' : 'documents'), controller, defaultRender: defaultHeader })
                       : defaultHeader())}
                     {/* The cockpit sits over the Supervisor's own terminal; a session's board over its own */}
                     {installStrip}
@@ -1704,10 +1749,13 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)}/>;
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current}
+                        linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                      </LiveSession>;
                     }}>
-                      {onScreen => <>
-                        {!parked && stats && isFocused && <SessionStats session={h} active={active} onScreen={onScreen} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
+                      {() => <>
+                        {!parked && stats && isFocused && <SessionProfile session={h} active={active} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}
                         {!parked && side === 'changes' && isFocused && <ChangesPane session={h} active={active} hint={indexedSession(h, metrics)?.cwd}/>}
                         {!parked && side === 'documents' && isFocused && <DocumentsPane folder={h.cwd} active={active}/>}
                       </>}

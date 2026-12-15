@@ -42,7 +42,7 @@ pub fn check(
         .map(|(k, v)| (k.to_owned(), v.to_owned()))
         .collect();
     launch_env.extend_from_slice(env);
-    let exe = std::env::current_exe().map_err(|_| UNAVAILABLE)?;
+    let exe = crate::peer::current_exe().map_err(|_| UNAVAILABLE)?;
     run(
         exe.to_str().ok_or(UNAVAILABLE)?,
         dir,
