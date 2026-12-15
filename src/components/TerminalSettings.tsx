@@ -28,14 +28,17 @@ export default function TerminalSettings() {
   const [sizeDraft, setSizeDraft] = useState(String(size));
   useEffect(() => { setFamilyDraft(family); }, [family]);
   useEffect(() => { setSizeDraft(String(size)); }, [size]);
-  // The list: the monospaced fonts installed here, as the system's font folders have them, and the page's own
-  const [suggestions, setSuggestions] = useState<string[]>([]);
+  // The list: the monospaced fonts installed here, as the system's font folders have them, and the page's own,
+  // each shown as soon as it is known
+  const [installed, setInstalled] = useState<string[]>([]);
+  const [web, setWeb] = useState<string[]>([]);
   useEffect(() => {
     let live = true;
-    void Promise.all([installedMonospaceFonts().catch(() => []), webMonospaceFamilies().catch(() => [])])
-      .then(([installed, web]) => { if (live) setSuggestions(offeredFamilies([...installed, ...web])); });
+    installedMonospaceFonts().then((names) => { if (live) setInstalled(names); }, () => {});
+    webMonospaceFamilies().then((names) => { if (live) setWeb(names); }, () => {});
     return () => { live = false; };
   }, []);
+  const suggestions = useMemo(() => offeredFamilies([...installed, ...web]), [installed, web]);
   const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
 
   const commitFamily = (value = familyDraft) => {

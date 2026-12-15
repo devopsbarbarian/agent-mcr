@@ -52,6 +52,17 @@ it('offers the installed monospaced fonts, sorted, and only names that survive a
   expect(options).toEqual(['Fira Code', 'Hack', 'Hack Nerd Font Mono', 'Menlo', 'Monaco']);
 });
 
+it("offers the installed fonts though the page's web fonts never finish loading", async () => {
+  act(() => root.unmount());
+  Object.defineProperty(document, 'fonts', { configurable: true, value: { forEach: (f: (face: { family: string }) => void) => f({ family: 'Slow Mono' }), load: () => new Promise(() => {}) } });
+  try {
+    root = createRoot(host);
+    await act(async () => root.render(<TerminalSettings/>));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 0)); });
+    expect([...host.querySelectorAll('#hs-terminal-fonts option')].map(o => o.getAttribute('value'))).toEqual(['Fira Code', 'Hack', 'Hack Nerd Font Mono', 'Menlo', 'Monaco']);
+  } finally { Reflect.deleteProperty(document, 'fonts'); }
+});
+
 it('offers nothing, and still takes a typed name, when the fonts cannot be listed', async () => {
   act(() => root.unmount());
   vi.mocked(installedMonospaceFonts).mockRejectedValue(new Error('no command'));
