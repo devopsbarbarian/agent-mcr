@@ -33,63 +33,14 @@ const parser = new MarkdownIt({ linkify: true });
 const guesses = (text: string) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
   t.type !== 'link_open' ? [] : [t.markup === 'linkify' && /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
 
-// Whether the text, which ends at a blank, ends inside the link or definition
-// whose `](`, `][` or `]:` ends at `at`. In doubt it does: that costs a link and
-// opens no wrong one.
-function unfinished(text: string, kind: string, at: number): boolean {
-  const { parseLinkDestination, parseLinkTitle } = parser.helpers;
-  const match = (pattern: RegExp, from: number) => { pattern.lastIndex = from; return pattern.exec(text)?.[0]; };
-  const blanks = (from: number) => from + match(/(?:[ \t]|[\r\n][ \t>]*)*/y, from)!.length;
-  if (kind === '[') return match(/[^[\]\\`<]*\]/y, at) === undefined;
-  const start = blanks(at);
-  if (start === text.length || match(/<(?:\\[^\r\n]|[^\\<>\r\n])*\\?$/y, start)) return true;
-  const address = parseLinkDestination(text, start, text.length);
-  if (!address.ok) return false;
-  const next = blanks(address.pos);
-  // A definition is whole at the end of its line; a title below does not change its address
-  const ended = (from: number, to: number) => kind === ':' && /[\r\n]/.test(text.slice(from, to));
-  if (ended(address.pos, next)) return false;
-  if (next === text.length) return true;
-  if (next === address.pos || !/["'(]/.test(text[next])) return false;
-  const title = parseLinkTitle(text, next, text.length);
-  if (!title.ok) return true;
-  const close = blanks(title.pos);
-  return close === text.length && !ended(title.pos, close);
-}
-
-// The service cuts a long message anywhere, also inside an address or a key. The
-// length of its start that the cut leaves no doubt about, which ends at a blank:
-// without the last run of other characters, and without a link or definition it
-// ends in, from the run with the `]` on: its address may be a part, its label may
-// name another definition, and an address before it may go on in it.
-function beforeCut(text: string): number {
-  const blank = (end: number) => text.slice(0, end).search(/(?<![^ \t\r\n])[^ \t\r\n]*$/);
-  let end = blank(text.length);
-  // No link goes past a blank line
-  const before = [...text.slice(0, end).matchAll(/\n[ \t>]*\r?\n/g)].pop();
-  const from = before ? before.index + before[0].length : 0;
-  // One link held back can leave the text in another; after some, all the paragraph is
-  for (let i = 0; i < 20; i++) {
-    const kept = text.slice(0, end);
-    const open = [...kept.slice(from).matchAll(/\]([([:])/g)].find(m => unfinished(kept, m[1], from + m.index + 2));
-    if (!open) return end;
-    end = blank(from + open.index);
-  }
-  return from;
-}
-
-// The rest of a cut message, as plain text where the message ends: in its open
-// code block, paragraph or list item, else below
+// The last line of a message the service cut, as plain text: in the code block
+// still open there (a letter in its place would be in it), else a paragraph
 function appendRest(content: DocumentFragment, kept: string, rest: string) {
-  let last = content.lastElementChild;
-  const code = last?.matches('.code-block-wrapper') && !/(?:`{3}|~{3})\s*$/.test(kept) ? last.querySelector('code') : null;
-  if (code) { code.append(rest); return; }
-  while (last?.matches('ul, ol, li, blockquote') && last.lastElementChild?.matches('ul, ol, li, blockquote, p')) last = last.lastElementChild;
-  if (!last?.matches('p, li') || /\n[ \t>]*\r?\n[ \t>]*$/.test(kept)) {
-    last = document.createElement('p');
-    content.append(last);
-  }
-  last.append(' ' + rest);
+  const open = parser.parse(kept + /^\s*/.exec(rest)![0] + 'x', {}).filter(t => t.nesting >= 0).pop()?.type === 'fence';
+  const pre = open ? [...content.querySelectorAll('pre')].pop() : null;
+  const end = pre ? pre.querySelector('code') ?? pre : document.createElement('p');
+  if (!pre) content.append(end);
+  end.append(rest);
 }
 
 // A ticket key as the whole label of a link (MCR-505), whatever the setting names
@@ -195,7 +146,9 @@ function follow(e: SyntheticEvent) {
 // and mail links and the short forms of the person's setting open outside the app.
 const Message = memo(function Message({ text, truncated, references }: { text: string; truncated: boolean; references: ReferenceMatcher | null }) {
   const html = useMemo(() => {
-    const kept = truncated ? text.slice(0, beforeCut(text)) : text;
+    // The cut may be inside an address or a key, so the last line has no links. A link
+    // or label that itself goes over a line break can still be read without its end.
+    const kept = truncated ? text.slice(0, Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1) : text;
     const template = document.createElement('template');
     template.innerHTML = parseMarkdown(kept);
     const content = template.content;

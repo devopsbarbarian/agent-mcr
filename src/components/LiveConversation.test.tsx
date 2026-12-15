@@ -76,7 +76,7 @@ it('pairs parallel results across pages, keeps orphan and standalone errors visi
 });
 
 it('renders reader Markdown without document navigation, active HTML or image loads and labels clipped previews', async () => {
-  read.mockResolvedValue(page([{ ...event(1, 'user', '**hello** <script>x()</script> ![x](//example.test/x) [link](file:///a)'), truncated: true },
+  read.mockResolvedValue(page([{ ...event(1, 'user', '**hello** <script>x()</script> ![x](//example.test/x) [link](file:///a)\nthe cu'), truncated: true },
     event(2, 'assistant', '# Hi\n\n![y](https://example.test/) [web](https://example.test/)\n\n```mermaid\n<img src=x>\n```')]));
   show();
   await click('Conversation');
@@ -237,38 +237,21 @@ it('holds a click back only for a selection that touches its link', async () => 
 });
 
 // The service cuts a message at 12,000 characters, wherever that falls
-const DOCS = '[docs]: https://old.test/\n\n';
 it.each([
   // [the text, the addresses it links whole, those it links cut]
-  ['a definition used above', '[notes][r]\n\ntext\n\n[r]: https://docs.example.com', ['https://docs.example.com/'], []],
+  ['a definition used above', '[notes][r]\n\n[r]: https://docs.example.com', ['https://docs.example.com/'], []],
   ['a definition on two lines', '[notes][r]\n\n[r]:\nhttps://docs.example.com', ['https://docs.example.com/'], []],
-  ['a definition that may not be one', '[notes][r]\n\n[r]: https://a.test/ mor', ['https://a.test/'], []],
-  ['a definition in brackets', '[notes][r]\n\n[r]: <https://a.test/a b', ['https://a.test/a'], []],
-  ['a definition in its title', '[notes][r]\n\n[r]: https://a.test/?a&amp;b "some tit', ['https://a.test/?a&amp;b'], []],
-  ['a definition after a whole one', '[notes][r]\n\n[r]: https://a.test/\n[s]: https://b.te', ['https://a.test/'], ['https://a.test/']],
   ['an address', 'see https://docs.example.com', ['https://docs.example.com/'], []],
-  ['an address with a no-break space', '[notes][r]\n\n[r]: https://a.test/a\u00a0b', ['https://a.test/a%C2%A0b'], []],
+  ['an address in brackets', '[web](<https://a.test/a b', ['https://a.test/a'], []],
   ['a mail address', 'mail support@example.com', ['mailto:support@example.com'], []],
   ['a ticket key', 'see MCR-41', ['https://jira.test/browse/MCR-41'], []],
   ['an issue', 'see #8', ['https://github.test/o/r/issues/8'], []],
-  ['a link in its address', '[my web](https://a.test/a', ['https://a.test/a'], []],
-  ['a link in brackets', '[web](<https://a.test/a b', ['https://a.test/a'], []],
-  ['a link in its title', '[web](https://a.test/?a&amp;b "some tit', ['https://a.test/?a&amp;b'], []],
-  ['a link after its title', '[web](https://a.test/ "title" ', ['https://a.test/'], []],
-  ['a link in the title of a link', '[web](https://a.test/?a&amp;b "see [x](https://b.test/ "ti', ['https://a.test/?a&amp;b', 'https://b.test/'], []],
-  ['a link in a quote', '> [web](https://a.test/?a&amp;b\n> "some tit', ['https://a.test/?a&amp;b'], []],
   // The label alone would be a link to another definition
-  ['a label', DOCS + '[docs][new na', ['https://old.test/'], []],
-  ['a label before an address', DOCS + '[docs](<https://a.test/a b', ['https://old.test/', 'https://a.test/a'], []],
-  ['a label before a label', DOCS + '[docs][my web](<https://a.test/a b', ['https://a.test/a'], []],
-  ['an address that goes on in a label', 'https://a.test/x[y][my web', ['https://a.test/x%5By%5D'], []],
-  ['a long row of them', 'see MCR-417\n\n' + '[x](a '.repeat(30) + 'b', ['https://jira.test/browse/MCR-417'], ['https://jira.test/browse/MCR-417']],
-  ['whole links before the cut', 'https://a.test/ [web](https://b.test/ "t"), MCR-417 [docs][] "quoted te\n\n' + DOCS + 'and MCR-4',
-    ['https://a.test/', 'https://b.test/', 'https://jira.test/browse/MCR-417', 'https://old.test/', 'https://jira.test/browse/MCR-4'],
-    ['https://a.test/', 'https://b.test/', 'https://jira.test/browse/MCR-417', 'https://old.test/']],
-  ['whole links in the last paragraph', '[web](https://b.test/), "quoted MCR-417 te', ['https://b.test/', 'https://jira.test/browse/MCR-417'], ['https://b.test/', 'https://jira.test/browse/MCR-417']],
-  ['a link before a blank', 'see MCR-417 ', ['https://jira.test/browse/MCR-417'], ['https://jira.test/browse/MCR-417']],
-] as const)('links nothing that the cut may have shortened: %s', async (_, text, whole, cut) => {
+  ['a label', '[docs]: https://old.test/\n\n[docs][new na', ['https://old.test/'], []],
+  ['links on earlier lines', '[web][r] MCR-417\n\n[r]: https://a.test/\n\nhttps://b.test/\nMCR-4',
+    ['https://a.test/', 'https://jira.test/browse/MCR-417', 'https://b.test/', 'https://jira.test/browse/MCR-4'],
+    ['https://a.test/', 'https://jira.test/browse/MCR-417', 'https://b.test/']],
+] as const)('links nothing on the last line of a cut message: %s', async (_, text, whole, cut) => {
   references = rules('/hub');
   for (const [truncated, titles] of [[false, whole], [true, cut]] as const) {
     expect((await message(text, 'assistant', truncated)).map(a => a.title), String(truncated)).toEqual(titles);
@@ -276,29 +259,24 @@ it.each([
   }
 });
 
-it('shows all the text of a cut message, its end as plain text', async () => {
-  for (const [text, shown] of [
+it('shows all the text of a cut message, its last line as plain text', async () => {
+  for (const [text, shown, code] of [
     ['长'.repeat(12000), '长'.repeat(12000)],
-    ['https://a.test/' + 'a'.repeat(500), 'https://a.test/' + 'a'.repeat(500)],
-    ['**bold** and **cu', 'bold and **cu'],
-    ['one\n\n- two\n- **three** [web](<https://a.test/a b', 'one two three [web](<https://a.test/a b'],
-    ['[r]: <https://a.test/a <b', '[r]: <https://a.test/a <b'],
-    ['one\n\n<b>tw', 'one <b>tw'],
-    ['```\nlet a = m[0][b c', 'text let a = m[0][b c'],
-    ['```mermaid\ngraph TD\nA --', 'graph TD A --'],
-    ['- ```\n  code\n  ```\n- three fo', 'text code three fo'],
+    ['**one**\r\n- two\n<b>**th', 'one two <b>**th'],
+    // In the code block still open there, also in a list; not in one that ended
+    ['```\nlet a = 1\n\n  let b', 'text let a = 1 let b', 'let a = 1\n\n  let b'],
+    ['```\nlet a', 'text let a', 'let a'],
+    ['- ```\n  let a\n  let b', 'text let a let b', 'let a\n  let b'],
+    ['```\nlet a\n```\nlet b', 'text let a let b', 'let a\n'],
+    ['```\nlet a\n```\n```mermaid\ngraph TD\nA --', 'text let a graph TD A --', 'let a\n'],
   ]) {
     expect(await message(text, 'user', true)).toEqual([]);
-    expect(host.querySelector('.markdown-body')!.textContent!.replace(/\s+/g, ' ').trim()).toBe(shown);
-    expect(host.querySelector('.markdown-body b')).toBeNull();
+    const body = host.querySelector('.markdown-body')!;
+    expect(body.textContent!.replace(/\s+/g, ' ').trim()).toBe(shown);
+    expect(body.querySelector('b')).toBeNull();
+    expect(body.querySelector('pre code')?.textContent).toBe(code);
     await click('Terminal');
   }
-  // In the paragraph or the list item it ends, not below it
-  await message('one\n\n- two\n- three fo', 'user', true);
-  expect(host.querySelector('.markdown-body li:last-child')!.textContent).toBe('three fo');
-  await click('Terminal');
-  await message('```\nlet a = 1\nlet b', 'user', true);
-  expect(host.querySelector('.markdown-body code')!.textContent).toBe('let a = 1\nlet b');
 });
 
 it('opens nothing on the click that ends a drag which selected nothing, and holds no later click back', async () => {
