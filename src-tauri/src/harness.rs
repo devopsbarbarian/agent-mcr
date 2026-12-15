@@ -1843,6 +1843,19 @@ pub struct Tracked {
     /// cannot read, with its name, supervisor and executors)
     #[serde(skip_serializing_if = "Option::is_none", deserialize_with = "crate::profiles::lenient_ref")]
     pub agent_profile: Option<crate::profiles::ProfileRef>,
+    /// The supervision ceiling of this launch. A restart can recheck Codex
+    /// capability only within that ceiling. Older or missing records grant nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub review_ceiling_allows: bool,
+    /// Its launch may pass automatic review to an executor under a root.
+    /// Delivery leads hold delivery themselves. The root Supervisor's role
+    /// leaves an executor's rung its own.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub delegates_auto_review: bool,
+    /// An existing process with this reviewer cannot be bound below a
+    /// supervisor who could not have launched it with automatic review.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub codex_auto_review: bool,
     /// The mode and its reason at launch. An older session has no launch record.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub effective_mode: Option<String>,
@@ -2266,6 +2279,16 @@ const ENDED_DAYS: u64 = 30;
 #[derive(Serialize, Deserialize, Clone, Debug, Default, PartialEq)]
 #[serde(rename_all = "camelCase", default)]
 struct Ended {
+    /// A resume from Past can inherit review only from a conversation that
+    /// actually ran with it. Missing and expired launch evidence grants nothing.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    resume_auto_review: bool,
+    /// Order review records by their launch, even if an older session was
+    /// forgotten later. The forget time below controls retention.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    review_launch: Option<u64>,
+    #[serde(skip_serializing_if = "String::is_empty")]
+    profile: String,
     conversations: Vec<String>,
     former_ids: Vec<String>,
     at: u64,
@@ -2433,6 +2456,36 @@ impl Store {
         out
     }
 
+    /// A bind can put an existing lead under a different supervisor. Check
+    /// its whole current chain while holding the same lifecycle lock as bind.
+    fn delegates_review(&self, parent: &str) -> bool {
+        std::iter::once(parent.to_owned()).chain(self.chain(parent)).all(|id| self.sessions.get(&id).is_some_and(|t| t.delegates_auto_review))
+    }
+
+    /// Launch decisions are snapshots. A parent restart changes what new
+    /// launches beneath it can inherit; a running executor keeps its process.
+    fn can_resume_review(&self, t: &Tracked) -> bool {
+        t.review_ceiling_allows
+            && (t.delegates_auto_review || t.codex_auto_review)
+            && t.supervisor.as_deref().is_none_or(|up| self.delegates_review(up))
+    }
+
+    fn review_ceiling_allows(&self, profile: &str, above: Option<&str>, replacing: Option<&str>, resume: Option<&str>) -> bool {
+        if above.is_some_and(|parent| !self.delegates_review(parent)) {
+            return false;
+        }
+        if let Some(old) = replacing {
+            return self.sessions.get(old).is_some_and(|old| old.review_ceiling_allows && old.supervisor.as_deref().is_none_or(|up| self.delegates_review(up)));
+        }
+        let Some(conversation) = resume else { return true };
+        let tracked = self.sessions.values()
+            .filter(|t| t.profile == profile && (t.agent_session.as_deref() == Some(conversation) || t.launch_conversation.as_deref() == Some(conversation)))
+            .map(|t| (t.launched, self.can_resume_review(t)));
+        let ended = self.ended.values().filter(|e| e.profile == profile && e.conversations.iter().any(|c| c == conversation)).map(|e| (e.review_launch.unwrap_or(0), e.resume_auto_review));
+        // Newest known run. At equal times prefer the restrictive answer.
+        tracked.chain(ended).max_by_key(|(at, allows)| (*at, !allows)).is_some_and(|(_, allows)| allows)
+    }
+
     /// What the cockpit joins with the published text at every read, and
     /// checks a publish against: taken from the store alone, never from an
     /// agent's word.
@@ -2585,7 +2638,23 @@ impl Store {
             }
             all
         });
-        self.ended.insert(id.to_string(), Ended { conversations, former_ids: t.former_ids.clone(), at: now });
+        let mut ended = Ended { conversations, former_ids: t.former_ids.clone(), at: now, ..Ended::default() };
+        if !ended.conversations.is_empty() && adapter(&t.profile).envelope().surface.uses_auto_root() {
+            ended.resume_auto_review = self.can_resume_review(t);
+            ended.review_launch = (t.launched > 0).then_some(t.launched);
+            ended.profile = t.profile.clone();
+        }
+        self.ended.remove(id);
+        // Records go by when they were forgotten, so one of an earlier launch
+        // can outlive the newest: only the newest launch of a conversation
+        // may grant, and at equal times both must (`review_ceiling_allows`)
+        for other in self.ended.values_mut().filter(|e| e.profile == ended.profile && e.conversations.iter().any(|c| ended.conversations.contains(c))) {
+            let both = other.resume_auto_review && ended.resume_auto_review;
+            let order = other.review_launch.cmp(&ended.review_launch);
+            other.resume_auto_review &= order.is_gt() || order.is_eq() && both;
+            ended.resume_auto_review &= order.is_lt() || order.is_eq() && both;
+        }
+        self.ended.insert(id.to_string(), ended);
         let oldest = now.saturating_sub(ENDED_DAYS * 86_400_000);
         self.ended.retain(|_, e| e.at >= oldest);
         while self.ended.len() > MAX_ENDED {
@@ -2657,6 +2726,9 @@ impl Store {
             }
             if self.executors(up).iter().filter(|e| *e != child).count() >= MAX_EXECUTORS {
                 return Err(format!("Refused: that session already has {MAX_EXECUTORS} executors"));
+            }
+            if !self.delegates_review(up) && self.sessions.iter().any(|(id, t)| t.codex_auto_review && t.state != ENDED && (id == child || self.under(child, id))) {
+                return Err("That session tree runs Codex with automatic approval review. Start a new executor under this supervisor to apply its review ceiling".into());
             }
         }
         if let Some(t) = self.sessions.get_mut(child) {
@@ -2777,6 +2849,15 @@ impl Store {
             t.tags.state = Some((state.into(), source));
         }
         self.set_state(session, state);
+    }
+
+    /// `set_state_as` for a hook, or, at a prompt newer than the hook
+    /// (`asked`), the state the session goes back to once that is answered
+    fn moved_to(&mut self, session: &str, state: &str, source: seq::Source, asked: bool) {
+        match self.sessions.get_mut(session).and_then(|t| t.attention.as_mut()).filter(|_| asked) {
+            Some(mark) => mark.was = state.into(),
+            None => self.set_state_as(session, state, source),
+        }
     }
 
     /// The turn ended: the working task of this session is done.
@@ -4234,6 +4315,15 @@ fn read_store(bytes: &[u8]) -> Result<(Store, Vec<String>), String> {
     if all.get("notice").is_some_and(|n| !n.is_null() && StoreNotice::deserialize(n).is_err()) {
         all.remove("notice");
     }
+    // Asked here, where a profile this build cannot read still differs from
+    // none (`lenient_ref`): no bare session is made of it (D6, MCR-518)
+    for session in all.get_mut("sessions").and_then(Value::as_object_mut).into_iter().flat_map(|all| all.values_mut()) {
+        let profile = &session["agentProfile"];
+        if !profile.is_null() && !crate::profiles::ProfileRef::deserialize(profile).is_ok_and(|p| p.allows_auto_review()) {
+            session["reviewCeilingAllows"] = json!(false);
+            session["delegatesAutoReview"] = json!(false);
+        }
+    }
     let schema = all.get("schema").and_then(Value::as_u64).unwrap_or(0);
     if schema > u64::from(STORE_SCHEMA) {
         lost.push(format!("schema {schema} is later than this build's {STORE_SCHEMA}: what this build does not know of it is not carried over"));
@@ -4858,8 +4948,10 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 }
                 return false;
             }
-            // Codex is about to ask: the same mark as a prompt Claude Code reports.
-            // The hook itself prints nothing, so Codex asks the person as always (D6)
+            // Codex 0.177.3 calls this hook before it routes the request to
+            // the reviewer. A decision there needs no human input. A real
+            // human checkpoint still announces itself in the terminal.
+            "PermissionRequest" if tracked.codex_auto_review => return false,
             "PermissionRequest" => {
                 let tool = payload["tool_name"].as_str().unwrap_or("a tool");
                 let mut asks = format!("Codex asks to use {}", tool.chars().filter(|c| !c.is_control()).take(60).collect::<String>());
@@ -5024,6 +5116,13 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             tracked.child_asks.clear();
         }
     }
+    // A prompt seen in the terminal after this hook was kept is not answered
+    // by it (MCR-465, D6). Asked of a start, and of every hook of Codex with
+    // automatic review, whose prompts only the terminal shows (MCR-518). Any
+    // other agent's prompt is a kept hook too, marked when it is applied: the
+    // order of the hooks decides there, not the time of the mark
+    let asked_since = (event == "SessionStart" || tracked.codex_auto_review)
+        && store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came));
     match event {
         "SessionStart" => {
             tracked.precise = true;
@@ -5031,8 +5130,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             if payload["source"].as_str() == Some("startup") {
                 tracked.child_asks.clear();
             }
-            // A prompt seen in the terminal after this start was kept is not answered by it (MCR-465, D6)
-            if store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came)) {
+            if asked_since {
                 return false;
             }
             drop_prompt(tracked);
@@ -5046,15 +5144,17 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // A prompt the harness did not type is the operator's: they have
             // seen the report. A mark of what was not taken goes only with
             // its sign (`took`), never with a subagent's prompt
-            if event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
+            if !asked_since && event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
                 tracked.pending_report = None;
             }
-            store.set_state_as(session, "working", seq::Source::Agent);
+            store.moved_to(session, "working", seq::Source::Agent, asked_since);
             // The plan's mark ended above as any prompt's does; this is the row's stamp only
             if event == "PostToolUse" && payload["tool_name"].as_str() == Some(PLAN_TOOL) {
                 store.plan_approved(session, call_id(&payload["tool_use_id"]));
@@ -5100,7 +5200,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             }
             let message = text(&payload["last_assistant_message"]).or_else(|| text(&payload["last-assistant-message"]));
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // An agent that reports no prompts (Codex): a later turn the harness
             // did not start was the operator's, and so their answer to the report
             let since = tracked.attention.as_ref().map(|a| a.since).unwrap_or(0);
@@ -5113,7 +5215,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.last_message = message.clone();
                 tracked.last_message_at = now_ms();
             }
-            store.set_state_as(session, "idle", seq::Source::TurnEnd);
+            store.moved_to(session, "idle", seq::Source::TurnEnd, asked_since);
             // A turn that ends while a peer still owes a reply is not the end
             // of the task, nor is one that ends before the task is typed (MCR-339)
             if !untyped && store.awaiting(session).is_empty() {
@@ -5232,6 +5334,8 @@ pub struct Harness {
     /// refuses, as no test may run the real one
     #[cfg(test)]
     sockets_check: Mutex<Option<SocketsCheck>>,
+    #[cfg(test)]
+    review_check: Result<(), &'static str>,
     /// The system a launch decides the Codex socket profile for, in place of
     /// this one's (`launch_os`), so the tests of another system's line run
     /// here too
@@ -5611,7 +5715,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -6538,6 +6642,16 @@ impl Harness {
         }
     }
 
+    #[cfg(not(test))]
+    fn codex_review_check(&self, dir: &Path, env: &[(String, String)], tmpdir: Option<&str>) -> Result<(), &'static str> {
+        crate::codex_review::check(dir, env, tmpdir)
+    }
+
+    #[cfg(test)]
+    fn codex_review_check(&self, _: &Path, _: &[(String, String)], _: Option<&str>) -> Result<(), &'static str> {
+        self.review_check
+    }
+
     /// The system whose Codex line a launch decides (MCR-162)
     fn launch_os(&self) -> &'static str {
         #[cfg(test)]
@@ -6972,6 +7086,11 @@ impl Harness {
             Some(pending) => pending.worktree().path.clone(),
             None => original_dir.expect("unmanaged working folder"),
         };
+        // Recorded with the ceiling, so a restart, a resume, a fork and a bind
+        // keep to it also when the profile is not known by then (D6, MCR-518)
+        let codex_review_ceiling_allows = !supervisor && agent.envelope().surface.uses_auto_root()
+            && chosen.as_ref().is_none_or(|c| c.reference().allows_auto_review())
+            && lock(&self.store).review_ceiling_allows(&profile, above.as_deref(), replacing, resume);
         // The inference endpoint (Settings → Inference, MCR-408): the
         // profile's, else the agent's default; read here, with no lock held.
         // One that no longer fits refuses the start rather than starting the
@@ -7040,12 +7159,14 @@ impl Harness {
         // Codex reads the roots only where a root could change its line
         // (MCR-162 review 17269 P3): an unreadable auto-mode.json never stops
         // a Codex launch, it only keeps the plain line, and says so
-        let codex_could = Launch { profile: &profile, supervisor, agent: chosen.as_ref().map(|c| &c.profile), ..Default::default() }.codex_could_take_sockets(self.launch_os());
+        let candidate = Launch { profile: &profile, supervisor, agent: chosen.as_ref().map(|c| &c.profile), inference: inference.as_ref(), below_delivering_lead, ..Default::default() };
+        let codex_could = candidate.codex_could_take_sockets(self.launch_os());
+        let review_candidate = candidate.codex_could_auto_review();
         // An agent whose root only widens its sandbox (`UnderRoot::Sockets`)
         // keeps its plain line when the roots cannot be read; for the others
         // an unreadable file refuses the start (MCR-418)
         let (root, mut rejected) = match agent.envelope().surface.under_root {
-            crate::agents::envelope::UnderRoot::Sockets if !codex_could => (None, Vec::new()),
+            crate::agents::envelope::UnderRoot::Sockets if !codex_could && !review_candidate => (None, Vec::new()),
             crate::agents::envelope::UnderRoot::Sockets => match auto_mode::matching_root(&self.dir, &home, &dir, &profile, supervisor) {
                 Ok(m) => (m.root, m.rejected),
                 Err(e) => {
@@ -7124,7 +7245,7 @@ impl Harness {
                     None => origin == Origin::Operator && above.is_none() && task.is_none(),
                 },
             };
-        let launch = Launch {
+        let mut launch = Launch {
             supervisor,
             plan_first,
             plugin: &plugin.display().to_string(),
@@ -7142,6 +7263,8 @@ impl Harness {
             own_hooks: lock(&self.store).codex_hooks,
             agent: chosen.as_ref().map(|c| &c.profile),
             auto_root: root.as_deref(),
+            codex_review: None,
+            codex_socket_granted: root.is_some() && codex_could && sockets_refused.is_none(),
             sockets_refused,
             codex_ports,
             ports_refused,
@@ -7153,6 +7276,19 @@ impl Harness {
             cwd: Some(dir_text),
             below_delivering_lead,
         };
+        if install.is_none() && root.is_some() && review_candidate {
+            launch.codex_review = Some(if chosen.as_ref().is_some_and(|c| c.profile.role == crate::profiles::Role::Implementer) {
+                Err("implementers always ask the operator")
+            } else if !codex_review_ceiling_allows {
+                Err("the session's permission ceiling requires operator review")
+            } else if !launch.codex_review_cwd_supported(self.launch_os()) {
+                Err("Codex cannot pin the reviewer to this folder")
+            } else if !launch.codex_could_auto_review() {
+                Err("the Codex sandbox could not be verified")
+            } else {
+                self.codex_review_check(&dir, &own_env, tmpdir.as_deref())
+            });
+        }
         // What the session's plan bit begins as: the mode this start is in
         let planning = install.is_none() && launch.starts_in_plan();
         let (argv, mut spawn_env) = match install {
@@ -7225,6 +7361,10 @@ impl Harness {
             }
         }
         let effective_mode = launch.effective_mode(&rejected);
+        let codex_auto_review = launch.codex_uses_auto_review();
+        let delegates_auto_review = supervisor || (codex_review_ceiling_allows
+            && (launch.claude_uses_auto() || codex_auto_review)
+            && !chosen.as_ref().is_some_and(|c| c.profile.delivers()));
         if let Some(id) = replacing.filter(|id| live.clone().any(|s| s["id"] == *id)) {
             self.stop_for_restart(id)?;
         }
@@ -7315,6 +7455,9 @@ impl Harness {
                 worktree,
                 agent_profile: chosen.as_ref().map(|c| c.reference()),
                 effective_mode,
+                review_ceiling_allows: codex_review_ceiling_allows,
+                delegates_auto_review,
+                codex_auto_review,
                 planning,
                 quiet,
                 forked: fork_of.is_some(),
@@ -10003,10 +10146,10 @@ impl Harness {
     /// the service's timer, which also covers a prompt that was up while the
     /// service restarted.
     fn look(&self, id: &str, title: &str, output: Option<u64>) {
-        let (profile, hooked, own_hooks, prompt) = {
+        let (profile, hooked, hooks_identify_prompts, prompt) = {
             let store = lock(&self.store);
             let Some(t) = store.sessions.get(id) else { return };
-            (t.profile.clone(), t.hooked, t.own_hooks, t.attention.as_ref().filter(|a| a.kind == "permission" && a.report.is_none()).cloned())
+            (t.profile.clone(), t.hooked, t.own_hooks && !t.codex_auto_review, t.attention.as_ref().filter(|a| a.kind == "permission" && a.report.is_none()).cloned())
         };
         let agent = adapter(&profile);
         let titled = agent.title_asks(title);
@@ -10014,7 +10157,7 @@ impl Harness {
         // Its own hooks report its prompts: the terminal is not read for one.
         // A title that stops asking still takes a mark back (a refused request
         // has no hook)
-        if own_hooks && prompt.is_none() {
+        if hooks_identify_prompts && prompt.is_none() {
             return;
         }
         if titled.is_none() && !unreported {
@@ -14632,14 +14775,9 @@ mod tests {
         server.join().unwrap();
     }
 
-    /// MCR-162: a Codex session under an auto-mode root gets Unix sockets in
-    /// place of plain workspace-write, as a profile launch, a bare launch, an
-    /// executor and after a restart, once the launch check passed; whoami,
-    /// executor_create and overview say so. Outside the root, and on a system
-    /// other than macOS, the line is today's and nothing is checked. When the
-    /// check refuses (review 17269 P1), the session starts with plain
-    /// workspace-write and effectiveMode gives the reason; a restart decides
-    /// that before it hangs up the session it replaces.
+    /// Root-scoped Codex review and the macOS socket grant are independent.
+    /// The runner sees the grant only after its socket probe passes. A
+    /// checked network-off fallback can still request automatic review.
     #[test]
     #[cfg(unix)]
     fn codex_under_a_root_gets_unix_sockets_only_after_the_check() {
@@ -14802,13 +14940,13 @@ mod tests {
         }));
         let checks = || lock(&events).iter().filter(|e| *e == "check").count();
         let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
-        // Elsewhere the roots are not read for Codex, so no root is named
+        let automatic = if macos { "workspace-write + unix sockets + ports · automatic approval review (root ~/work, macOS firewall on at launch)" } else { "workspace-write · automatic approval review (root ~/work)" };
+        // This lead holds delivery. Its executor keeps operator review.
         let under = if macos { "workspace-write + unix sockets + ports (root ~/work, macOS firewall on at launch)" } else { "workspace-write (profile)" };
-        let under_bare = if macos { under } else { "workspace-write (adapter default)" };
 
         let lead = h.tool("session_create", &json!({"profile": "lead@codex", "cwd": "~/work"})).unwrap();
         let lead_id = lead["id"].as_str().unwrap().to_string();
-        assert_eq!(lead["effectiveMode"], under);
+        assert_eq!(lead["effectiveMode"], automatic);
         let executor = h.agent_tool(&lead_id, "executor_create", &json!({"profile": "implementer@codex", "cwd": worktree})).unwrap();
         assert_eq!(executor["effectiveMode"], under);
         let executor_id = executor["id"].as_str().unwrap().to_string();
@@ -14817,7 +14955,7 @@ mod tests {
         let overview = h.agent_tool(&lead_id, "overview", &json!({})).unwrap();
         assert_eq!(overview["sessions"][0]["executors"][0]["effectiveMode"], under);
         let bare = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
-        assert_eq!(bare["effectiveMode"], under_bare);
+        assert_eq!(bare["effectiveMode"], automatic);
         assert_eq!(checks(), if macos { 3 } else { 0 });
         let outside = h.tool("session_create", &json!({"profile": "codex", "cwd": elsewhere})).unwrap();
         assert_eq!(outside["effectiveMode"], "workspace-write (adapter default)");
@@ -14834,13 +14972,13 @@ mod tests {
         // The firewall is off: Unix sockets without ports, said with the reason
         *lock(&verdict) = Ok((false, Some("the macOS firewall is off")));
         let no_ports = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
-        let sockets_only = if macos { "workspace-write + unix sockets (root ~/work, no ports: the macOS firewall is off)" } else { under_bare };
+        let sockets_only = if macos { "workspace-write + unix sockets · automatic approval review (root ~/work, no ports: the macOS firewall is off)" } else { automatic };
         assert_eq!(no_ports["effectiveMode"], sockets_only);
 
         // The check refuses and then shows the plain line has no network
         let reason = "Codex's managed network proxy is not running";
         *lock(&verdict) = Err((reason, true));
-        let refused = if macos { format!("workspace-write (root ~/work, network off (checked), unix sockets refused: {reason})") } else { under_bare.to_string() };
+        let refused = if macos { format!("workspace-write · automatic approval review (root ~/work, network off (checked), unix sockets refused: {reason})") } else { automatic.to_string() };
         let fallback = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
         assert_eq!(fallback["effectiveMode"], refused.as_str());
         // A restart decides before it hangs up, and still restarts
@@ -14861,6 +14999,24 @@ mod tests {
             assert_eq!(at("check"), None);
         }
 
+        let worker = h.agent_tool(bare["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
+        assert_eq!(worker["effectiveMode"].as_str().unwrap().contains("automatic approval review"), !macos, "{worker}");
+        if macos {
+            assert!(worker["effectiveMode"].as_str().unwrap().contains("the Codex sandbox could not be verified"), "{worker}");
+        }
+        // Managed policy can refuse the reviewer even after the socket probe passed.
+        *lock(&verdict) = Ok((true, None));
+        h.review_check = Err("managed policy requires operator review");
+        let manual = h.tool("session_create", &json!({"profile": "codex", "cwd": work.join("repo")})).unwrap();
+        assert!(manual["effectiveMode"].as_str().unwrap().contains("managed policy requires operator review"), "{manual}");
+        h.review_check = Ok(());
+        let child = h.agent_tool(manual["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
+        assert!(child["effectiveMode"].as_str().unwrap().contains("the session's permission ceiling requires operator review"), "{child}");
+        let after = h.tool("session_restart", &json!({"session": child["id"], "force": true})).unwrap();
+        assert!(after["effectiveMode"].as_str().unwrap().contains("the session's permission ceiling requires operator review"), "{after}");
+        let allowed = h.agent_tool(bare["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
+        assert_eq!(allowed["effectiveMode"], automatic);
+
         let spawned = lock(&spawned);
         let tmp = |i: usize| spawned[i]["env"]["TMPDIR"].as_str().map(str::to_owned);
         let line = |i: usize| session_line(&spawned[i]);
@@ -14877,10 +15033,17 @@ mod tests {
             assert_eq!(line.contains("network_access=false"), macos && i >= 8, "{line}");
             assert_eq!(line.matches("on-request").count(), 1, "{line}");
         }
-        assert!(line(2).starts_with("exec codex '--enable' 'network_proxy'") == macos, "{}", line(2));
+        let repo = work.join("repo");
+        let under_root = |words: &str| crate::agents::in_folder(repo.to_str().unwrap(), "") + words;
+        assert!(line(2).starts_with(&under_root("codex '--enable' 'network_proxy'")) == macos, "{}", line(2));
         assert!(line(3).starts_with("exec codex --sandbox workspace-write --ask-for-approval on-request "), "{}", line(3));
         if macos {
-            assert!(line(8).starts_with("exec codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' "), "{}", line(8));
+            assert!(line(8).starts_with(&under_root("codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' ")), "{}", line(8));
+        }
+        for (i, auto) in [(0, true), (1, false), (2, true), (3, false), (4, false), (6, false), (7, true), (8, true), (9, false), (10, !macos), (11, false), (12, false), (13, false), (14, true)] {
+            let line = line(i);
+            assert_eq!(line.matches("approvals_reviewer").count(), 1, "{line}");
+            assert_eq!(line.contains("auto_review"), auto, "{line}");
         }
         assert!(!line(5).contains("network_proxy") && !line(5).contains("default_permissions"), "{}", line(5));
 
@@ -14892,7 +15055,7 @@ mod tests {
         // Claude, and Codex elsewhere, keep the runner's TMPDIR
         let root = dir.join(crate::session_tmp::ROOT);
         let mut given = BTreeSet::new();
-        for i in [0, 1, 2, 3, 4, 6, 7, 8, 9] {
+        for i in (0..spawned.len()).filter(|i| *i != 5) {
             if !macos {
                 assert_eq!(tmp(i), None, "{i}");
                 continue;
@@ -14904,11 +15067,11 @@ mod tests {
             assert!(expected.starts_with(&format!("{}/", dir.display())), "{expected}");
             let line = line(i);
             assert!(!line.contains("TMPDIR") && !line.contains("/var/folders"), "{line}");
-            assert_eq!(line.contains(r#"":tmpdir"="write""#), [0, 1, 2, 6, 7].contains(&i), "{line}");
+            assert_eq!(line.contains(r#"":tmpdir"="write""#), [0, 1, 2, 6, 7, 11, 12, 13, 14].contains(&i), "{line}");
         }
         assert_eq!(tmp(5), None, "Claude keeps the runner's TMPDIR");
         let checked = lock(&checked_tmp).clone();
-        assert_eq!(checked.len(), if macos { 7 } else { 0 });
+        assert_eq!(checked.len(), if macos { 12 } else { 0 });
         for (folder, there, probe) in &checked {
             assert!(given.contains(folder) && *there, "{folder}");
             assert_eq!(*probe, format!("export TMPDIR={} && exec probe", sh(folder)));
@@ -14934,6 +15097,12 @@ mod tests {
                 assert_eq!(mode(&root.join(id)), 0o700, "{id}");
             }
         }
+        // A bare Claude session in Auto can start a Codex reviewer. Moving
+        // their tree below a parent limited to operator review is refused.
+        let claude_parent = h.tool("session_create", &json!({"profile": "claude", "cwd": work.join("repo")})).unwrap();
+        let mixed = h.agent_tool(claude_parent["id"].as_str().unwrap(), "executor_create", &json!({"profile": "codex"})).unwrap();
+        assert_eq!(mixed["effectiveMode"], automatic);
+        assert!(h.bind(claude_parent["id"].as_str().unwrap(), manual["id"].as_str()).unwrap_err().contains("automatic approval review"));
         stop_test_runner(&dir, server);
     }
 
@@ -15142,7 +15311,6 @@ mod tests {
         *lock(&h.sockets_check) = Some(Box::new(|_: &[(String, String)], _: &dyn Fn(String) -> Vec<String>| panic!("no root is known, so nothing may be checked")));
         // A read-only Codex role of the operator's
         std::fs::write(dir.join(crate::roles::FILE), format!("{}  codex-ro:\n    agent: codex\n    permissions:\n      mode: read-only\n", crate::roles::SEED.split("\nskills:").next().unwrap().trim_end_matches('\n').to_string() + "\n")).unwrap();
-        let macos = h.launch_os() == crate::agents::CODEX_SOCKETS_OS;
         let plain = "exec codex --sandbox workspace-write --ask-for-approval on-request ";
         for (broken, kind) in [(&b"{\"roots\":"[..], auto_mode::INVALID), (&b"{\"roots\":[\"~/work\"],\"more\":1}"[..], auto_mode::INVALID), (&b"{\"roots\":[\"work\"]}"[..], auto_mode::RELATIVE_ROOT), (&b""[..], auto_mode::CANNOT_READ)] {
             if kind == auto_mode::CANNOT_READ {
@@ -15155,12 +15323,8 @@ mod tests {
             for cwd in [work.clone(), elsewhere.clone()] {
                 let bare = h.tool("session_create", &json!({"profile": "codex", "cwd": cwd})).unwrap();
                 let mode = bare["effectiveMode"].as_str().unwrap();
-                if macos {
-                    // Fixed words: nothing of the file, its path or the parser's diagnosis
-                    assert_eq!(mode, format!("workspace-write (adapter default, auto-mode roots not used: {kind})"));
-                } else {
-                    assert_eq!(mode, "workspace-write (adapter default)");
-                }
+                // Both socket and review permissions need the configured root.
+                assert_eq!(mode, format!("workspace-write (adapter default, auto-mode roots not used: {kind})"));
                 let profiled = h.tool("session_create", &json!({"profile": "implementer@codex", "cwd": cwd})).unwrap();
                 assert!(profiled["effectiveMode"].as_str().unwrap().starts_with("workspace-write (profile"), "{profiled}");
             }
@@ -20018,6 +20182,56 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// MCR-465 with MCR-339: a task that waits for the early hooks is claimed
+    /// behind the last of them, so no kept turn end ends it or gives its claim
+    /// back. A prompt that opens between its text and its Enter holds the
+    /// session as at any other time, and the turn's end leaves the hold
+    #[cfg(unix)]
+    #[test]
+    fn a_task_behind_the_early_hooks_is_claimed_after_them_and_held_at_a_prompt() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        let typed_at = Arc::new(Mutex::new(Vec::new()));
+        let id = std::thread::scope(|scope| {
+            let (go, start, h, runner) = (go, start, &h, &runner);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = runner.last_spawned();
+            report(h, runner, "SessionStart", json!({"source": "startup"}));
+            report(h, runner, "UserPromptSubmit", json!({}));
+            report(h, runner, "Stop", json!({"last_assistant_message": "The turn before"}));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            let (seen, session) = (typed_at.clone(), id.clone());
+            *lock(&h.during_write) = Some(Box::new(move |s: &mut Store, data: &str| {
+                let task = s.tasks.values().next().map(|t| (t.state.clone(), t.result.clone()));
+                lock(&seen).push((data == "\r", s.early.is_empty(), s.sessions[&session].claimed, task));
+                apply_hook(s, &session, "Notification", &json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            }));
+            start.send(()).unwrap();
+            launch.join().unwrap();
+            id
+        });
+        // One write, its text: the hooks were all applied, the claim and the task stood
+        assert_eq!(*lock(&typed_at), [(false, true, Some(Claimed::Alone), Some(("working".to_string(), None)))]);
+        let stands = |state: &str| {
+            let store = lock(&h.store);
+            let (t, task) = (&store.sessions[&id], store.tasks.values().next().unwrap());
+            assert_eq!((t.state.as_str(), t.draft, t.unsent.is_some(), t.claimed), (state, true, true, None));
+            assert_eq!((task.state.as_str(), task.result.as_deref()), ("failed", Some(NOT_SENT)));
+        };
+        stands("waiting");
+        report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        stands("idle");
+        assert_eq!(typed_lines(&h, &id), ["One"]);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// MCR-465: while hooks of a session are still kept, its record says less
     /// than its agent reported. Nothing that goes by the record's state or
     /// mark types into it or signals it: before the record, and between an
@@ -24594,6 +24808,53 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn reviewer_runs_in_the_checked_folder_after_shell_startup_changes_directory() {
+        let home = tempfile::tempdir().unwrap();
+        let dir = home.path().join("repo's folder");
+        std::fs::create_dir(&dir).unwrap();
+        let dir = dunce::canonicalize(dir).unwrap();
+        let text = dir.to_str().unwrap();
+        let cmd = crate::agents::in_folder(text, "") + "/bin/pwd -P";
+        // The session's line and the check's enter it with the same words
+        let session = Launch { auto_root: Some("~/work"), codex_review: Some(Ok(())), codex_socket_granted: true, cwd: Some(text), ..launch("codex") };
+        assert!(command_line(&session).unwrap().starts_with(&(crate::agents::in_folder(text, "") + "codex ")));
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"].into_iter().filter(|s| Path::new(s).exists()) {
+            let run = |before: &str, cmd: &str| {
+                let out = std::process::Command::new(shell).current_dir("/").env_clear().args(["-c", &format!("{before}{cmd}")]).output().unwrap();
+                (out.status.success(), String::from_utf8(out.stdout).unwrap().trim_end().to_string())
+            };
+            for before in ["", "cd() { :; }; ", "cd() { command cd /; }; "] {
+                assert_eq!(run(before, &cmd), (true, text.to_string()), "{shell}: {before}");
+            }
+            // One that cannot get there runs nothing, so the check gives operator review
+            assert_eq!(run("builtin() { :; }; command() { :; }; ", &cmd), (false, String::new()), "{shell}");
+            assert_eq!(run("", &(crate::agents::in_folder("/no such folder", "") + "/bin/pwd -P")), (false, String::new()), "{shell}");
+        }
+    }
+
+    #[test]
+    fn codex_automatic_review_only_marks_waiting_when_its_terminal_asks() {
+        let dir = tempfile::tempdir().unwrap();
+        let h = Harness::open(dir.path());
+        h.update(|s| s.sessions.insert("auto".into(), Tracked { profile: "codex".into(), state: "working".into(), codex_auto_review: true, ..Default::default() }));
+        h.hook("auto", crate::agents::CODEX_HOOK, &json!({"hook_event_name":"PermissionRequest","tool_name":"Bash"}));
+        let row = || lock(&h.store).sessions["auto"].clone();
+        assert!(row().own_hooks && row().attention.is_none());
+        assert_eq!(row().state, "working");
+        // A denied automatic review has no PostToolUse. Neither outcome
+        // puts an unanswered question on the Board.
+        h.look("auto", "Working | repo", None);
+        assert!(row().attention.is_none());
+        h.look("auto", "[ ! ] Action Required | repo", None);
+        assert_eq!(row().state, "waiting");
+        assert_eq!(row().attention.unwrap().kind, "permission");
+        h.look("auto", "Working | repo", None);
+        assert_eq!(row().state, "working");
+        assert!(row().attention.is_none());
+    }
+
     /// MCR-74, the owner's word of 2026-11-18: what an agent asks to run is kept
     /// in memory only. It is on the session and in the notification, never in
     /// the saved state or in a stored message.
@@ -28996,6 +29257,451 @@ mod tests {
     }
 
     #[test]
+    fn auto_review_follows_the_launch_ceiling_through_supervision_and_restart() {
+        let mut store = Store::default();
+        let allows = |store: &Store, above, old| store.review_ceiling_allows("codex", above, old, None);
+        let row = |ceiling, delegates, up: Option<&str>| Tracked {
+            review_ceiling_allows: ceiling,
+            delegates_auto_review: delegates,
+            supervisor: up.map(str::to_owned),
+            ..Default::default()
+        };
+        // A root Supervisor may delegate, but its own restart cannot promote it.
+        store.sessions.insert("root".into(), row(false, true, None));
+        store.sessions.insert("auto".into(), row(true, true, Some("root")));
+        store.sessions.insert("operator".into(), row(true, false, None));
+        store.sessions.insert("lowered".into(), row(false, false, None));
+        store.sessions.insert("legacy".into(), Tracked::default());
+        assert!(allows(&store, None, None));
+        assert!(allows(&store, Some("root"), None));
+        assert!(allows(&store, Some("auto"), None));
+        assert!(allows(&store, None, Some("auto")));
+        assert!(!allows(&store, None, Some("root")));
+        for id in ["operator", "lowered", "legacy", "unknown"] {
+            assert!(!allows(&store, Some(id), None), "{id}");
+        }
+        for id in ["lowered", "legacy", "unknown"] {
+            assert!(!allows(&store, None, Some(id)), "{id}");
+        }
+        // Rechecking a supported CLI on restart is possible for a top-level
+        // eligible session whose earlier check failed.
+        assert!(allows(&store, None, Some("operator")));
+        // A running Codex reviewer in the subtree prevents a bind that would
+        // put it below the new parent's ceiling, including a delivery lead.
+        store.sessions.insert("codex".into(), Tracked { codex_auto_review: true, ..row(true, true, Some("auto")) });
+        store.sessions.insert("delivery".into(), Tracked { codex_auto_review: true, ..row(true, false, None) });
+        assert!(store.bind("auto", Some("operator")).is_err());
+        assert!(store.bind("codex", Some("delivery")).is_err());
+        store.sessions.remove("codex");
+        // A moved ancestor limits both a new executor and an existing one's restart.
+        store.sessions.insert("worker".into(), row(true, true, Some("auto")));
+        store.bind("auto", Some("operator")).unwrap();
+        assert!(!allows(&store, Some("worker"), None));
+        assert!(!allows(&store, None, Some("worker")));
+    }
+
+    #[test]
+    fn auto_review_on_resume_uses_the_last_conversations_launch_or_operator_review() {
+        let mut store = Store::default();
+        let row = |launched, delegates| Tracked {
+            profile: "codex".into(), agent_session: Some("conversation".into()), launched,
+            review_ceiling_allows: true, delegates_auto_review: delegates, codex_auto_review: delegates, ..Default::default()
+        };
+        let resume = |store: &Store| store.review_ceiling_allows("codex", None, None, Some("conversation"));
+        assert!(!resume(&store));
+        store.sessions.insert("auto".into(), row(1, true));
+        assert!(resume(&store));
+        assert!(!store.review_ceiling_allows("claude", None, None, Some("conversation")));
+        store.sessions.insert("later".into(), row(2, false));
+        assert!(!resume(&store));
+        store.remember_ended("later", 3);
+        store.sessions.remove("later");
+        store.remember_ended("auto", 4);
+        store.sessions.remove("auto");
+        // Even when forgotten in reverse order and read back from disk.
+        let (mut store, lost) = read_store(&serde_json::to_vec(&store).unwrap()).unwrap();
+        assert!(lost.is_empty());
+        assert!(!resume(&store));
+        store.sessions.insert("latest".into(), row(5, true));
+        store.remember_ended("latest", 6);
+        store.sessions.remove("latest");
+        assert!(resume(&store));
+        store.ended.clear();
+        assert!(!resume(&store));
+        // The newest launch had no grant, and its record is gone first or
+        // last: an earlier one that outlives it grants nothing
+        for order in [["auto", "later"], ["later", "auto"]] {
+            let mut store = Store::default();
+            store.sessions.insert("auto".into(), row(1, true));
+            store.sessions.insert("later".into(), row(2, false));
+            for (at, id) in order.into_iter().enumerate() {
+                store.remember_ended(id, at as u64 + 3);
+                store.sessions.remove(id);
+                assert!(!resume(&store), "{order:?}");
+            }
+            store.ended.remove("later");
+            assert!(store.ended.contains_key("auto") && !resume(&store), "{order:?}");
+        }
+        // Another conversation's record keeps its own
+        let mut store = Store::default();
+        store.sessions.insert("auto".into(), row(1, true));
+        store.sessions.insert("other".into(), Tracked { agent_session: Some("another".into()), ..row(2, false) });
+        store.remember_ended("auto", 3);
+        store.remember_ended("other", 4);
+        store.sessions.clear();
+        assert!(resume(&store));
+    }
+
+    /// MCR-125 S1 with the review ceiling, through the service: a Codex fork
+    /// goes no further than the newest run of the conversation it copies,
+    /// listed under it or not, and a conversation with no known run that may
+    /// is the operator's to review
+    #[test]
+    #[cfg(unix)]
+    fn a_codex_fork_keeps_its_sources_review_ceiling() {
+        let dir = socket_test_dir("mcr-125-review-");
+        let home = dir.join("home");
+        let repo = home.join("work/repo");
+        std::fs::create_dir_all(&repo).unwrap();
+        std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+        let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(home.clone());
+        h.launch_os = Some("linux");
+        let day = home.join(".codex/sessions/2026/12/10");
+        std::fs::create_dir_all(&day).unwrap();
+        // A running source whose conversation has a transcript
+        let source = |h: &Harness, conversation: &str| {
+            std::fs::write(day.join(format!("rollout-2026-12-10T10-00-00-{conversation}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": conversation, "cwd": repo, "thread_source": "user"}}))).unwrap();
+            let id = h.control(&json!({"op": "create", "profile": "codex", "cwd": repo})).unwrap()["id"].as_str().unwrap().to_string();
+            h.update(|s| s.sessions.get_mut(&id).unwrap().agent_session = Some(conversation.into()));
+            id
+        };
+        // Forks `of`, and says whether the line and the record both have automatic review
+        let fork = |h: &Harness, of: &str, under: Option<&str>| {
+            let mut req = json!({"op": "create", "profile": "codex", "fork": of, "quiet": true, "task": "Why?"});
+            if let Some(under) = under {
+                req["supervisor"] = json!(under);
+                req["role"] = json!("executor");
+            }
+            let id = h.control(&req).unwrap()["id"].as_str().unwrap().to_string();
+            let line = session_line(lock(&spawned).iter().find(|r| r["id"] == id.as_str()).unwrap());
+            let t = lock(&h.store).sessions[&id].clone();
+            assert!(t.forked && line.contains("fork"), "{line}");
+            assert_eq!(line.matches("approvals_reviewer").count(), 1, "{line}");
+            let auto = line.contains("auto_review");
+            assert_eq!((t.codex_auto_review, t.review_ceiling_allows, t.delegates_auto_review), (auto, auto, auto), "{line}");
+            auto
+        };
+        let auto = source(&h, "7b2f6a10-4c3d-4e5f-8a9b-0c1d2e3f4a5b");
+        assert!(fork(&h, &auto, Some(&auto)));
+        assert!(fork(&h, &auto, None));
+        // A source the operator reviews: no fork of it is promoted, although
+        // the check passes by now
+        h.review_check = Err("managed policy requires operator review");
+        let manual = source(&h, "8c3a7b21-5d4e-4f60-9bac-1d2e3f4a5b6c");
+        h.review_check = Ok(());
+        assert!(!fork(&h, &manual, Some(&manual)));
+        assert!(!fork(&h, &manual, None));
+        assert!(!fork(&h, &manual, Some(&auto)), "nor below a parent that may");
+        // Nor a fork of one that may, below one that may not
+        assert!(!fork(&h, &auto, Some(&manual)));
+        // A record of an earlier build says nothing: operator review
+        h.update(|s| {
+            let t = s.sessions.get_mut(&auto).unwrap();
+            (t.review_ceiling_allows, t.delegates_auto_review, t.codex_auto_review) = (false, false, false);
+        });
+        assert!(!fork(&h, &auto, None));
+        stop_test_runner(&dir, server);
+    }
+
+    /// Sessions under a root with the seed's roles and three of the
+    /// operator's: `builder` and `builder-claude` follow the implementer
+    /// rules, `implementer-notes` only sounds like it
+    #[cfg(unix)]
+    struct UnderRoot {
+        h: Harness,
+        home: PathBuf,
+        spawned: Arc<Mutex<Vec<Value>>>,
+        dir: PathBuf,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    #[cfg(unix)]
+    impl UnderRoot {
+        fn new(prefix: &str) -> UnderRoot {
+            let dir = socket_test_dir(prefix);
+            let home = dir.join("home");
+            std::fs::create_dir_all(home.join("work/repo")).unwrap();
+            std::fs::write(dir.join("auto-mode.json"), br#"{"roots":["~/work"]}"#).unwrap();
+            let mut roles = crate::roles::parse(crate::roles::SEED).unwrap();
+            for (name, yaml) in [
+                ("builder", "rules: implementer\nagent: codex\npermissions:\n  mode: workspace-write\n"),
+                ("builder-claude", "rules: implementer\nagent: claude\npermissions:\n  mode: acceptEdits\n"),
+                ("implementer-notes", "agent: codex\npermissions:\n  mode: workspace-write\n"),
+            ] {
+                roles.roles.insert(name.into(), serde_yaml::from_str(yaml).unwrap());
+            }
+            std::fs::write(dir.join(crate::roles::FILE), crate::roles::render(&roles).unwrap()).unwrap();
+            let (spawned, server) = codex_root_runner(&dir, Arc::new(Mutex::new(Vec::new())));
+            let mut h = Harness::open(&dir);
+            h.launch_home = Some(home.clone());
+            h.launch_os = Some("linux");
+            UnderRoot { h, home, spawned, dir, server }
+        }
+
+        /// The operator's start of `profile`, with `more` in the request
+        fn start(&self, profile: &str, more: Value) -> String {
+            let mut req = json!({"op": "create", "profile": profile, "cwd": self.home.join("work/repo")});
+            req.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+            self.h.control(&req).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn executor(&self, under: &str, profile: &str) -> String {
+            self.h.agent_tool(under, "executor_create", &json!({"profile": profile})).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn restart(&self, id: &str) -> String {
+            self.h.tool("session_restart", &json!({"session": id, "force": true})).unwrap()["id"].as_str().unwrap().to_string()
+        }
+
+        fn row(&self, id: &str) -> Tracked {
+            lock(&self.h.store).sessions[id].clone()
+        }
+
+        /// Its conversation, with a transcript a resume or a fork finds
+        fn converses(&self, id: &str, conversation: &str) {
+            let day = self.home.join(".codex/sessions/2026/12/10");
+            std::fs::create_dir_all(&day).unwrap();
+            std::fs::write(day.join(format!("rollout-2026-12-10T10-00-00-{conversation}.jsonl")), format!("{}\n", json!({"type": "session_meta", "payload": {"id": conversation, "cwd": self.home.join("work/repo"), "thread_source": "user"}}))).unwrap();
+            self.h.update(|s| s.sessions.get_mut(id).unwrap().agent_session = Some(conversation.into()));
+        }
+
+        /// It ended and left the list: only Past knows its conversation
+        fn past(&self, id: &str) {
+            self.h.runner(json!({"op": "forget", "id": id})).unwrap();
+            self.h.update(|s| {
+                s.remember_ended(id, now_ms());
+                s.sessions.remove(id);
+                for t in s.sessions.values_mut().filter(|t| t.supervisor.as_deref() == Some(id)) {
+                    t.supervisor = None;
+                }
+            });
+        }
+
+        /// Whether a Codex session's line has automatic review; its row says the same
+        fn auto(&self, id: &str) -> bool {
+            let line = session_line(lock(&self.spawned).iter().find(|r| r["id"] == id).unwrap());
+            assert_eq!(line.matches("approvals_reviewer").count(), 1, "{line}");
+            let (auto, t) = (line.contains("auto_review"), self.row(id));
+            let mode = t.effective_mode.unwrap();
+            assert_eq!((t.codex_auto_review, mode.contains("automatic approval review"), mode.contains("operator review requested")), (auto, auto, !auto), "{line}: {mode}");
+            auto
+        }
+
+        /// It asks the operator, and nothing it starts or becomes later is promoted
+        fn asks(&self, id: &str) -> bool {
+            let t = self.row(id);
+            !self.auto(id) && !t.review_ceiling_allows && !t.delegates_auto_review
+        }
+
+        fn stop(self) {
+            drop(self.h);
+            stop_test_runner(&self.dir, self.server);
+        }
+    }
+
+    /// MCR-465 with MCR-518: the hooks a Codex session with automatic review
+    /// reported before its record are applied with the review on the record,
+    /// so a kept request marks nothing. Its terminal alone says that the
+    /// operator is asked, and no kept hook, older than that question, takes
+    /// the mark away (D6)
+    #[test]
+    #[cfg(unix)]
+    fn kept_hooks_of_a_reviewed_codex_session_leave_the_question_its_terminal_asks() {
+        use crate::agents::CODEX_HOOK;
+        let kept = |name: &str| (CODEX_HOOK, json!({"hook_event_name": name, "tool_name": "Bash"}));
+        let ended = ("codex-notify", json!({"type": "agent-turn-complete", "conversation-here": true}));
+        for (last, then) in [(kept("UserPromptSubmit"), "working"), (kept("PostToolUse"), "working"), (ended, "idle")] {
+            for asks in [true, false] {
+                let t = UnderRoot::new("mcr-465-auto-");
+                let (spawned, go) = hold_at(&t.h, "spawned");
+                let (applying, start) = hold_at(&t.h, "applying");
+                let id = std::thread::scope(|scope| {
+                    let (go, start, t) = (go, start, &t);
+                    let launch = scope.spawn(|| t.start("codex", json!({})));
+                    spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    let id = lock(&t.spawned).last().unwrap()["id"].as_str().unwrap().to_string();
+                    // Began after the launch, in its folder: its own conversation (MCR-179)
+                    let began = format!("{:012x}", now_ms());
+                    for (event, mut payload) in [kept("PermissionRequest"), last.clone()] {
+                        payload["thread-id"] = json!(format!("{}-{}-7a1b-8e2f-5a6b7c8d9e0f", &began[..8], &began[8..]));
+                        t.h.hook(&id, event, &payload);
+                    }
+                    assert!(!lock(&t.h.store).sessions.contains_key(&id));
+                    go.send(()).unwrap();
+                    applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    assert!(t.row(&id).codex_auto_review && !t.row(&id).own_hooks);
+                    if asks {
+                        // The question comes after the hooks, by the clock both are told by
+                        std::thread::sleep(Duration::from_millis(5));
+                        lock(&t.h.shown).insert(id.clone(), String::new());
+                        t.h.look(&id, "[ ! ] Action Required | repo", None);
+                    }
+                    start.send(()).unwrap();
+                    launch.join().unwrap()
+                });
+                let what = format!("{last:?}, asks: {asks}");
+                let row = t.row(&id);
+                assert!(lock(&t.h.store).early.is_empty());
+                assert_eq!(row.attention.map(|a| a.kind), asks.then(|| "permission".to_string()), "{what}");
+                assert_eq!(row.state, if asks { "waiting" } else { then }, "{what}");
+                // Answered: it goes on from where its hooks left it
+                t.h.look(&id, "Working | repo", None);
+                assert_eq!((t.row(&id).state.as_str(), t.row(&id).attention.is_none()), (then, true), "{what}");
+                t.stop();
+            }
+        }
+    }
+
+    /// D6 (owner, 15 Dec 2026, MCR-518): the role of the agent profile keeps
+    /// an implementer's requests with the operator, whatever the profile is
+    /// called; every other role, and no role, keeps automatic review
+    #[test]
+    #[cfg(unix)]
+    fn a_codex_implementer_always_asks_the_operator() {
+        let t = UnderRoot::new("mcr-518-own-");
+        for (i, profile) in ["implementer@codex", "implementer@builder"].into_iter().enumerate() {
+            let id = t.start(profile, json!({}));
+            assert!(t.asks(&id), "{profile}");
+            let mode = t.row(&id).effective_mode.unwrap();
+            assert!(mode.contains("implementers always ask the operator"), "{mode}");
+            // A restart of its pin, with a conversation and then without its profile's record
+            let conversation = format!("7b2f6a10-4c3d-4e5f-8a9b-0c1d2e3f4a5{i}");
+            t.converses(&id, &conversation);
+            let id = t.restart(&id);
+            assert!(t.asks(&id), "{profile} restarted");
+            // A fork, and a resume from Past, start with no profile
+            assert!(t.asks(&t.start("codex", json!({"fork": id, "quiet": true, "task": "Why?"}))), "{profile} forked");
+            t.h.update(|s| s.sessions.get_mut(&id).unwrap().agent_profile = None);
+            let id = t.restart(&id);
+            assert!(t.asks(&id), "{profile} restarted bare");
+            t.past(&id);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "{profile} resumed");
+        }
+        for (i, profile) in ["validator@codex", "custom@implementer-notes", "codex"].into_iter().enumerate() {
+            let id = t.start(profile, json!({"role": "implementer"}));
+            assert!(t.auto(&id) && t.row(&id).delegates_auto_review, "{profile}");
+            let conversation = format!("8c3a7b21-5d4e-4f60-9bac-1d2e3f4a5b6{i}");
+            t.converses(&id, &conversation);
+            let id = t.restart(&id);
+            assert!(t.auto(&id), "{profile} restarted");
+            assert!(t.auto(&t.start("codex", json!({"fork": id, "quiet": true, "task": "Why?"}))), "{profile} forked");
+            t.past(&id);
+            let id = t.start("codex", json!({"resume": conversation}));
+            assert!(t.auto(&id), "{profile} resumed");
+            // Resumed as an implementer it asks, and so does what resumes that run
+            t.past(&id);
+            let id = t.start("implementer@codex", json!({"resume": conversation}));
+            assert!(t.asks(&id), "{profile} resumed as an implementer");
+            t.past(&id);
+            assert!(t.asks(&t.start("codex", json!({"resume": conversation}))), "{profile} resumed after that");
+        }
+        // A lead that delivers keeps its own and passes none on, as before
+        let lead = t.start("lead@codex", json!({}));
+        assert!(t.auto(&lead) && !t.row(&lead).delegates_auto_review);
+        assert!(t.auto(&t.restart(&lead)));
+        t.stop();
+    }
+
+    /// D6 (MCR-518), the second half: a Claude implementer runs no reviewer of
+    /// Codex's, and could start a Codex executor that has one
+    #[test]
+    #[cfg(unix)]
+    fn nothing_below_an_implementer_has_automatic_review() {
+        let t = UnderRoot::new("mcr-518-below-");
+        for profile in ["implementer@claude-opus", "implementer@builder-claude"] {
+            let implementer = t.start(profile, json!({}));
+            assert!(!t.row(&implementer).delegates_auto_review && !t.row(&implementer).review_ceiling_allows, "{profile}");
+            let codex = t.executor(&implementer, "codex");
+            assert!(t.asks(&codex), "{profile}");
+            // Below an executor of its own too, and after its restart
+            let claude = t.executor(&implementer, "claude");
+            let implementer = t.restart(&implementer);
+            assert!(t.asks(&t.executor(&claude, "codex")), "{profile}");
+            let codex = t.restart(&codex);
+            assert!(t.asks(&codex), "{profile} restarted");
+            // Its supervisor gone, or the operator's bind to one that may, promotes nothing
+            let plain = t.start("claude", json!({}));
+            assert!(t.row(&plain).delegates_auto_review);
+            t.h.control(&json!({"op": "bind", "id": codex, "supervisor": plain})).unwrap();
+            let codex = t.restart(&codex);
+            assert!(t.asks(&codex), "{profile}: bound elsewhere");
+            t.past(&implementer);
+            assert!(t.row(&claude).supervisor.is_none());
+            assert!(t.asks(&t.executor(&claude, "codex")), "{profile}: independent");
+        }
+        // A bind below an implementer: refused while the session has automatic
+        // review, else it holds for what that session starts and restarts
+        let implementer = t.start("implementer@claude-opus", json!({}));
+        for profile in ["codex", "validator@codex"] {
+            let id = t.start(profile, json!({}));
+            let refused = t.h.control(&json!({"op": "bind", "id": id, "supervisor": implementer})).unwrap_err();
+            assert!(refused.contains("automatic approval review"), "{refused}");
+            assert!(t.row(&id).supervisor.is_none());
+        }
+        let claude = t.start("claude", json!({}));
+        assert!(t.auto(&t.executor(&claude, "codex")));
+        let claude = t.start("claude", json!({}));
+        t.h.control(&json!({"op": "bind", "id": claude, "supervisor": implementer})).unwrap();
+        assert!(t.asks(&t.executor(&claude, "codex")));
+        assert!(t.asks(&t.executor(&t.restart(&claude), "codex")));
+        t.stop();
+    }
+
+    /// D6 (MCR-518): what a state file says of a session's profile decides
+    /// again when it is read, since this build may not know what wrote it. An
+    /// unreadable record would otherwise read as none, a bare session
+    #[test]
+    fn a_stored_role_this_build_cannot_place_grants_no_automatic_review() {
+        let kept = |profile: Value| {
+            let row = json!({"profile": "codex", "state": "idle", "agentSession": "c", "launched": 5, "agentProfile": profile, "reviewCeilingAllows": true, "delegatesAutoReview": true, "codexAutoReview": true});
+            let (mut store, lost) = read_store(&serde_json::to_vec(&json!({"sessions": {"s": row}})).unwrap()).unwrap();
+            assert!(lost.is_empty(), "{lost:?}");
+            assert!(store.sessions["s"].codex_auto_review, "what the process runs with is a fact");
+            let all = |store: &Store| [store.review_ceiling_allows("codex", Some("s"), None, None), store.review_ceiling_allows("codex", None, Some("s"), None), store.review_ceiling_allows("codex", None, None, Some("c"))];
+            let mut said = all(&store).to_vec();
+            // Written back and read again, when an unreadable record is gone; then from Past
+            store = read_store(&saved(&store).unwrap()).unwrap().0;
+            said.extend(all(&store));
+            store.remember_ended("s", 6);
+            store.sessions.clear();
+            said.push(store.review_ceiling_allows("codex", None, None, Some("c")));
+            assert!(said.iter().all(|s| *s == said[0]), "{said:?}");
+            said[0]
+        };
+        assert!(kept(Value::Null), "a bare session");
+        for role in ["validator", "lead", "custom", "sre", "backlog"] {
+            assert!(kept(json!({"id": "x@y", "role": role})), "{role}");
+        }
+        assert!(kept(json!({"id": "x@y", "role": "validator", "ceiling": {"id": "lead@lead", "role": "lead"}})));
+        for profile in [
+            json!({"id": "implementer@x", "role": "implementer"}),
+            json!({"id": "implementer@x", "role": "implementer", "lowered": true, "ceiling": {"id": "lead@lead", "role": "lead"}}),
+            // Started under one, whose own row may be gone
+            json!({"id": "validator@x", "role": "validator", "ceiling": {"id": "implementer@x", "role": "implementer"}}),
+            json!({"id": "validator@x", "role": "validator", "ceiling": {"id": "custom@y", "role": "custom", "ceiling": {"id": "implementer@x", "role": "implementer"}}}),
+            // A role of a later build, none, and records this build cannot read
+            json!({"id": "builder@x", "role": "builder"}),
+            json!({"id": "x@y"}),
+            json!({"id": "x@y", "role": 7}),
+            json!("implementer@x"),
+        ] {
+            assert!(!kept(profile.clone()), "{profile}");
+        }
+    }
+
+    #[test]
     fn the_state_file_keeps_ended_sessions_and_former_ids() {
         let bytes = serde_json::to_vec(&json!({
             "sessions": {"new": {"profile": "claude", "state": "idle", "formerIds": ["old"]}},
@@ -29004,7 +29710,7 @@ mod tests {
         let (store, lost) = read_store(&bytes).unwrap();
         assert_eq!(lost, vec!["ended: bad".to_string()]);
         assert_eq!(store.sessions["new"].former_ids, vec!["old".to_string()]);
-        assert_eq!(store.ended["old"], Ended { conversations: vec!["c".into()], former_ids: vec![], at: 5 });
+        assert_eq!(store.ended["old"], Ended { conversations: vec!["c".into()], former_ids: vec![], at: 5, ..Ended::default() });
         // Written back as it was read
         let again: Value = serde_json::from_slice(&serde_json::to_vec(&store).unwrap()).unwrap();
         assert_eq!((again["sessions"]["new"]["formerIds"].clone(), again["ended"]["old"]["conversations"].clone()), (json!(["old"]), json!(["c"])));

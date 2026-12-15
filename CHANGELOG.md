@@ -13,6 +13,11 @@
 - A task given to a session that is still starting now waits until Agent MCR has recorded the session, so it is no longer typed too early or into another Codex conversation. A session whose start was never recorded gets no task: the Supervisor is told to end it and start a new one. A task is also refused when the session ends or asks for permission just before it is queued (MCR-465).
 - A task, a message notice, text typed by the Supervisor or an interrupt that had to wait its turn is no longer sent into a permission prompt that opened in the meantime: a task or a notice waits and is typed once after you answer, the others are refused. When a prompt opens in the quarter second between a text and its Enter, the Enter is not sent: the task fails with "typed but not sent", and the session is held, and says why, until you have looked at its input box. "Clear hold" in the session's row menu ends a hold on an empty box, also without a Supervisor (MCR-339).
 
+### Codex approval review under an auto-mode root
+
+- In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
+- Implementers, and every session below one, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
 ## Agent MCR 202612.13.1 (2026-12-13)
 
 The first release with a Linux package, beside the macOS disk image and the Windows installer.

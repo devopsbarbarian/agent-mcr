@@ -164,6 +164,8 @@ export interface Tracked {
    * absent for a bare launch. `version` and `role` are absent from an older service
    */
   agentProfile?: { id: string; version?: number; role?: string; digest?: string; lowered?: boolean } | null;
+  /** The launch sandbox, reviewer and reason reported by the harness. */
+  effectiveMode?: string | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */

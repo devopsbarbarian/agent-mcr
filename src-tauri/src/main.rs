@@ -37,6 +37,8 @@ mod git;
 mod worktrees;
 mod session_tmp;
 mod auto_mode;
+mod codex_review;
+mod codex_review_policy;
 #[cfg(target_os = "macos")]
 mod codex_sockets;
 #[cfg(unix)]
@@ -1323,6 +1325,9 @@ fn main() {
                 }
             }
             return;
+        }
+        Some(codex_review_policy::FLAG) => {
+            std::process::exit(if codex_review::run_helper() { 0 } else { 1 });
         }
         // The harness's launch check for the Codex socket profile, run inside
         // `codex sandbox` (MCR-162, macOS only): prints one line, exits
