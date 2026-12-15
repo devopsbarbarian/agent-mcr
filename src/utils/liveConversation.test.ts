@@ -86,6 +86,18 @@ it('keeps each further result that is not a plain copy visible', () => {
   ]) expect(shown([call(1), first, second]).pairs).toEqual([[1, 2], [3, null]]);
 });
 
+// A copy may lack the namespace. One that names another is another failure.
+it.each<[string, string | undefined, string | undefined, (number | null)[][]]>([
+  ['two namespaces', 'functions', 'other', [[1, 2], [3, null]]],
+  ['a namespace only on the second', '', 'other', [[1, 2], [3, null]]],
+  ['a namespace only on the first', 'functions', '', [[1, 2]]],
+  ['one namespace', 'functions', 'functions', [[1, 2]]],
+  ['no namespace, as none and as empty', undefined, '', [[1, 2]]],
+])('tells the same failure twice from two failures with %s', (_, first, second, pairs) => {
+  const events = [call(1, {}, { namespace: 'functions' }), failure(2, 'denied', { namespace: first }), failure(3, 'denied', { namespace: second })];
+  expect(shown(events).pairs).toEqual(pairs);
+});
+
 it('joins a result to a later copy of its call only once the call itself is loaded', () => {
   const page = [failure(2), call(3)];
   expect(shown(page).pairs).toEqual([[2, null], [3, null]]);
