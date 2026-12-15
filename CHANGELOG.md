@@ -10,6 +10,11 @@
 - Agent MCR itself no longer adds the `Write(…)` deny rule that Claude Code never matches and warns of at each start (MCR-494).
 - A new session or executor in a folder or repository on a network share that no longer answers holds up only itself, not other starts. Not covered: a session resumed from History or restarted in such a folder, a share that goes away while the start is under way, and an auto-mode root on such a share (MCR-447).
 
+### Codex approval review under an auto-mode root
+
+- In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
+- Implementers, and every session below one, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
 ## Agent MCR 202612.13.1 (2026-12-13)
 
 The first release with a Linux package, beside the macOS disk image and the Windows installer.

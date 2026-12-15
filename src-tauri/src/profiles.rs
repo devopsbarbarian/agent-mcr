@@ -459,6 +459,17 @@ pub struct ProfileRef {
     pub below_delivering_lead: bool,
 }
 
+impl ProfileRef {
+    /// Whether Codex's own reviewer may answer for this session and what it
+    /// starts (D6, owner 15 Dec 2026, MCR-518): never for an implementer, nor
+    /// for one started under an implementer, nor for a role this build does
+    /// not know. A session with no profile has no role to ask this of
+    pub fn allows_auto_review(&self) -> bool {
+        serde_json::from_value::<Role>(self.role.as_str().into()).is_ok_and(|role| role != Role::Implementer)
+            && self.ceiling.as_deref().is_none_or(ProfileRef::allows_auto_review)
+    }
+}
+
 /// `Tracked.agent_profile` as stored: anything this build cannot read as a
 /// `ProfileRef` is none, so the session itself is never lost (M2)
 pub fn lenient_ref<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ProfileRef>, D::Error> {
