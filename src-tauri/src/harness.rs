@@ -6424,9 +6424,9 @@ impl Harness {
         self.not_while_runner_restarts()?;
         // The disk is asked about the request's folders before the launches'
         // lock is taken: one on a share that went away keeps this launch
-        // waiting, and no other (MCR-447)
-        // A launch with a worktree reads no `cwd`
-        let dir = match req["cwd"].as_str().filter(|s| !s.is_empty() && req["worktree"].is_null()) {
+        // waiting, and no other (MCR-447). With a worktree, `cwd` is the
+        // folder the checkout goes below
+        let dir = match req["cwd"].as_str().filter(|s| !s.is_empty()) {
             Some(cwd) => Some(self.launch_dir(&self.launch_home()?, cwd)?),
             None => None,
         };
@@ -26783,13 +26783,20 @@ mod tests {
         let (dir, work, runner, h) = folder_rig();
         let slow = work.join("sub");
         let other = h.tool("session_create", &json!({"profile": "claude", "cwd": work})).unwrap()["id"].as_str().unwrap().to_string();
-        let worktree = json!({"repo": slow, "branch": "b", "base": "main"});
-        for (what, by, args) in [
-            ("an executor's folder", Some("lead"), json!({"profile": "claude", "cwd": slow})),
-            ("an executor's repository", Some("lead"), json!({"profile": "claude", "worktree": worktree})),
-            ("a session's folder", None, json!({"profile": "claude", "cwd": slow})),
-            // A launch with a worktree reads no `cwd`: a wrong one refuses nothing
-            ("a session's repository", None, json!({"profile": "claude", "cwd": work.join("none"), "worktree": worktree})),
+        let repo = work.join("repo");
+        crate::worktrees::tests::init(&repo);
+        // `sub` is no Git checkout: a launch that names it as one ends at
+        // Git's refusal, so after every question to the disk about it
+        let no_checkout = Some("not a git repository");
+        let of = |repo: &Path, branch: &str| json!({"repo": repo, "branch": branch, "base": "main"});
+        for (what, by, args, refused) in [
+            ("an executor's folder", Some("lead"), json!({"profile": "claude", "cwd": slow}), None),
+            ("an executor's repository", Some("lead"), json!({"profile": "claude", "worktree": of(&slow, "b")}), no_checkout),
+            ("an executor's track", Some("lead"), json!({"profile": "claude", "cwd": slow, "worktree": of(&repo, "lane-1")}), None),
+            ("a session's folder", None, json!({"profile": "claude", "cwd": slow}), None),
+            ("a session's repository", None, json!({"profile": "claude", "worktree": of(&slow, "b")}), no_checkout),
+            ("a repository of a session with a track", None, json!({"profile": "claude", "cwd": work, "worktree": of(&slow, "b")}), no_checkout),
+            ("a session's track", None, json!({"profile": "claude", "cwd": slow, "worktree": of(&repo, "lane-2")}), None),
         ] {
             let (asking, asked) = std::sync::mpsc::channel();
             let (answer, answered) = std::sync::mpsc::channel::<()>();
@@ -26818,8 +26825,10 @@ mod tests {
             assert!(matches!(launched, Ok(Ok(_))), "{what}: another launch waits for it: {launched:?}");
             assert!(matches!(bound, Ok(Ok(()))), "{what}: a bind waits for it: {bound:?}");
             assert!(still, "{what}: the launch did not wait for the disk");
-            // `sub` is no Git checkout: those two end at Git's refusal, after the disk's answer
-            assert_eq!(end.is_ok(), !what.contains("repository"), "{what}: {end:?}");
+            match refused {
+                Some(why) => assert!(end.as_ref().is_err_and(|e| e.contains(why)), "{what}: {end:?}"),
+                None => assert!(end.is_ok(), "{what}: {end:?}"),
+            }
             let started: Vec<Value> = runner.spawned.lock().unwrap().iter().map(|r| r["id"].clone()).filter(|id| id.as_str() != Some(other.as_str())).collect();
             for id in started {
                 h.runner(json!({"op": "signal", "id": id, "signal": "HUP"})).unwrap();
@@ -26952,13 +26961,17 @@ mod tests {
     fn a_request_that_is_refused_waits_for_no_other_launch() {
         let (dir, work, runner, h) = folder_rig();
         let outside = dir.join("outside");
+        let worktree = json!({"repo": outside, "branch": "b", "base": "main"});
         let held = lock(&h.worktree_lifecycle);
         let answers: Vec<_> = [
-            (json!({"profile": "claude", "cwd": outside}), "an executor starts in your folder"),
-            (json!({"profile": "claude", "cwd": work.join("none")}), "none: "),
-            (json!({"profile": "claude", "worktree": {"repo": outside, "branch": "b", "base": "main"}}), "Git worktrees must stay in your folder"),
-            (json!({"profile": "claude", "task": "!ls"}), "a task can't start with"),
-        ].into_iter().map(|(args, why)| (start_beside(&h, Some("lead"), args.clone()).recv_timeout(Duration::from_secs(5)), args, why)).collect();
+            (Some("lead"), json!({"profile": "claude", "cwd": outside}), "an executor starts in your folder"),
+            (Some("lead"), json!({"profile": "claude", "cwd": work.join("none")}), "none: "),
+            (Some("lead"), json!({"profile": "claude", "worktree": worktree}), "Git worktrees must stay in your folder"),
+            (Some("lead"), json!({"profile": "claude", "task": "!ls"}), "a task can't start with"),
+            (None, json!({"profile": "claude", "cwd": work.join("none")}), "none: "),
+            // The folder its worktree is to go below
+            (None, json!({"profile": "claude", "cwd": work.join("none"), "worktree": worktree}), "none: "),
+        ].into_iter().map(|(by, args, why)| (start_beside(&h, by, args.clone()).recv_timeout(Duration::from_secs(5)), args, why)).collect();
         drop(held);
         for (answer, args, why) in answers {
             assert!(matches!(&answer, Ok(Err(e)) if e.contains(why)), "{args}: {answer:?}");
@@ -26995,8 +27008,12 @@ mod tests {
     #[cfg(unix)]
     fn a_folder_that_became_another_one_after_its_check_is_refused() {
         let (dir, work, runner, h) = folder_rig();
-        let (sub, outside) = (work.join("sub"), dir.join("outside"));
-        for by in [Some("lead"), None] {
+        let (sub, outside, repo) = (work.join("sub"), dir.join("outside"), work.join("repo"));
+        crate::worktrees::tests::init(&repo);
+        let folder = json!({"profile": "claude", "cwd": sub});
+        // The folder a worktree is to go below
+        let track = json!({"profile": "claude", "cwd": sub, "worktree": {"repo": repo, "branch": "lane", "base": "main"}});
+        for (by, args) in [(Some("lead"), &folder), (None, &folder), (Some("lead"), &track), (None, &track)] {
             // Right before the launch resolves it for the second time
             let (times, folder, target) = (AtomicUsize::new(0), sub.clone(), outside.clone());
             *lock(&h.resolve_probe) = Some(Arc::new(move |_: &Harness, path: &Path| {
@@ -27005,11 +27022,11 @@ mod tests {
                     std::os::unix::fs::symlink(&target, &folder).unwrap();
                 }
             }));
-            let out = start_beside(&h, by, json!({"profile": "claude", "cwd": sub})).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
+            let out = start_beside(&h, by, args.clone()).recv_timeout(Duration::from_secs(20)).expect("the launch answers");
             *lock(&h.resolve_probe) = None;
             let started = runner.spawned.lock().unwrap().iter().map(|r| r["cwd"].clone()).collect::<Vec<_>>();
-            assert!(out.as_ref().is_err_and(|e| e.contains("became another folder")), "by {by:?}: started in {started:?}: {out:?}");
-            assert!(started.is_empty(), "by {by:?}: {started:?}");
+            assert!(out.as_ref().is_err_and(|e| e.contains("became another folder")), "by {by:?}, {args}: started in {started:?}: {out:?}");
+            assert!(started.is_empty(), "by {by:?}, {args}: {started:?}");
             std::fs::remove_file(&sub).unwrap();
             std::fs::create_dir(&sub).unwrap();
         }
