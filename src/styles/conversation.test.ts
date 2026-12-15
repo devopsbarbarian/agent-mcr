@@ -22,6 +22,14 @@ it('hides the name of the speaker from sight and from a selection, not from a sc
   expect(visibility).not.toBe('hidden');
 });
 
+it('hides nothing inside a message, whatever its class (MCR-507)', () => {
+  const values = (name: string) => {
+    const { position, width, height, overflow, clipPath, userSelect } = styleOf(`<div class="markdown-body"><pre class="${name}"><code>copy this line</code></pre></div>`, 'pre');
+    return { position, width, height, overflow, clipPath, userSelect };
+  };
+  expect(values('language-txt hs-speaker')).toEqual(values('language-txt'));
+});
+
 it('keeps a ticket key on one line in a table cell, and lets other text wrap (MCR-505)', () => {
   for (const cell of ['td', 'th']) {
     const table = `<table><tr><${cell}><a class="hs-reference">MCR-502</a> <a class="long">a longer label</a></${cell}></tr></table>`;
