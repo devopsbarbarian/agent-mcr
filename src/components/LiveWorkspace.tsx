@@ -972,7 +972,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
   const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
   const isNeed = useCallback((part: string, id: string) => needKeys.split(' ').includes(`${part}/${id}`), [needKeys]);
-  // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal
+  // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal and its Conversation view
   const referencesOf = useReferenceMatchers();
   // A need link's own part in a terminal: the root Supervisor publishes under the role's key
   const needsOf = useMemo(() => {
@@ -1749,7 +1749,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current}
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
                         linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
                         {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
                       </LiveSession>;
