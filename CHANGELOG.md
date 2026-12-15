@@ -6,6 +6,7 @@
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 - Claude Code sessions no longer start with a warning about a `Write(…)` deny rule that never matches. Agent MCR's config folder stays closed to Claude Code's and Qwen Code's file tools, now through one `Edit(…)` rule (MCR-494).
 - A new session or executor in a folder or repository on a network share that no longer answers holds up only itself, not other starts. Not covered: a session resumed from History or restarted in such a folder, a share that goes away while the start is under way, and an auto-mode root on such a share (MCR-447).
+- Conversation: a tool call that the transcript records twice no longer shows as both requested and failed (MCR-504).
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 

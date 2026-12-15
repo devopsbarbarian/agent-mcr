@@ -45,40 +45,86 @@ export const failed = (event: LiveEvent) => event.kind === 'error' || !!event.fa
 interface Activity {
   seq: number;
   turn: string;
-  calls: { event: LiveEvent; result?: LiveEvent }[];
+  // `copies` are the sequence numbers of repeated records this entry stands for.
+  calls: { event: LiveEvent; result?: LiveEvent; copies: number[] }[];
+}
+type Call = Activity['calls'][number];
+
+// A transcript can hold one call twice. Only the same ID, turn, tool and
+// complete input prove it; a clipped input can differ after the cut.
+function identity(event: LiveEvent) {
+  const { fact } = event;
+  return JSON.stringify([fact?.callId, fact?.turnId, fact?.namespace ?? '', event.tool, event.text,
+    fact?.explicitError, fact?.exitCode, event.truncated && event.seq]);
+}
+
+// The index gives a Codex exit to the first copy of a reply only, so a copy
+// may lack it. A copy that says anything new is another result.
+function repeats(first: LiveEvent, next: LiveEvent) {
+  const a = first.fact, b = next.fact;
+  return first.text === next.text && !first.truncated && !next.truncated && (
+    (a?.explicitError === b?.explicitError && a?.exitCode === b?.exitCode) ||
+    (b?.explicitError == null && b?.exitCode == null));
 }
 
 // Keep unpaired results (including failures) when the call is on an earlier page.
 // Claude puts a message id on the call but can leave the result's turn empty.
-export function timeline(events: LiveEvent[]) {
+export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
   const rows: (LiveEvent | Activity)[] = [];
-  const pending = new Map<string, Activity['calls'][number]>();
+  const recorded: Call[][] = [];
+  // Records of one call since the last user message, and the latest by ID.
+  const same = new Map<string, Call[]>();
+  const pending = new Map<string, Call[]>();
   let group: Activity | undefined;
   for (const event of events) {
     if (event.kind !== 'tool' && event.kind !== 'result') {
       rows.push(event);
       group = undefined;
-      if (event.kind === 'user') pending.clear();
+      if (event.kind === 'user') { same.clear(); pending.clear(); }
       continue;
     }
     const turn = event.fact?.turnId || '';
     const id = event.fact?.callId;
-    const call = id && pending.get(id);
-    if (event.kind === 'result' && call && (!turn || !call.event.fact?.turnId || turn === call.event.fact.turnId)) {
-      call.result = event;
-      pending.delete(id);
-      continue;
+    const calls = id && pending.get(id);
+    const called = calls && calls[0].event.fact?.turnId;
+    if (event.kind === 'result' && calls && (!turn || !called || turn === called)) {
+      const copy = calls.find(c => c.result && repeats(c.result, event));
+      const open = calls.find(c => !c.result);
+      if (copy) copy.copies.push(event.seq);
+      else if (open) open.result = event;
+      if (copy || open) continue;
     }
     if (!group || (turn && group.turn && turn !== group.turn)) {
       group = { seq: event.seq, turn, calls: [] };
       rows.push(group);
     }
     if (turn) group.turn = turn;
-    const entry = { event };
+    const entry: Call = { event, copies: [] };
     group.calls.push(entry);
-    if (event.kind === 'tool' && id) pending.set(id, entry);
+    if (event.kind === 'tool' && id) {
+      const key = identity(event);
+      const records = same.get(key) ?? [];
+      if (!records.length) { same.set(key, records); recorded.push(records); }
+      records.push(entry);
+      pending.set(id, records);
+    }
   }
-  return rows;
+  // Two different results prove two calls. A further record without a result
+  // of its own is a copy of the first one.
+  const copies = new Set<Call>();
+  for (const [first, ...rest] of recorded) {
+    for (const entry of rest) {
+      if (entry.result) continue;
+      first.copies.push(entry.event.seq);
+      copies.add(entry);
+    }
+  }
+  if (!copies.size) return rows;
+  return rows.flatMap<LiveEvent | Activity>(row => {
+    if (!('calls' in row)) return [row];
+    const calls = row.calls.filter(c => !copies.has(c));
+    return calls.length ? [{ ...row, seq: calls[0].event.seq, calls }] : [];
+  });
 }
 
 // Legacy facts could mistake stdout for a zero exit. A running header

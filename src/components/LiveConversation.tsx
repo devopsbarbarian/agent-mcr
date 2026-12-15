@@ -37,10 +37,11 @@ function Preview({ event }: { event: LiveEvent }) {
 
 type Row = ReturnType<typeof timeline>[number];
 
-// A prepend can merge the first group with older calls or pair an orphan.
+// A prepend can merge the first group with older calls, pair an orphan or
+// show that a call is a copy of an earlier record.
 // Keep its expansion and scroll anchor attached to the original event.
 function includes(row: Row, seq: number) {
-  return row.seq === seq || ('calls' in row && row.calls.some(c => c.event.seq === seq || c.result?.seq === seq));
+  return row.seq === seq || ('calls' in row && row.calls.some(c => c.event.seq === seq || c.result?.seq === seq || c.copies.includes(seq)));
 }
 
 function Entry({ row, open, toggle, provider, latest }: {
