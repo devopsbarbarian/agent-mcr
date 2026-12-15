@@ -252,7 +252,7 @@ it.each([
   ['an id that goes over the line', '[#88][new\nna', ['https://github.test/o/r/issues/88'], []],
   ['links on earlier lines', '[web][r] MCR-417\n\n[r]: https://a.test/\n\nhttps://b.test/\nMCR-4',
     ['https://a.test/', 'https://jira.test/browse/MCR-417', 'https://b.test/', 'https://jira.test/browse/MCR-4'],
-    ['https://a.test/', 'https://jira.test/browse/MCR-417', 'https://b.test/']],
+    ['https://a.test/']],
 ] as const)('links nothing on the last line of a cut message: %s', async (_, text, whole, cut) => {
   references = rules('/hub');
   for (const [truncated, titles] of [[false, whole], [true, cut]] as const) {
@@ -261,50 +261,29 @@ it.each([
   }
 });
 
-// What a `[label][id]` names may be gone with its definition (MCR-506): '#88' is then not this repository's
+// What is gone can change what bare text means (MCR-506): where an address ends, whose issue '#88' is
 const VENDOR = 'https://github.test/vendor/lib/issues/88', OWN = 'https://github.test/o/r/issues/';
 it.each([
-  // [the lines before the definition, the definition, the addresses linked whole, those cut, the first block's text cut]
-  ['a short form', '[#88][r]', '[r]: ', [VENDOR], [], '[#88][r]'],
-  ['an address', '[https://docs.example.com][r]', '[r]: ', [VENDOR], [], '[https://docs.example.com][r]'],
-  ['a mail address', '[mail a@example.com][r]', '[r]: ', [VENDOR], [], '[mail a@example.com][r]'],
-  ['the label as id', '[#88][]', '[#88]: ', [VENDOR], [], '[#88][]'],
-  ['a label with markup, brackets and a line break', '[a **#88**\n[b] `MCR-1`][R]', '[r]: ', [VENDOR], [], '[a #88\n[b] MCR-1][R]'],
-  ['escaped brackets in the id', '[#88][vendor \\[legacy\\]]', '[vendor \\[legacy\\]]: ', [VENDOR], [], '[#88][vendor [legacy]]'],
-  ['an escaped bracket and a form in the id', '[#88][a\\] #77]', '[a\\] #77]: ', [VENDOR], [], '[#88][a] #77]'],
-  ['an address with brackets as id', '[#88][https://example.com/items?ids%5B%5D=88]', '[https://example.com/items?ids%5B%5D=88]: ', [VENDOR], [],
-    '[#88][https://example.com/items?ids[]=88]'],
-  ['a link after the label', '[#88][b][c]\n\n[c]: https://c.test/', '[b]: ', [VENDOR, 'https://c.test/'], ['https://c.test/'], '[#88]b'],
-  ['a link without text after the label', '[#88][](docs/a.md)', '[#88]: ', [VENDOR], [], '[#88]'],
-  // The rest of the block goes with it, not another block
-  ['other links beside it', '[web][w] #7 [#88][r] https://b.test/ `#9`\n\n- #9 https://b.test/\n\n[w]: https://a.test/', '[r]: ',
-    ['https://a.test/', OWN + 7, VENDOR, 'https://b.test/', OWN + 9, OWN + 9, 'https://b.test/'], ['https://a.test/', OWN + 9, 'https://b.test/'],
-    'web #7 [#88][r] https://b.test/ #9'],
-  ['an index in text', 'm[i][j] #7', '[r]: ', [OWN + 7], [], 'm[i][j] #7'],
-  // No `][` of the block's own text
-  ['written links side by side', '[[1]](https://a.test/)[[2]](https://b.test/)[c](docs/c.md) #7', '[r]: ',
-    ['https://a.test/', 'https://b.test/', OWN + 7], ['https://a.test/', 'https://b.test/', OWN + 7], '[1][2]c #7'],
-  ['brackets in inline code', '`m[i][j]` `#8` `a]`[#7]`[b`', '[r]: ', [OWN + 8, OWN + 7], [OWN + 8, OWN + 7], 'm[i][j] #8 a][#7][b'],
-  ['a guessed host after a label', '[#7]example.com/a', '[r]: ', [OWN + 7], [OWN + 7], '[#7]example.com/a'],
-  ['a code block', '    [#88][r]\n\n#7', '[r]: ', [OWN + 7], [OWN + 7], '[#88][r]\n'],
-] as const)('keeps only the written links in a block of a cut message with a label and an id: %s', async (_, text, definition, whole, cut, first) => {
-  references = rules('/hub');
-  // Whole, with the definition cut, and with it gone
-  for (const [sent, truncated, titles] of [
-    [`${text}\n\n${definition}${VENDOR}`, false, whole], [`${text}\n\n${definition}${VENDOR.slice(0, -3)}`, true, cut], [`${text}\n\nthe la`, true, cut],
-  ] as const) {
-    expect((await message(sent, 'assistant', truncated)).map(a => a.title), sent).toEqual(titles);
-    if (truncated) expect(host.querySelector('.markdown-body')!.querySelector('p, pre')!.textContent).toBe(first);
-    await click('Terminal');
-  }
-  // A whole message that never had the definition links as before
-  if (text === '[#88][r]') expect((await message(text)).map(a => a.title)).toEqual([OWN + 88]);
-});
-
-it('links no address in such a block when the person set no short forms', async () => {
-  for (const label of ['https://docs.example.com', 'mail a@example.com']) {
-    expect(await message(`[${label}][vendor \\[legacy\\]]\n\n[vendor \\[legacy\\]]: https://docs.exa`, 'assistant', true)).toEqual([]);
-    await click('Terminal');
+  // [the text to the cut, the text after it, the addresses linked whole, those linked cut]
+  ['a table header and a mail address', 'https://docs.example.com|ops@example.org\n---|--', '-\nyes|yes', ['https://docs.example.com/', 'mailto:ops@example.org'], []],
+  ['a table header and a path', 'https://docs.example.com/path|Name\n---|--', '-\nyes|yes', ['https://docs.example.com/path'], []],
+  ['a table header with spaces', '| https://docs.example.com | #7 |\n|---|--', '-|\n| yes | yes |', ['https://docs.example.com/', OWN + 7], []],
+  ['a label whose definition is cut', '[#88][r]\n\n[r]: ' + VENDOR.slice(0, -3), VENDOR.slice(-3), [VENDOR], []],
+  ['a label whose definition is gone', '[#88][r]\n\nthe la', 'st line\n\n[r]: ' + VENDOR, [VENDOR], []],
+  ['a label that is its own id', '[#88]\n\nthe la', 'st line\n\n[#88]: ' + VENDOR, [VENDOR], []],
+  ['an ordinary paragraph', 'see https://docs.example.com, a@example.com, #7 and `#8`\n\nthe la', 'st line',
+    ['https://docs.example.com/', 'mailto:a@example.com', OWN + 7, OWN + 8], []],
+  ['links someone wrote', '[#88](https://a.test/) [web][w] [w] <https://b.test/> <a@example.com> https://c.test/ #7\n\n| [x](https://d.test/) | #7 |\n|---|---|\n\n[w]: https://w.test/\n\nthe la', 'st line',
+    ['https://a.test/', 'https://w.test/', 'https://w.test/', 'https://b.test/', 'mailto:a@example.com', 'https://c.test/', OWN + 7, 'https://d.test/', OWN + 7],
+    ['https://a.test/', 'https://w.test/', 'https://w.test/', 'https://b.test/', 'mailto:a@example.com', 'https://d.test/']],
+] as const)('links only what someone wrote as a link in a cut message: %s', async (_, sent, gone, whole, cut) => {
+  for (const setting of [null, rules('/hub')]) {
+    references = setting;
+    const complete = whole.filter(address => setting || !address.startsWith(OWN));
+    for (const [text, truncated, titles] of [[sent + gone, false, complete], [sent, true, cut]] as const) {
+      expect((await message(text, 'assistant', truncated)).map(a => a.title), `${!!setting} ${truncated}`).toEqual(titles);
+      await click('Terminal');
+    }
   }
 });
 
@@ -329,6 +308,7 @@ it('shows all the text of a cut message, its last line as plain text', async () 
   for (const [text, shown, code] of [
     ['长'.repeat(12000), '长'.repeat(12000)],
     ['**one**\r\n- two\n<b>**th', 'one two <b>**th'],
+    ['https://a.test/x|a@b.test, `c.test`\nla', 'https://a.test/x|a@b.test, c.test la'],
     // In the code block still open there, also in a list; not in one that ended
     ['```\nlet a = 1\n\n  let b', 'text let a = 1 let b', 'let a = 1\n\n  let b'],
     ['```\nlet a', 'text let a', 'let a'],

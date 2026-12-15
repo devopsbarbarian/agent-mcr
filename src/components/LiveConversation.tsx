@@ -27,11 +27,12 @@ function linkTo(address: string): HTMLElement | null {
 
 // The reader also links bare text that only looks like a host, such as README.md
 // or example.com/a, and its HTML does not tell that from a link someone wrote.
-// The tokens do: the same parser gives the same links in the same order. Null: a
-// link someone wrote. True: a guess, whose text does not name the http address it got.
+// The tokens do: the same parser gives the same links in the same order. True: a
+// guess, whose text does not name the http address it got. In a message the service
+// cut, any link made of bare text: what is gone can change where that text ends.
 const parser = new MarkdownIt({ linkify: true });
-const guesses = (text: string) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
-  t.type !== 'link_open' ? [] : [t.markup !== 'linkify' ? null : /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
+const guesses = (text: string, truncated: boolean) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
+  t.type !== 'link_open' ? [] : [t.markup === 'linkify' && (truncated || /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content))]);
 
 // The last line of a message the service cut, as plain text: in the code block
 // still open there (a letter in its place would be in it), else a paragraph
@@ -50,7 +51,7 @@ function appendRest(content: DocumentFragment, kept: string, rest: string) {
 // A ticket key as the whole label of a link (MCR-505), whatever the setting names
 const TICKET = /^[A-Z][A-Z0-9_]{1,11}-[1-9][0-9]{0,6}$/;
 
-function messageLink(source: Element, guessed: boolean | null): HTMLElement | null {
+function messageLink(source: Element, guessed: boolean): HTMLElement | null {
   const link = guessed ? null : linkTo(source.getAttribute('href') ?? '');
   const label = source.textContent?.trim();
   if (!link || !label) return null;
@@ -59,16 +60,10 @@ function messageLink(source: Element, guessed: boolean | null): HTMLElement | nu
   return link;
 }
 
-const linkOf = (node: Node) => node.parentElement?.closest('a');
-
 // The short forms a terminal links (MCR-455), in text and inline code. A
 // block's text is matched whole, so a form cut by bold or code is not taken
 // for a shorter one: only a form inside one text node becomes a link.
-// `bare`, for a message the service cut: its links made of bare text. The cut may have
-// taken the definition of a `[label][id]`, and the label alone could then open another
-// project's issue: a block with `][` in its text keeps only the links someone wrote.
-// Each of those counts there as the `[` it began with, and inline code as a space.
-function linkReferences(content: DocumentFragment, references: ReferenceMatcher | null, bare: Set<Element> | null) {
+function linkReferences(content: DocumentFragment, references: ReferenceMatcher) {
   const blocks = new Map<Element | null, Text[]>();
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
@@ -79,15 +74,8 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher 
     if (nodes) nodes.push(node); else blocks.set(block, [node]);
   }
   for (const nodes of blocks.values()) {
-    if (bare && nodes.map(node => {
-      const link = linkOf(node);
-      return link && !bare.has(link) ? '[' : node.parentElement?.closest('code') ? ' ' : node.data;
-    }).join('').includes('][')) {
-      nodes.forEach(node => { const link = linkOf(node); if (link && bare.has(link)) link.replaceWith(node); });
-      continue;
-    }
     const text = nodes.map(node => node.data).join('');
-    const found = references?.(text) ?? [];
+    const found = references(text);
     if (!found.length) continue;
     // Both lists are in the order of the text
     const taken = webLinks(text);
@@ -101,7 +89,7 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher 
     for (const node of nodes.reverse()) {
       const end = start;
       start -= node.length;
-      const linked = linkOf(node);
+      const linked = node.parentElement?.closest('a');
       while (free.length && free[free.length - 1].start >= start) {
         const r = free.pop()!;
         if (linked || r.end > end) continue;
@@ -163,8 +151,7 @@ function follow(e: SyntheticEvent) {
 // and mail links and the short forms of the person's setting open outside the app.
 const Message = memo(function Message({ text, truncated, references }: { text: string; truncated: boolean; references: ReferenceMatcher | null }) {
   const html = useMemo(() => {
-    // The cut may be inside an address or a key, so the last line has no links. A link
-    // or label that itself goes over a line break can still be read without its end.
+    // The cut may be inside a link or a definition, so the last line has no links
     const kept = truncated ? text.slice(0, Math.max(text.lastIndexOf('\n'), text.lastIndexOf('\r')) + 1) : text;
     const template = document.createElement('template');
     template.innerHTML = parseMarkdown(kept);
@@ -175,13 +162,10 @@ const Message = memo(function Message({ text, truncated, references }: { text: s
     content.querySelectorAll('img, span.remote-image[data-src]').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
     content.querySelectorAll('button, input').forEach(el => el.remove());
     const links = [...content.querySelectorAll('a')];
-    const guessed = links.length ? guesses(kept) : [];
-    const bare = new Set<Element>();
+    const guessed = links.length ? guesses(kept, truncated) : [];
     const refused = links.filter((el, i) => {
       const link = messageLink(el, guessed[i]);
-      // A link without text still counts in its block
-      if (link) el.replaceWith(link); else el.append('');
-      if (guessed[i] !== null) bare.add(link ?? el);
+      if (link) el.replaceWith(link);
       return !link;
     });
     content.querySelectorAll('[data-mermaid]').forEach(el => {
@@ -190,7 +174,7 @@ const Message = memo(function Message({ text, truncated, references }: { text: s
       el.replaceWith(pre);
     });
     content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
-    if (references || truncated) linkReferences(content, references, truncated ? bare : null);
+    if (references && !truncated) linkReferences(content, references);
     refused.forEach(el => el.replaceWith(...el.childNodes));
     if (kept.length < text.length) appendRest(content, kept, text.slice(kept.length));
     return template.innerHTML;
