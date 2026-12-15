@@ -13372,7 +13372,7 @@ mod tests {
         let id = new_uuid();
         assert!(is_uuid(&id), "{id}");
         let claude = crate::agents::with_host_os("macos", || command_line(&Launch { agent_session: Some(&id), task: Some("fix it's bug"), ..launch("claude") })).unwrap();
-        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' 'Write(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
+        assert_eq!(claude, format!("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --settings '/cfg dir/claude-hooks.json' --session-id {id} -- 'fix it'\\''s bug'"));
         let resumed = command_line(&Launch { resume: Some(&id), ..launch("claude") }).unwrap();
         assert!(resumed.ends_with(&format!("--resume {id}")));
         let codex = command_line(&Launch { resume: Some(&id), ..launch("codex") }).unwrap();
@@ -16372,7 +16372,7 @@ mod tests {
     #[test]
     fn launches_carry_the_harness_tools() {
         let claude = crate::agents::with_host_os("macos", || command_line(&Launch { mcp: "/cfg dir/claude-mcp.json", ..launch("claude") })).unwrap();
-        assert_eq!(claude, "exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' 'Write(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
+        assert_eq!(claude, "exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg dir/**)' '--allowedTools' 'mcp__mcr' --mcp-config '/cfg dir/claude-mcp.json' --settings '/cfg dir/claude-hooks.json'");
         let codex = command_line(&Launch { memory: true, ..launch("codex") }).unwrap();
         assert!(codex.contains(" -c 'mcp_servers.mcr.command=\"/Apps/Agent MCR.app/agent-mcr\"' -c 'mcp_servers.mcr.args=[\"--harness-mcp\"]'"), "{codex}");
         assert_eq!(claude_settings("/x", false, true)["permissions"]["allow"], json!(["mcp__mcr", "mcp__mcr-memory"]));

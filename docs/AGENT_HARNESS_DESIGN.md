@@ -209,9 +209,9 @@ Every agent's envelope names its rungs (`Surface::rungs`), the rung its bare lin
 
 | Agent | ReadOnly | Ask | Edit (bare) | Auto (refused) | Never a rung | Tool lists | Guard of the config folder | Pre-approves by name |
 |---|---|---|---|---|---|---|---|---|
-| Claude Code | `plan` | `manual` | `acceptEdits` | `auto`: a root promotes manual and acceptEdits to it (MCR-152) | `bypassPermissions` | deny and only | `--disallowedTools Edit(//<dir>/**) Write(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory`; under a root also the MCR-152 servers |
+| Claude Code | `plan` | `manual` | `acceptEdits` | `auto`: a root promotes manual and acceptEdits to it (MCR-152) | `bypassPermissions` | deny and only | `--disallowedTools Edit(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory`; under a root also the MCR-152 servers |
 | Codex | `read-only` | — | `workspace-write` | — | `danger-full-access`, approvals `never` | none | its sandbox: workspace-write writes the session's folder and temporary folders only | nothing (unchanged) |
-| Qwen Code | `plan` | `default` | `auto-edit` | `auto` (its classifier) | `yolo`, `-y` | deny (`--exclude-tools`, Claude Code's rule syntax, 0.29.4); no only list | `--exclude-tools=Edit(//<dir>/**)`, `…Write(…)` | `mcp__mcr`, `mcp__mcr-memory` |
+| Qwen Code | `plan` | `default` | `auto-edit` | `auto` (its classifier) | `yolo`, `-y` | deny (`--exclude-tools`, Claude Code's rule syntax, 0.29.4); no only list | `--exclude-tools=Edit(//<dir>/**)` | `mcp__mcr`, `mcp__mcr-memory` |
 | Antigravity | `plan` | — | `accept-edits` | `auto` | `--dangerously-skip-permissions` | none | **none**: `agy` takes no deny rule on its line (a documented limit, owner 10 Dec 2026) | no MCP |
 | OpenCode | `read-only` | `ask` | `edit` | — | `--auto` | none; below a delivering lead the push and merge denies, as shell patterns | **best-effort, not guaranteed** (MCR-442): its `permission` block, `external_directory: ask`, and `edit` denied for `<dir>/**`; a project's agent rules can widen it, and an in-folder write is not reliably denied | nothing: OpenCode asks for no MCP tool |
 | Pi | — | — | — | — | — | — | Pi is a terminal (owner, 10 Dec 2026): it asks before nothing, and the harness sets nothing of it | — |
@@ -733,7 +733,7 @@ On one user account every program the owner runs can write what the owner can, a
 
 1. **The agents' own guards** (R1). An agent that asks before writing outside its folder stops itself:
    - Codex: its `workspace-write` sandbox lets Codex and the commands it runs write only inside the session's folder and its writable roots; a write to the config folder waits for the operator at its prompt. It is an OS sandbox, so it holds for any command Codex runs. `read-only` writes nowhere.
-   - Claude Code: every launch gets deny rules for the config folder (`Edit` and `Write` of it, by absolute path). A shell command that writes there is not caught by a rule, but asks the operator as every command does in the modes `check` allows; the pre-approved delivery commands write nothing there. Whether Claude Code's own command sandbox can confine writes to the folder, which would close the shell path too, is checked in R1 against its version.
+   - Claude Code: every launch gets a deny rule for the config folder (`Edit` of it, by absolute path, which covers every file tool that writes). A shell command that writes there is not caught by a rule, but asks the operator as every command does in the modes `check` allows; the pre-approved delivery commands write nothing there. Whether Claude Code's own command sandbox can confine writes to the folder, which would close the shell path too, is checked in R1 against its version.
    - Qwen Code: whether `auto-edit` asks before an edit outside the folder is checked in R1.
    - OpenCode, Pi, Antigravity: the harness sets none of their permissions, so nothing here keeps them out.
    - `session_create` refuses a session folder that is the config folder or contains it. *Not built in R1:* "contains it" would refuse every session in the home folder, and the launch tests use the config folder as their session folder; open point 2 below.
