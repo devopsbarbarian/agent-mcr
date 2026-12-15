@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from 'vitest';
 import { invoke } from '@tauri-apps/api/core';
 import type { Hosted, Tracked } from '../utils/harness';
 import { openExternal } from '../utils/tauri';
+import { referenceMatcher, rulesFor, type ReferenceMatcher, type ReferenceSettings } from '../utils/terminalLinks';
 import { timeline, type LiveEvent, type Page } from '../utils/liveConversation';
 import { LiveSession, type ReadingPlaces } from './LiveConversation';
 
@@ -22,6 +23,7 @@ const focus = vi.fn();
 let host: HTMLElement;
 let root: Root;
 let places: ReadingPlaces;
+let references: ReferenceMatcher | null;
 
 beforeEach(() => {
   Object.assign(globalThis, { IS_REACT_ACT_ENVIRONMENT: true });
@@ -33,6 +35,7 @@ beforeEach(() => {
   document.body.appendChild(host);
   root = createRoot(host);
   places = new Map();
+  references = null;
 });
 afterEach(() => {
   act(() => root.unmount());
@@ -43,7 +46,7 @@ afterEach(() => {
 
 function show(changes: Partial<Tracked> = {}, granted = true, linked = false) {
   const session = { id: 'live', harness: { profile: 'claude', agentSession: 'a', ...changes } } as Hosted;
-  act(() => root.render(<LiveSession session={session} granted={granted} linked={linked} focusTerminal={focus} places={places}>
+  act(() => root.render(<LiveSession session={session} granted={granted} linked={linked} focusTerminal={focus} places={places} references={references}>
     {reading => <textarea disabled={reading}/>}
   </LiveSession>));
 }
@@ -177,6 +180,88 @@ it('only selects when a click ends a selection, and drops a failed open', async 
   await act(async () => { link.click(); });
   expect(open).toHaveBeenCalledOnce();
   expect(host.querySelector('.markdown-body')?.textContent).toContain('web and text');
+});
+
+const SETTINGS: ReferenceSettings = {
+  jira: [{ site: 'https://jira.test', projects: ['MCR'] }],
+  repos: [{ folder: '/hub', kind: 'github', url: 'https://github.test/o/r' }, { folder: '/lab', kind: 'gitlab', url: 'https://gitlab.test/g/p' }],
+};
+const rules = (folder: string, settings = SETTINGS) => referenceMatcher(rulesFor(folder, settings));
+const HASH = 'be6884b', LONG = 'be6884b0123456789abcdef0123456789abcdef0';
+
+it('links the short forms to the addresses the terminal\'s matcher gives, in text and inline code', async () => {
+  for (const [folder, forms] of [['/hub/wt', ['MCR-417', '#88', 'a/b#7', HASH, LONG]], ['/lab', ['MCR-417', '#88', '!42', 'a/b/c!7', HASH]]] as const) {
+    references = rules(folder);
+    for (const kind of ['user', 'assistant'] as const) {
+      // At the start and the end, several in one text node, next to punctuation, and in a heading, a list and a table
+      const text = forms.join(' ');
+      const around = forms.map(f => `(${f}), ${f}: "${f}".`).join(' ');
+      const links = await message([text, around, forms.map(f => '`' + f + '`').join(' '), `# On ${forms[0]}`, `- item ${forms[1]}`, `| a |\n|---|\n| ${forms[0]} |`].join('\n\n'), kind);
+      const said = [...forms, ...forms.flatMap(f => [f, f, f]), ...forms, forms[0], forms[1], forms[0]];
+      expect(links.map(a => [a.textContent, a.title])).toEqual(said.map(f => [f, references!(f)[0].url]));
+      expect(links.filter(a => a.parentElement!.tagName === 'CODE').map(a => a.textContent)).toEqual(forms);
+      expect(Object.fromEntries([...links[0].attributes].map(a => [a.name, a.value]))).toEqual({ role: 'link', tabindex: '0', title: links[0].title });
+      // Nothing is added to the text, for copying
+      expect(host.querySelector('.markdown-body p')!.textContent).toBe(text);
+      open.mockClear();
+      expect(fire(links[1], mouse('click'))).toBe(true);
+      expect(fire(links[0], press('Enter'))).toBe(true);
+      expect(open.mock.calls).toEqual([[links[1].title], [links[0].title]]);
+      await click('Terminal');
+    }
+  }
+});
+
+it('keeps as text a form the setting does not name, one in a code block or a refused link, and one cut by markup', async () => {
+  const text = `MCR-1 #2 !3 ${HASH}`;
+  expect(await message(text)).toEqual([]);
+  expect(host.querySelector('.markdown-body')!.textContent).toContain(text);
+  await click('Terminal');
+  references = rules('/elsewhere');
+  expect((await message(text + ' OTHER-1')).map(a => a.textContent)).toEqual(['MCR-1']);
+  await click('Terminal');
+  references = rules('/hub');
+  for (const plain of [
+    '```be6884b\nMCR-1 #2\n```', '    MCR-1 #2', '```mermaid\nMCR-1 #2\n```',
+    '[MCR-1 `#2`](docs/a.md)', `[${HASH}](tel:1)`, `${HASH}.rs`,
+    'MCR-41**7**', '**MCR**-417', 'MCR-4`17`', 'x`MCR-417`', '`MCR-417`-ladder', '#8*8*', '**#8**8',
+    'mcr-417-ladder PR#88 docs/MCR-1 !3',
+  ]) {
+    expect(await message(plain), plain).toEqual([]);
+    expect(host.querySelector('.markdown-body [title], .markdown-body [role]'), plain).toBeNull();
+    await click('Terminal');
+  }
+  // A link keeps its own address; the form beside it has its own
+  const links = await message('[see MCR-1](https://example.test/) https://example.test/MCR-2 MCR-3');
+  expect(links.map(a => a.title)).toEqual(['https://example.test/', 'https://example.test/MCR-2', 'https://jira.test/browse/MCR-3']);
+});
+
+it('leaves the short forms of tool detail and errors as text', async () => {
+  references = rules('/hub');
+  read.mockResolvedValue(page([{ ...event(1, 'tool', 'MCR-1'), tool: 'Read', fact: fact('a') },
+    { ...event(2, 'result', 'MCR-2 #3'), fact: { ...fact('a'), explicitError: true } }, event(3, 'error', 'MCR-4')]));
+  show();
+  await click('Conversation');
+  await click('Read');
+  for (const form of ['MCR-1', 'MCR-2 #3', 'MCR-4']) expect(host.textContent).toContain(form);
+  expect(host.querySelector('a')).toBeNull();
+});
+
+it('follows a changed setting with the session open, and reads a message once until then', async () => {
+  const matcher = vi.fn(rules('/hub')!);
+  references = matcher;
+  expect((await message('MCR-1 and NEW-2')).map(a => a.title)).toEqual(['https://jira.test/browse/MCR-1']);
+  matcher.mockClear();
+  await tick(3000);
+  show();
+  expect(read.mock.calls.length).toBeGreaterThan(3);
+  expect(matcher).not.toHaveBeenCalled();
+  references = rules('/hub', { jira: [{ site: 'https://new.test', projects: ['NEW'] }], repos: [] });
+  show();
+  expect([...host.querySelectorAll('a')].map(a => a.title)).toEqual(['https://new.test/browse/NEW-2']);
+  references = null;
+  show();
+  expect(host.querySelector('a')).toBeNull();
 });
 
 it('discards late A replies across A → B → A, revocation and foreign identity under a permission notice', async () => {

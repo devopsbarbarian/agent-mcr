@@ -7,24 +7,63 @@ import '../styles/conversation.css';
 import { ActivityDetail, ActivityHint } from './ActivityDetail';
 import { literal } from '../utils/activity';
 import { openExternal } from '../utils/tauri';
+import { webLinks, type ReferenceMatcher } from '../utils/terminalLinks';
 
 const parsed = (address: string) => { try { return new URL(address); } catch { return null; } };
 
-// A web or mail link, rebuilt with no `href` (MCR-506): with none, the web view
-// has nothing to navigate to, preview, resolve or drag, whatever the gesture.
+// A web or mail link with no `href` (MCR-506): with none, the web view has
+// nothing to navigate to, preview, resolve or drag, whatever the gesture.
 // Its title is the address it opens, as the parser reads it. Null: plain text.
-function messageLink(source: Element): HTMLElement | null {
-  const url = parsed(source.getAttribute('href') ?? '');
-  const label = source.textContent ?? '';
-  if (!url || !['http:', 'https:', 'mailto:'].includes(url.protocol) || !label.trim()) return null;
-  // The reader also links text that only looks like a host, such as README.md
-  if (url.href === parsed(`http://${label}`)?.href) return null;
+function linkTo(address: string): HTMLElement | null {
+  const url = parsed(address);
+  if (!url || !['http:', 'https:', 'mailto:'].includes(url.protocol)) return null;
   const link = document.createElement('a');
   link.setAttribute('role', 'link');
   link.tabIndex = 0;
   link.title = url.href;
+  return link;
+}
+
+function messageLink(source: Element): HTMLElement | null {
+  const link = linkTo(source.getAttribute('href') ?? '');
+  const label = source.textContent ?? '';
+  // The reader also links text that only looks like a host, such as README.md
+  if (!link || !label.trim() || link.title === parsed(`http://${label}`)?.href) return null;
   link.append(...source.childNodes);
   return link;
+}
+
+// The short forms a terminal links (MCR-455), in text and inline code. A
+// block's text is matched whole, so a form cut by bold or code is not taken
+// for a shorter one: only a form inside one text node becomes a link.
+function linkReferences(content: DocumentFragment, references: ReferenceMatcher) {
+  const blocks = new Map<Element | null, Text[]>();
+  const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
+  while (walker.nextNode()) {
+    const node = walker.currentNode as Text;
+    const block = node.parentElement?.closest('p, li, td, th, h1, h2, h3, h4, h5, h6, pre') ?? null;
+    blocks.set(block, [...blocks.get(block) ?? [], node]);
+  }
+  for (const nodes of blocks.values()) {
+    const text = nodes.map(node => node.data).join('');
+    const taken = webLinks(text);
+    const found = references(text).filter(r => !taken.some(t => t.start < r.end && r.start < t.end));
+    let end = 0;
+    for (const node of nodes) {
+      const start = end;
+      end += node.length;
+      if (node.parentElement?.closest('a, pre, .code-block-header')) continue;
+      // From the last, so that the offsets before it hold
+      for (const r of found.filter(r => r.start >= start && r.end <= end).reverse()) {
+        const link = linkTo(r.url);
+        if (!link) continue;
+        const form = node.splitText(r.start - start);
+        form.splitText(r.end - r.start);
+        form.replaceWith(link);
+        link.append(form);
+      }
+    }
+  }
 }
 
 // A failed open is dropped, as in WorkPane: the title still has the address.
@@ -37,17 +76,18 @@ function follow(e: SyntheticEvent) {
 
 // Render the reader's HTML-disabled Markdown in an inert template. No document
 // navigation, remote or local assets, diagram scripts or reader controls. Web
-// and mail links open outside the app.
-const Message = memo(function Message({ text }: { text: string }) {
+// and mail links and the short forms of the person's setting open outside the app.
+const Message = memo(function Message({ text, references }: { text: string; references: ReferenceMatcher | null }) {
   const html = useMemo(() => {
     const template = document.createElement('template');
     template.innerHTML = parseMarkdown(text);
     const content = template.content;
     content.querySelectorAll('img, .remote-image').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
     content.querySelectorAll('button, input').forEach(el => el.remove());
-    content.querySelectorAll('a').forEach(el => {
+    const refused = [...content.querySelectorAll('a')].filter(el => {
       const link = messageLink(el);
-      el.replaceWith(...(link ? [link] : el.childNodes));
+      if (link) el.replaceWith(link);
+      return !link;
     });
     content.querySelectorAll('[data-mermaid]').forEach(el => {
       const pre = document.createElement('pre');
@@ -55,17 +95,19 @@ const Message = memo(function Message({ text }: { text: string }) {
       el.replaceWith(pre);
     });
     content.querySelectorAll('[id]').forEach(el => el.removeAttribute('id'));
+    if (references) linkReferences(content, references);
+    refused.forEach(el => el.replaceWith(...el.childNodes));
     return template.innerHTML;
-  }, [text]);
+  }, [text, references]);
   // A click that ends a selection only selects
   return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}
     onClick={e => { if (document.getSelection()?.isCollapsed !== false) follow(e); }}
     onKeyDown={e => { if (e.key === 'Enter' && !e.repeat) follow(e); }}/>;
 });
 
-function Preview({ event }: { event: LiveEvent }) {
+function Preview({ event, references }: { event: LiveEvent; references: ReferenceMatcher | null }) {
   return <>
-    {event.kind === 'user' || event.kind === 'assistant' ? <Message text={event.text}/> : <pre>{event.text}</pre>}
+    {event.kind === 'user' || event.kind === 'assistant' ? <Message text={event.text} references={references}/> : <pre>{event.text}</pre>}
     {event.truncated && <small>Preview truncated</small>}
   </>;
 }
@@ -78,12 +120,12 @@ function includes(row: Row, seq: number) {
   return row.seq === seq || ('calls' in row && row.calls.some(c => c.event.seq === seq || c.result?.seq === seq));
 }
 
-function Entry({ row, open, toggle, provider, latest }: {
-  provider: Conversation['provider']; row: Row; open: boolean; toggle: () => void; latest: boolean;
+function Entry({ row, open, toggle, provider, latest, references }: {
+  provider: Conversation['provider']; row: Row; open: boolean; toggle: () => void; latest: boolean; references: ReferenceMatcher | null;
 }) {
   if ('kind' in row) return <article data-seq={row.seq} className={row.kind}>
     <strong>{row.kind === 'user' ? 'You' : row.kind === 'assistant' ? 'Assistant' : 'Error'}</strong>
-    <Preview event={row}/>
+    <Preview event={row} references={references}/>
   </article>;
   const failures = row.calls.filter(({ event, result }) => failed(event) || (result && failed(result)));
   return <article data-seq={row.seq}>
@@ -118,8 +160,8 @@ function anchor(el: HTMLElement): Anchor | null {
 
 // Own the read loop for the whole binding, including Terminal review. The
 // visual feed can disappear while a grant or identity check is in flight.
-function ConversationBinding({ identity, places, reading, validated, unavailable }: {
-  reading: boolean; validated: () => void;
+function ConversationBinding({ identity, places, reading, references, validated, unavailable }: {
+  reading: boolean; references: ReferenceMatcher | null; validated: () => void;
   identity: Conversation; places: ReadingPlaces; unavailable: () => void;
 }) {
   const key = JSON.stringify(identity);
@@ -248,7 +290,7 @@ function ConversationBinding({ identity, places, reading, validated, unavailable
       }}>
       {!page ? 'Loading conversation…' : !rows.length ? 'No recorded messages yet.' : null}
       {page?.hasOlder && <button type="button" onClick={() => request.current('older')}>Load earlier</button>}
-      {rows.map(row => <Entry provider={identity.provider} key={row.seq} row={row}
+      {rows.map(row => <Entry provider={identity.provider} key={row.seq} row={row} references={references}
         latest={!page?.hasNewer && row === rows[rows.length - 1]} open={[...expanded].some(seq => includes(row, seq))} toggle={() => {
         track(false);
         restore.current = anchor(view.current!);
@@ -263,8 +305,10 @@ function ConversationBinding({ identity, places, reading, validated, unavailable
   </div></div>;
 }
 
-export function LiveSession({ session, granted, linked, places, drafts, focusTerminal, children }: {
+export function LiveSession({ session, granted, linked, places, references = null, drafts, focusTerminal, children }: {
   session: Hosted; granted: boolean; linked: boolean; places: ReadingPlaces; drafts?: ConversationDrafts;
+  /** The short forms of the session's folder that are links (MCR-455), the same as its terminal gets */
+  references?: ReferenceMatcher | null;
   focusTerminal: () => void; children: (reading: boolean) => ReactNode;
 }) {
   const localDrafts = useRef<ConversationDrafts>(new Map());
@@ -321,7 +365,7 @@ export function LiveSession({ session, granted, linked, places, drafts, focusTer
     </div>}
     <div className="hs-live-content">
       <div className="hs-live-terminal" ref={terminalHost} inert={reading}>{children(reading)}</div>
-      {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading}
+      {composing && !hidden && <ConversationBinding key={key} identity={identity} places={places} reading={reading} references={references}
         validated={() => verify(true)} unavailable={() => { select(null); setError(true); }}/>}
     </div>
     {composing && prompt && <button type="button" className="hs-handoff" onClick={terminal} title={prompt}>
