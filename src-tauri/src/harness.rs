@@ -52,6 +52,17 @@ const BIND_TRIES: usize = 3;
 /// run: the connect before the launches' lock, and the request and the whole
 /// list under it, together (MCR-446)
 const BIND_LIST_WAIT: Duration = Duration::from_secs(2);
+/// How long `task_assign` waits for the launch that started its session to
+/// write the session's record (MCR-465). Between the two are the runner's
+/// reply and one store write, so 2 s, as a bind waits for the runner; well
+/// below the app's 10 s for a call and the agents' own limits for a tool
+const RECORD_WAIT: Duration = Duration::from_secs(2);
+/// How often that wait looks whether the launches' lock is free: nothing
+/// tells it, while a record that is written wakes it at once
+const RECORD_LOOK: Duration = Duration::from_millis(100);
+/// How many hooks of one session are kept until its launch has written its
+/// record (`Early`, MCR-465): an agent reports a few in that time
+const EARLY_HOOKS: usize = 16;
 /// How long Close session waits for the runner's list when the session
 /// holds a managed worktree: the connect before the launches' lock, and the
 /// request and the whole list under it, together (MCR-233)
@@ -1895,18 +1906,29 @@ fn current_of(sessions: &BTreeMap<String, Tracked>) -> BTreeMap<String, String> 
 /// An agent's call about a session that is not one of its executors
 const NOT_MINE: &str = "Refused: that session is not one of your executors. list_peers shows them; the operator connects sessions in the app.";
 
-/// Whether the service registered this session (MCR-427, review r6): the
-/// one row with a profile is the one a launch's registration writes, whose
-/// profile is a known one (`launch_as`). The only other row, the one
-/// `assign` makes to track a session it did not start, has none, and
-/// nothing gives a row a profile later. Refs bind to registered sessions only
+/// Whether the service registered this session (MCR-427, review r6): its
+/// row has a profile. A launch's registration writes it, a known one
+/// (`launch_as`), and nothing gives a row a profile later. A row without one
+/// comes only from the state file of a build before MCR-465, whose
+/// `task_assign` made it for a session without a record. Tasks and refs are
+/// for registered sessions only
 fn registered(t: &Tracked) -> bool {
     !t.profile.is_empty()
 }
 
-/// The refusal of refs for a session that is not registered: what is true
-/// now, and no promise that it will pass later (review r4, P3-2)
-const NOT_REGISTERED: &str = "Refused: refs can be given only for a session the service has registered, and it has not registered this one (a session it did not start, or whose start it did not record). Assign the task without refs.";
+/// The refusals of a task for a session the service has not registered
+/// (MCR-465), with refs or without. The first: something holds the launches'
+/// lock, perhaps the launch that started this session, so its record may
+/// still come
+const STILL_LAUNCHING: &str = "Refused: Agent MCR has not recorded this session yet, and a launch, restart or close of some session is still under way. Nothing was queued; try again in a moment.";
+/// The second: no launch is under way that could still write the record.
+/// True of a session with no row and of one with a row of an earlier build:
+/// without a recorded conversation no restart continues it (`restart_plan`)
+const NO_RECORD: &str = "Refused: Agent MCR has no record of this session's start, so it cannot tell when the session is ready or which conversation a task would reach. Nothing was queued, and trying again does not help. End the session and start a new one, which begins a new conversation; a restart would not continue this one either.";
+/// Why a session at a permission prompt is given no task (D6)
+fn at_prompt(text: &str) -> String {
+    format!("Refused: the session is waiting for the operator ({text}). Only the human answers permission prompts.")
+}
 
 /// What a session works on now (MCR-427), as the task its assigner gave it
 /// named it, with the sign-in the call came in under (`refs::Declared`,
@@ -2250,6 +2272,18 @@ fn with_former(ids: &[String], more: impl IntoIterator<Item = String>) -> Vec<St
 const MAX_NOTE_TEXT: usize = 2000;
 const MAX_NOTE_HOURS: u64 = 336;
 
+/// The hooks a session reported before its launch wrote its record, with
+/// their payloads, in the order the service received them (MCR-465). They
+/// may hold a plan or a prompt: in memory only, never in a log or an answer
+#[derive(Default)]
+struct Early {
+    hooks: std::collections::VecDeque<(u64, String, Value)>,
+    /// When the hook that is applied now came
+    came: u64,
+    /// `Harness::launched` applies them now; a later hook goes behind them
+    applying: bool,
+}
+
 #[derive(Serialize, Deserialize, Default)]
 #[serde(default)]
 struct Store {
@@ -2301,6 +2335,11 @@ struct Store {
     /// What the service left out, or could not read at all, when it last
     /// loaded this file, until the operator has seen it (MCR-99)
     notice: Option<StoreNotice>,
+    /// The sessions whose launch is under way, or whose early hooks are still
+    /// applied: their hooks are kept here and no task is claimed for them.
+    /// Opened before the spawn, closed by `Harness::launched` (MCR-465)
+    #[serde(skip)]
+    early: BTreeMap<String, Early>,
     /// Connected `mcr` bridges per session; `Tracked.tools` follows it
     #[serde(skip)]
     bridges: BTreeMap<String, usize>,
@@ -2772,6 +2811,15 @@ impl Store {
         self.set_state(session, state);
     }
 
+    /// `set_state_as` for a hook, or, at a prompt newer than the hook
+    /// (`asked`), the state the session goes back to once that is answered
+    fn moved_to(&mut self, session: &str, state: &str, source: seq::Source, asked: bool) {
+        match self.sessions.get_mut(session).and_then(|t| t.attention.as_mut()).filter(|_| asked) {
+            Some(mark) => mark.was = state.into(),
+            None => self.set_state_as(session, state, source),
+        }
+    }
+
     /// The turn ended: the working task of this session is done.
     fn finish(&mut self, session: &str, state: &str, result: Option<String>) {
         for task in self.tasks.values_mut().filter(|t| t.session == session && t.state == "working") {
@@ -2805,9 +2853,12 @@ impl Store {
     /// reports nothing, so it takes one only when its terminal shows the
     /// prompt (`at_prompt`): text typed into a start-up question would answer it.
     fn next(&mut self, session: &str, at_prompt: bool) -> Option<Task> {
-        // Never into a conversation the session did not start (MCR-179)
-        let ready = self.sessions.get(session).is_some_and(|t| {
-            t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
+        // Never into a conversation the session did not start (MCR-179), nor
+        // into a session without a profile, which would pass for a shell: a
+        // task an earlier build queued there stays queued (MCR-465). Nor
+        // before its early hooks are applied: one may be a permission prompt (D6)
+        let ready = !self.early.contains_key(session) && self.sessions.get(session).is_some_and(|t| {
+            registered(t) && t.foreign.is_none() && (t.state == "idle" || (t.state == "unknown" && (!adapter(&t.profile).detects_prompt() || at_prompt)))
         });
         if !ready || self.tasks.values().any(|t| t.session == session && t.state == "working") {
             return None;
@@ -3312,6 +3363,9 @@ impl Store {
     fn may_end(&self, me: &str, id: &str) -> Result<(), String> {
         let t = self.started_by(me, id)?;
         let mut blockers = Vec::new();
+        if self.early.contains_key(id) {
+            blockers.push("It is still starting: what its agent reported so far is not on its record yet. Try again in a moment".into());
+        }
         let attention = t.attention.as_ref();
         if let Some(mark) = attention {
             match (mark.kind.as_str(), mark.report.as_deref()) {
@@ -3807,6 +3861,10 @@ const HELD_LINE: &str = "Refused: the operator has an unsent line in that sessio
 /// did not start (MCR-179); asked under the writer's lock, as `HELD_LINE`.
 const FOREIGN_LINE: &str = "Refused: that session's agent is in a conversation the session did not start, and input there would go to that conversation";
 
+/// Why nothing that goes by a session's record types into it or signals it
+/// while its early hooks are kept (MCR-465).
+const STARTING_LINE: &str = "Refused: that session is still starting, and what its agent reported so far, a permission prompt perhaps, is not on its record yet. Try again in a moment";
+
 /// The mark of input that waits because nothing proves the conversation on screen is the session's (MCR-179).
 const UNPROVEN_TASK: &str = "A task or a message notice waits for it, but the harness cannot see that the conversation in its terminal \
      is the session's own (it may be asking something, or another task may be open there): it types nothing until it can";
@@ -4003,10 +4061,13 @@ fn folder_shown(cwd: &str, home: &str, separator: char) -> String {
     }
 }
 
-/// What stops a write under the writer's lock: the operator's unsent line,
-/// or a conversation that is not the session's.
-fn write_refusal(tracked: Option<&Tracked>) -> Option<&'static str> {
-    match tracked {
+/// What stops a write under the writer's lock: early hooks still kept, the
+/// operator's unsent line, or a conversation that is not the session's.
+fn write_refusal(store: &Store, session: &str) -> Option<&'static str> {
+    if store.early.contains_key(session) {
+        return Some(STARTING_LINE);
+    }
+    match store.sessions.get(session) {
         Some(t) if t.draft => Some(HELD_LINE),
         Some(t) if t.foreign.is_some() => Some(FOREIGN_LINE),
         _ => None,
@@ -4941,12 +5002,22 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             tracked.child_asks.clear();
         }
     }
+    // A prompt seen in the terminal after this hook was kept is not answered
+    // by it (MCR-465, D6). Asked of a start, and of every hook of Codex with
+    // automatic review, whose prompts only the terminal shows (MCR-518). Any
+    // other agent's prompt is a kept hook too, marked when it is applied: the
+    // order of the hooks decides there, not the time of the mark
+    let asked_since = (event == "SessionStart" || tracked.codex_auto_review)
+        && store.early.get(session).is_some_and(|kept| tracked.attention.as_ref().is_some_and(|a| a.kind == "permission" && a.since > kept.came));
     match event {
         "SessionStart" => {
             tracked.precise = true;
             // A new process has none of the old one's subagents, nor their dialogs
             if payload["source"].as_str() == Some("startup") {
                 tracked.child_asks.clear();
+            }
+            if asked_since {
+                return false;
             }
             drop_prompt(tracked);
             // `waiting` here is the start-up question (see `stalled`), now answered
@@ -4959,15 +5030,17 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
         }
         "UserPromptSubmit" | "PostToolUse" => {
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // A prompt the harness did not type is the operator's: they have
             // seen the report. A mark of what was not taken goes only with
             // its sign (`took`), never with a subagent's prompt
-            if event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
+            if !asked_since && event == "UserPromptSubmit" && now_ms().saturating_sub(tracked.injected) > INJECTED_PROMPT_MS {
                 tracked.attention = tracked.attention.take().filter(untaken_mark);
                 tracked.pending_report = None;
             }
-            store.set_state_as(session, "working", seq::Source::Agent);
+            store.moved_to(session, "working", seq::Source::Agent, asked_since);
             // The plan's mark ended above as any prompt's does; this is the row's stamp only
             if event == "PostToolUse" && payload["tool_name"].as_str() == Some(PLAN_TOOL) {
                 store.plan_approved(session, call_id(&payload["tool_use_id"]));
@@ -5013,7 +5086,9 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
             }
             let message = text(&payload["last_assistant_message"]).or_else(|| text(&payload["last-assistant-message"]));
             tracked.precise = true;
-            drop_prompt(tracked);
+            if !asked_since {
+                drop_prompt(tracked);
+            }
             // An agent that reports no prompts (Codex): a later turn the harness
             // did not start was the operator's, and so their answer to the report
             let since = tracked.attention.as_ref().map(|a| a.since).unwrap_or(0);
@@ -5025,7 +5100,7 @@ fn apply_hook(store: &mut Store, session: &str, event: &str, payload: &Value) ->
                 tracked.last_message = message.clone();
                 tracked.last_message_at = now_ms();
             }
-            store.set_state_as(session, "idle", seq::Source::TurnEnd);
+            store.moved_to(session, "idle", seq::Source::TurnEnd, asked_since);
             // A turn that ends while a peer still owes a reply is not the end of the task
             if store.awaiting(session).is_empty() {
                 store.finish(session, "completed", message);
@@ -5135,6 +5210,10 @@ pub struct Harness {
     resolve_probe: Mutex<Option<ResolveProbe>>,
     #[cfg(test)]
     launch_home: Option<PathBuf>,
+    /// In place of `RECORD_WAIT` (MCR-465): long where a test's launch writes
+    /// the record, zero where its lock stays busy past the bound
+    #[cfg(test)]
+    record_wait: Option<Duration>,
     /// The Codex socket check for tests, in place of running Codex: None
     /// refuses, as no test may run the real one
     #[cfg(test)]
@@ -5452,8 +5531,10 @@ impl crate::upgrade::RunnerRestart for Harness {
         runner::ensure(&runner_socket(&self.dir)).map(drop)
     }
     fn resume(&self, plan: Resume) -> Result<String, String> {
-        let _lifecycle = lock(&self.worktree_lifecycle);
-        self.restart_launch(plan).map(|new| new["id"].as_str().unwrap_or("").to_string())
+        let lifecycle = lock(&self.worktree_lifecycle);
+        let started = self.restart_launch(plan);
+        self.launched(lifecycle);
+        started.map(|new| new["id"].as_str().unwrap_or("").to_string())
     }
     fn give_up(&self, id: &str) {
         // As if it had ended now, whoever took it out of `restarting` (a
@@ -5518,7 +5599,7 @@ impl Harness {
         // The run's part of the sign-in (MCR-427): made here, so that no
         // bridge thread waits for it at its first work call
         crate::work::identity(0);
-        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
+        let harness = Self { worktree_lifecycle: Mutex::new(()), folders: Mutex::new(BTreeMap::new()), writers: Mutex::new(BTreeMap::new()), wrote: Mutex::new(BTreeMap::new()), #[cfg(test)] typed: Mutex::new(None), #[cfg(test)] after_look: Mutex::new(None), #[cfg(test)] pauses: Mutex::new(BTreeMap::new()), #[cfg(test)] during_write: Mutex::new(None), #[cfg(test)] on_screen: Mutex::new(None), #[cfg(test)] after_ancestry: Mutex::new(None), #[cfg(test)] after_spawn: Mutex::new(None), #[cfg(test)] bind_step: Mutex::new(None), #[cfg(test)] bind_connect: Mutex::new(None), #[cfg(test)] folder_probe: Mutex::new(None), #[cfg(test)] resolve_probe: Mutex::new(None), #[cfg(test)] launch_home: None, #[cfg(test)] record_wait: None, #[cfg(test)] sockets_check: Mutex::new(None), #[cfg(test)] review_check: Ok(()), #[cfg(test)] launch_os: None, outdated_told: Mutex::new(BTreeSet::new()), loop_told: Mutex::new(BTreeMap::new()), dir: dir.to_path_buf(), frozen, store: Mutex::new(store), changed: Condvar::new(), connections: AtomicUsize::new(0), runner_restarting: Default::default(), processes: Mutex::new((None, Arc::new(Vec::new()))), activity: Mutex::new(BTreeMap::new()), subagents: Subagents::new(), slack: Arc::new(Slack::open(dir)), memory: Memory::open(dir), observed: Default::default(), roles_known: crate::roles::known_vault(), screens: Mutex::new(BTreeMap::new()), look_tried: Mutex::new(BTreeMap::new()), titled: Mutex::new(BTreeSet::new()), #[cfg(test)] shown: Mutex::new(BTreeMap::new()), proof_marks: Mutex::new(BTreeMap::new()), #[cfg(test)] shown_stale: Mutex::new(BTreeSet::new()), #[cfg(test)] shown_mark: Mutex::new(BTreeMap::new()), #[cfg(test)] moved_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] timed_out_marks: Mutex::new(BTreeSet::new()), #[cfg(test)] open: Mutex::new(BTreeMap::new()), drafts_checked: Mutex::new(BTreeMap::new()), draft_window: Mutex::new(0), draft_words: Mutex::new(BTreeMap::new()), contexts: crate::transcript_stats::Contexts::new(), perf: Perf::new() };
         // What the first update is compared with (MCR-330): the store as read
         // and set up above, serialised as it would be written, so an update
         // that changes nothing after a start is no change. Before anything
@@ -6100,12 +6181,16 @@ impl Harness {
         // again with it (r6, 3)
         let started = {
             self.not_while_runner_restarts()?;
-            let _lifecycle = lock(&self.worktree_lifecycle);
+            let lifecycle = lock(&self.worktree_lifecycle);
             self.not_while_runner_restarts()?;
             let listed = self.runner(json!({"op": "list"}))?;
             match supervisor_listed(&listed, asked) {
                 Some(id) => Err(id),
-                None => Ok(self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), None, true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default())?),
+                None => {
+                    let new = self.launch_as(&json!({"profile": role.profile.id, "cwd": folder.display().to_string(), "name": "Supervisor", "cols": req["cols"], "rows": req["rows"]}), None, true, Some(role), None, None, Origin::Operator, &crate::refs::Declared::default());
+                    self.launched(lifecycle);
+                    Ok(new?)
+                }
             }
         };
         match started {
@@ -6151,7 +6236,7 @@ impl Harness {
     /// old process is ended.
     fn restart(&self, id: &str, force: bool, refresh: bool) -> Result<Value, String> {
         self.not_while_runner_restarts()?;
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         let plan = self.restart_plan(id, force, refresh)?;
         // A bare Supervisor of an earlier build restarts as its role, perhaps
         // on another agent (MCR-406): that agent is looked for in the folder
@@ -6166,7 +6251,9 @@ impl Harness {
         if !self.update(|s| s.restarting.insert(id.to_string())) {
             return Err("That session is already being restarted".into());
         }
-        self.restart_launch(plan)
+        let started = self.restart_launch(plan);
+        self.launched(lifecycle);
+        started
     }
 
     /// No other launch while the person's runner restart runs (MCR-251 S3):
@@ -6233,6 +6320,10 @@ impl Harness {
         let turn = old["harness"]["state"] == "working" || old["harness"]["attention"]["ahead"] == true;
         if !force && old["exit"].is_null() && turn {
             return Err("The session is in the middle of a turn; restarting would cut it off. Wait for it, or restart with force".into());
+        }
+        // Its first turn may be among the hooks not yet applied (MCR-465)
+        if !force && lock(&self.store).early.contains_key(id) {
+            return Err("The session is still starting, and restarting could cut its first turn off. Try again in a moment, or restart with force".into());
         }
         let home = self.launch_home()?;
         let keep = keeps_conversation(bare_root, launch.as_ref().map(|l| l.profile.adapter.as_str()), &profile);
@@ -6530,10 +6621,12 @@ impl Harness {
             // Whatever the answer, `worktrees::create` decides on its own
             let _ = self.resolve(Path::new(repo));
         }
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         // A restart of the runner may have begun while this waited for the lock
         self.not_while_runner_restarts()?;
-        self.launch_as(req, dir.as_deref(), supervisor, pinned, None, None, origin, declared)
+        let started = self.launch_as(req, dir.as_deref(), supervisor, pinned, None, None, origin, declared);
+        self.launched(lifecycle);
+        started
     }
 
     /// `path` with every link resolved, from the disk
@@ -6559,6 +6652,65 @@ impl Harness {
         }
         crate::worktrees::folder_text(&dir)?;
         Ok(dir)
+    }
+
+    /// The end of every launch, done or failed: what its session reported
+    /// before its record was there is applied (MCR-465), and dropped when no
+    /// record was written. The launches' lock is let go of first, as applying
+    /// a hook asks the disk and types (MCR-447); while it is held, a session
+    /// not yet applied is this launch's own.
+    fn launched(&self, lifecycle: std::sync::MutexGuard<'_, ()>) {
+        let mut mine = Vec::new();
+        {
+            let mut store = lock(&self.store);
+            let Store { early, sessions, .. } = &mut *store;
+            early.retain(|id, _| sessions.contains_key(id));
+            for (id, kept) in early.iter_mut().filter(|(_, kept)| !kept.applying) {
+                kept.applying = true;
+                mine.push(id.clone());
+            }
+        }
+        drop(lifecycle);
+        for id in mine {
+            while let Some((event, payload)) = self.next_early(&id) {
+                #[cfg(test)]
+                self.pause("applying");
+                self.apply(&id, &event, &payload);
+            }
+            self.pump(&id);
+            self.nudge(&id);
+        }
+    }
+
+    /// The next hook kept for a session. After the last one its hooks are no
+    /// longer kept, decided under the same lock
+    fn next_early(&self, session: &str) -> Option<(String, Value)> {
+        let mut store = lock(&self.store);
+        let kept = store.early.get_mut(session)?;
+        let Some((came, event, payload)) = kept.hooks.pop_front() else {
+            store.early.remove(session);
+            return None;
+        };
+        kept.came = came;
+        Some((event, payload))
+    }
+
+    /// Keeps a hook of a session that has no record yet, or whose earlier
+    /// hooks are still applied; false when it is to be applied now. Over the
+    /// limit the whole list goes, never a part of it: a start without the
+    /// prompt that followed it would let a task be typed there (D6). With the
+    /// record there is no limit: the list is about to be applied, and its
+    /// start may be already
+    fn keep_early(&self, session: &str, event: &str, payload: &Value) -> bool {
+        let mut store = lock(&self.store);
+        let recorded = store.sessions.contains_key(session);
+        let Some(kept) = store.early.get_mut(session) else { return false };
+        if recorded || kept.hooks.len() < EARLY_HOOKS {
+            kept.hooks.push_back((now_ms(), event.to_string(), payload.clone()));
+        } else {
+            store.early.remove(session);
+        }
+        true
     }
 
     // Each argument is settled by a caller and never read from `req` (the
@@ -7107,6 +7259,8 @@ impl Harness {
         }
         // Before the process exists: any conversation it creates is younger (MCR-179)
         let launched = now_ms();
+        // And its first hook finds where it is kept (MCR-465)
+        lock(&self.store).early.insert(id.clone(), Early::default());
         let spawn = self.runner(json!({
             "op": "spawn",
             "id": id,
@@ -7194,9 +7348,8 @@ impl Harness {
                 ..Tracked::default()
             };
             // What it will work on (MCR-427): what its creator named, with the
-            // sign-in its request came in under. A row this replaces (one
-            // `assign` made to track it) has none: refs bind to registered
-            // sessions only (review r6)
+            // sign-in its request came in under. The id is new and nothing
+            // else makes a row for it (MCR-465), so none is replaced here
             keep_declaration(&mut row, &declared.refs, &Some(declared.under.clone()));
             s.sessions.insert(id.clone(), row);
             if let (Some(text), Some(task_id)) = (task, first_task.clone()) {
@@ -7263,7 +7416,7 @@ impl Harness {
         // Asked again with the writer's lock held: a line placed for the
         // operator since the caller looked (`held`) would be sent by this
         // Enter, and a conversation the session did not start would get it
-        if let Some(why) = write_refusal(lock(&self.store).sessions.get(session)) {
+        if let Some(why) = write_refusal(&lock(&self.store), session) {
             return Err(why.into());
         }
         // Where the conversation on screen must be proved the session's own
@@ -7321,7 +7474,7 @@ impl Harness {
     fn write_raw(&self, session: &str, input: &str) -> Result<(), String> {
         let writer = self.writer(session);
         let _typing = lock(&writer);
-        if let Some(why) = write_refusal(lock(&self.store).sessions.get(session)) {
+        if let Some(why) = write_refusal(&lock(&self.store), session) {
             return Err(why.into());
         }
         self.type_into(session, input)
@@ -7489,6 +7642,9 @@ impl Harness {
         let Some(t) = store.sessions.get(session).filter(|t| t.state != ENDED) else { return Some("that session has ended or is gone") };
         if !adapter(&t.profile).is_agent() {
             return Some("that session is not an agent with an input box");
+        }
+        if store.early.contains_key(session) {
+            return Some("that session is still starting: what its agent reported so far is not on its record yet. Try again in a moment");
         }
         if t.attention.as_ref().is_some_and(|a| a.kind == "permission") {
             return Some("that session asks you something in its terminal: a line typed there would answer it. Answer it first");
@@ -7771,7 +7927,7 @@ impl Harness {
         }
         let from = self.update(|s| {
             let t = s.sessions.get(session)?;
-            if !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
+            if s.early.contains_key(session) || !notice_ready(untracked, unsure, at_prompt, &t.state) || held(t, now_ms()) || t.foreign.is_some() || (conversation_unknown(t) && !at_prompt) {
                 return None;
             }
             let mut from: Vec<String> = Vec::new();
@@ -8520,7 +8676,7 @@ impl Harness {
             let found = self.resolve(repo).map_err(|e| format!("{}: {e}", repo.display()))?;
             crate::worktrees::allowed(&found, Some(Path::new(&home)), &self.launch_home()?)?;
         }
-        let _lifecycle = lock(&self.worktree_lifecycle);
+        let lifecycle = lock(&self.worktree_lifecycle);
         // A restart of the runner may have begun while this waited for the lock
         self.not_while_runner_restarts()?;
         let sessions = self.runner_sessions()?;
@@ -8601,7 +8757,9 @@ impl Harness {
         let created = self.launch_as(&json!({
             "profile": profile, "cwd": cwd, "worktree": args["worktree"], "name": args["name"], "role": args["role"].as_str().filter(|r| !r.is_empty()).unwrap_or("executor"),
             "task": args["task"], "supervisor": me, "by": me,
-        }), dir.as_deref(), false, launch, None, Some(below), Origin::Agent, declared)?;
+        }), dir.as_deref(), false, launch, None, Some(below), Origin::Agent, declared);
+        self.launched(lifecycle);
+        let created = created?;
         let mut out = Self::brief(&created);
         out["task"] = created["task"].clone();
         if !lowered.is_empty() {
@@ -9327,18 +9485,71 @@ impl Harness {
 
     /// A task from a supervisor: for an agent, in words, and never while the
     /// session waits on the operator (D6). `by` is the hosted session that
-    /// assigns it, known from its process, or empty.
+    /// assigns it, known from its process, or empty. A session without a
+    /// record is waited for (`recorded`), then checked again from its record:
+    /// the same checks as for one that had it all along (MCR-465).
     fn assign_checked(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Value, String> {
-        let s = self.session(session)?;
-        if s["harness"]["attention"]["kind"] == "permission" {
-            return Err(format!("Refused: the session is waiting for the operator ({}). Only the human answers permission prompts.", s["harness"]["attention"]["text"].as_str().unwrap_or("a prompt")));
+        Self::may_take_task(&self.session(session)?)?;
+        plain_prompt(text)?;
+        if !lock(&self.store).sessions.get(session).is_some_and(registered) {
+            self.recorded(session)?;
+            Self::may_take_task(&self.session(session)?)?;
         }
+        self.assign(session, text, by, declared).map(|t| json!(t))
+    }
+
+    /// Whether a session, as the list shows it, may be given a task
+    fn may_take_task(s: &Value) -> Result<(), String> {
+        if s["harness"]["attention"]["kind"] == "permission" {
+            return Err(at_prompt(s["harness"]["attention"]["text"].as_str().unwrap_or("a prompt")));
+        }
+        // A row of an earlier build without a profile: the runner knows it (MCR-465)
+        let profile = s["harness"]["profile"].as_str().filter(|p| !p.is_empty()).or(s["meta"]["profile"].as_str()).unwrap_or("");
         // In a shell the text would run as a command, with nobody asked
-        if !adapter(s["harness"]["profile"].as_str().unwrap_or("")).is_agent() {
+        if !adapter(profile).is_agent() {
             return Err("Refused: tasks are for agent sessions. In a shell the text would run as a command; use terminal_write, which asks the operator.".into());
         }
-        plain_prompt(text)?;
-        self.assign(session, text, by, declared).map(|t| json!(t))
+        if !s["exit"].is_null() {
+            return Err("The session has ended".into());
+        }
+        Ok(())
+    }
+
+    /// Wait until the service has registered a session the runner hosts
+    /// (MCR-465). A launch holds the launches' lock from before its spawn
+    /// until its record is written, so once that lock is free and there is
+    /// still no record, none comes. At most `RECORD_WAIT`, and no lock is held
+    /// meanwhile: the store's is given back while it waits, and the launches'
+    /// is only tried, never with the store's held, and let go at once.
+    fn recorded(&self, session: &str) -> Result<(), String> {
+        let there = |s: &Store| s.sessions.get(session).filter(|t| registered(t)).map(|_| ());
+        #[cfg(test)]
+        self.pause("unrecorded");
+        #[cfg(test)]
+        let bound = self.record_wait.unwrap_or(RECORD_WAIT);
+        #[cfg(not(test))]
+        let bound = RECORD_WAIT;
+        let deadline = Instant::now() + bound;
+        loop {
+            let busy = matches!(self.worktree_lifecycle.try_lock(), Err(std::sync::TryLockError::WouldBlock));
+            // After the lock was seen free: its launch had written the record by then
+            let found = there(&lock(&self.store));
+            if found.is_some() {
+                return Ok(());
+            }
+            if !busy {
+                return Err(NO_RECORD.into());
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() {
+                return Err(STILL_LAUNCHING.into());
+            }
+            if self.wait_for(left.min(RECORD_LOOK), there).is_some() {
+                return Ok(());
+            }
+            #[cfg(test)]
+            self.pause("waited");
+        }
     }
 
     fn assign(&self, session: &str, text: &str, by: &str, declared: crate::refs::Declared) -> Result<Task, String> {
@@ -9360,18 +9571,25 @@ impl Harness {
             if !by.is_empty() && !s.under(by, session) {
                 return Err(NOT_MINE.to_string());
             }
-            // A task that names what it is about is what the session works
-            // on now (MCR-427), for a session this service registered only:
-            // a session it did not register, or tracks only through the row
-            // below, takes no refs (review r6)
-            if !declared.refs.is_empty() {
-                let Some(tracked) = s.sessions.get_mut(session).filter(|t| registered(t)) else {
-                    return Err(NOT_REGISTERED.to_string());
-                };
-                declare_refs(tracked, &declared);
+            // For a session this service registered only, decided here again
+            // (MCR-465): a row that went since the session was looked up is
+            // not made anew, as the runner no longer lists the session
+            let restarting = s.restarting.contains(session);
+            let tracked = s.sessions.get_mut(session).ok_or("The session has ended")?;
+            if !registered(tracked) {
+                return Err(NO_RECORD.to_string());
             }
-            // A session started before this service knew it: track it from now on
-            s.sessions.entry(session.to_string()).or_insert_with(|| Tracked { state: "unknown".into(), since: now, ..Tracked::default() });
+            // And as it is now: a prompt may have come since the lookup (D6),
+            // or the exit, which swept the open tasks already. A restart
+            // keeps the queue for the new process
+            if let Some(a) = tracked.attention.as_ref().filter(|a| a.kind == "permission") {
+                return Err(at_prompt(&a.text));
+            }
+            if tracked.state == ENDED && !restarting {
+                return Err("The session has ended".into());
+            }
+            // A task that names what it is about is what the session works on now (MCR-427)
+            declare_refs(tracked, &declared);
             s.tasks.insert(id.clone(), task);
             Ok(())
         })?;
@@ -9384,9 +9602,18 @@ impl Harness {
         // The Antigravity plugin's hooks change nothing yet (MCR-319): the
         // rules that read them come with the next slice, and until then a
         // plugin somebody installed by hand must not reach the generic rules
-        if event == crate::agent_plugin::HOOK {
+        if event == crate::agent_plugin::HOOK || self.keep_early(session, event, payload) {
             return;
         }
+        if self.apply(session, event, payload) {
+            self.pump(session);
+            self.nudge(session);
+        }
+    }
+
+    /// Applies a hook to its session's record; whether the session may take
+    /// its next task or message now
+    fn apply(&self, session: &str, event: &str, payload: &Value) -> bool {
         // Whether a Codex turn end is the session's own thread or a subagent's
         let mut payload = payload.clone();
         // An OpenCode conversation dates itself by its id, here by the
@@ -9466,10 +9693,7 @@ impl Harness {
         if foreign {
             self.tell_foreign(session);
         }
-        if ready {
-            self.pump(session);
-            self.nudge(session);
-        }
+        ready
     }
 
     /// Terminal events from the runner: exits, and notifications of sessions
@@ -9581,7 +9805,8 @@ impl Harness {
             if !quiet || now.saturating_sub(info["started"].as_u64().unwrap_or(now)) < 10_000 {
                 continue;
             }
-            let candidate = |s: &Store| s.sessions.get(id).is_some_and(|t| adapter(&t.profile).reports_from_start() && !t.hooked && mark_free(&t.attention));
+            // A kept hook says that it started (MCR-465)
+            let candidate = |s: &Store| !s.early.contains_key(id) && s.sessions.get(id).is_some_and(|t| adapter(&t.profile).reports_from_start() && !t.hooked && mark_free(&t.attention));
             if !candidate(&lock(&self.store)) {
                 continue;
             }
@@ -10425,14 +10650,17 @@ impl Harness {
     fn tool_at(&self, name: &str, args: &Value, under: &crate::refs::Entered) -> Result<Value, String> {
         let text = |key: &str| args[key].as_str().ok_or_else(|| format!("{key} is required"));
         let timeout = || Duration::from_secs(args["timeout_seconds"].as_u64().unwrap_or(50).min(MAX_WAIT));
-        let refuse_if_waiting = |id: &str| -> Result<(), String> {
-            let s = self.session(id)?;
-            match s["harness"]["attention"]["kind"].as_str() {
-                Some("permission") => Err(format!(
-                    "Refused: the session is waiting for the operator ({}). Only the human answers permission prompts.",
-                    s["harness"]["attention"]["text"].as_str().unwrap_or("")
-                )),
-                _ => Ok(()),
+        let refuse_if_waiting = |id: &str, input: bool| -> Result<(), String> {
+            self.session(id)?;
+            let store = lock(&self.store);
+            // A task waits in the queue for the early hooks; input would not.
+            // Once applied they are not kept again, so the mark read here has them (MCR-465)
+            if input && store.early.contains_key(id) {
+                return Err(STARTING_LINE.into());
+            }
+            match store.sessions.get(id).and_then(|t| t.attention.as_ref()).filter(|a| a.kind == "permission") {
+                Some(a) => Err(format!("Refused: the session is waiting for the operator ({}). Only the human answers permission prompts.", a.text)),
+                None => Ok(()),
             }
         };
         // The agent kind a first task would go to
@@ -10480,7 +10708,7 @@ impl Harness {
             "task_assign" => {
                 let session = text("session")?;
                 let declared = crate::refs::Declared::of(args, under)?;
-                refuse_if_waiting(session)?;
+                refuse_if_waiting(session, false)?;
                 self.assign_checked(session, text("text")?, "", declared)
             }
             "task_status" | "task_wait" => {
@@ -10517,7 +10745,7 @@ impl Harness {
                 if lock(&self.store).sessions.get(id).is_some_and(|t| t.draft) {
                     return Err("Refused: the operator has an unsent line in that session's input box. Anything written there now would send it or be sent with it. Only the operator ends it, by sending or deleting it in that terminal.".into());
                 }
-                refuse_if_waiting(id)?;
+                refuse_if_waiting(id, true)?;
                 // Both ways ask for the draft again with the writer's lock
                 // held: a line placed since the check above would be sent by an Enter written now
                 match terminal_input(text("input")?, args["submit"] == true) {
@@ -10528,7 +10756,7 @@ impl Harness {
             }
             "session_interrupt" => {
                 let id = text("session")?;
-                refuse_if_waiting(id)?;
+                refuse_if_waiting(id, true)?;
                 let session = self.session(id)?;
                 match adapter(session["harness"]["profile"].as_str().unwrap_or("")).interrupt_in(session["harness"]["state"].as_str().unwrap_or("")) {
                     Interrupt::Key(key) => self.runner(json!({"op": "write", "id": id, "data": key}))?,
@@ -19012,6 +19240,12 @@ mod tests {
         server: Option<std::thread::JoinHandle<()>>,
         held: HeldOp,
         spawned: Arc<Mutex<Vec<Value>>>,
+        /// The process the sessions it spawned are listed with, so that one a
+        /// test connects from speaks for them; 0 for none
+        pid: Arc<AtomicUsize>,
+        /// The next spawn starts its session and then answers with an error,
+        /// once the sender is used or dropped; other requests go on meanwhile
+        lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>>,
     }
 
     #[cfg(unix)]
@@ -19020,7 +19254,9 @@ mod tests {
             let listener = Listener::bind(dir.join("runner.sock")).unwrap();
             let held: HeldOp = Arc::default();
             let spawned: Arc<Mutex<Vec<Value>>> = Arc::default();
-            let (hold, seen, folder) = (held.clone(), spawned.clone(), cwd.to_string());
+            let pid: Arc<AtomicUsize> = Arc::default();
+            let lost: Arc<Mutex<Option<std::sync::mpsc::Receiver<()>>>> = Arc::default();
+            let (hold, seen, folder, process, losing) = (held.clone(), spawned.clone(), cwd.to_string(), pid.clone(), lost.clone());
             let server = std::thread::spawn(move || {
                 let hung_up: Arc<Mutex<BTreeSet<String>>> = Arc::default();
                 for stream in listener.incoming() {
@@ -19051,6 +19287,13 @@ mod tests {
                         "hello" => json!({"protocol": runner::PROTOCOL}),
                         "spawn" => {
                             seen.lock().unwrap().push(req.clone());
+                            if let Some(go) = losing.lock().unwrap().take() {
+                                std::thread::spawn(move || {
+                                    let _ = go.recv();
+                                    let _ = writeln!(stream, "{}", json!({"error": "The spawn failed"}));
+                                });
+                                continue;
+                            }
                             json!({})
                         }
                         "signal" => {
@@ -19062,7 +19305,10 @@ mod tests {
                             let gone = hung_up.lock().unwrap().clone();
                             let mut sessions = vec![json!({"id": "lead", "cwd": folder, "meta": {"profile": "claude"}})];
                             sessions.extend(seen.lock().unwrap().iter().map(|r| {
-                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"]});
+                                let mut s = json!({"id": r["id"], "cwd": r["cwd"], "meta": r["meta"], "started": r["started"], "lastOutput": r["lastOutput"]});
+                                if let pid @ 1.. = process.load(Ordering::SeqCst) {
+                                    s["pid"] = json!(pid);
+                                }
                                 if gone.contains(r["id"].as_str().unwrap()) {
                                     s["exit"] = json!(0);
                                 }
@@ -19075,7 +19321,7 @@ mod tests {
                     writeln!(stream, "{out}").unwrap();
                 }
             });
-            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned }
+            HeldRunner { dir: dir.to_path_buf(), server: Some(server), held, spawned, pid, lost }
         }
         /// The next `op` request is held: told with it, answered once the sender is used or dropped
         fn hold(&self, op: &'static str) -> (std::sync::mpsc::Receiver<Value>, std::sync::mpsc::Sender<()>) {
@@ -19431,9 +19677,12 @@ mod tests {
 
     /// MCR-427 review r6: refs bind to a session the service registered
     /// only. A restart's replacement runs before its launch registers it
-    /// (the `spawned` pause): a task with refs for it is refused then, and
-    /// nothing is queued, tracked or bound; once it is registered, the same
-    /// task is taken and its refs replace those the handover gave it
+    /// (the `spawned` pause): a task with refs for it waits then (MCR-465),
+    /// and nothing is queued, tracked or bound; once it is registered, the
+    /// task is taken and its refs stand against those of the handover. The
+    /// launch goes on only after the assign waited for one whole look and
+    /// found no record (the `waited` pause); one that answers before that, or
+    /// looks again without waiting, fails the test
     #[cfg(unix)]
     #[test]
     fn refs_for_a_replacement_are_taken_once_it_is_registered_and_not_before() {
@@ -19449,27 +19698,36 @@ mod tests {
         });
         let created = h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker", "refs": ["demo/w-1"]})).unwrap();
         let worker = created["id"].as_str().unwrap().to_string();
+        h.record_wait = Some(crate::memory::tests::HEARD);
+        let h = h;
         let assign = |id: &str| h.tool("task_assign", &json!({"session": id, "text": "Next", "refs": ["demo/w-2"]}));
         let (heard, go) = hold_at(&h, "spawned");
-        let restarted = std::thread::scope(|scope| {
+        // When the assign found no record and when it had waited for one look, or its answer
+        let (came, heard_of) = std::sync::mpsc::channel();
+        for at in ["unrecorded", "waited"] {
+            let came = came.clone();
+            lock(&h.pauses).insert(at, Box::new(move || came.send(Ok(Instant::now())).unwrap()));
+        }
+        let next = || heard_of.recv_timeout(crate::memory::tests::HEARD).unwrap();
+        let (restarted, task) = std::thread::scope(|scope| {
             let go = go;
             let restart = scope.spawn(|| h.tool("session_restart", &json!({"session": worker, "force": true})).unwrap());
             heard.recv_timeout(crate::memory::tests::HEARD).unwrap();
             // The runner hosts the replacement; the service has not registered it
             let new = runner.last_spawned();
-            let refused = assign(&new).unwrap_err();
-            assert_eq!(refused, NOT_REGISTERED);
+            let to = new.clone();
+            scope.spawn(move || came.send(Err(assign(&to))).unwrap());
+            let [began, waited] = [(); 2].map(|_| next().expect("the assign answered before the session was registered"));
+            assert!(waited - began >= RECORD_LOOK, "it looked again without waiting");
             let store = lock(&h.store);
             assert!(!store.sessions.contains_key(&new) && !store.tasks.values().any(|t| t.session == new));
             drop(store);
             go.send(()).unwrap();
-            restart.join().unwrap()
+            (restart.join().unwrap(), next().unwrap_err().unwrap())
         });
         let new = restarted["id"].as_str().unwrap().to_string();
         assert_ne!(new, worker);
-        assert_eq!(lock(&h.store).sessions[&new].refs, ["demo/w-1"], "the handover's");
-        let task = assign(&new).unwrap();
-        assert_eq!(task["refs"], json!(["demo/w-2"]));
+        assert_eq!((&task["session"], &task["refs"]), (&json!(new), &json!(["demo/w-2"])));
         let t = lock(&h.store).sessions[&new].clone();
         assert_eq!((t.refs, t.refs_under), (vec!["demo/w-2".to_string()], Some(w.signed())));
         drop(h);
@@ -19477,59 +19735,702 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// MCR-427 review r6: a session the runner hosts and the service has
-    /// not registered (a launch whose answer was lost). A root task with
-    /// refs is refused before anything is queued, tracked or bound, and its
-    /// refusal promises nothing. A task without refs goes main's way: the
-    /// row `assign` makes to track the session is main's, with no profile
-    /// and no refs (what it then does with the task is main's, MCR-445). A
-    /// task with refs for that row is refused too: by the predicate in the
-    /// update, when the row appears while the task's lookup is out
+    /// The service over a `HeldRunner`, with what it types kept, and every
+    /// wait for a record long: a test's launch ends it, not the clock
+    #[cfg(unix)]
+    fn unrecorded_rig() -> (PathBuf, String, HeldRunner, Harness) {
+        let dir = socket_test_dir("mcr-465-");
+        std::fs::create_dir_all(&dir).unwrap();
+        let cwd = dunce::canonicalize(&dir).unwrap().display().to_string();
+        let runner = HeldRunner::start(&dir, &cwd);
+        let mut h = Harness::open(&dir);
+        h.record_wait = Some(crate::memory::tests::HEARD);
+        *lock(&h.typed) = Some(Vec::new());
+        (dir, cwd, runner, h)
+    }
+
+    /// What was typed into a session, without its Enters and paste marks
+    #[cfg(unix)]
+    fn typed_lines(h: &Harness, session: &str) -> Vec<String> {
+        lock(&h.typed).as_ref().unwrap().iter().filter(|(id, data)| id == session && data != "\r").map(|(_, data)| data.trim_start_matches("\u{1b}[200~").trim_end_matches("\u{1b}[201~").to_string()).collect()
+    }
+
+    /// MCR-465: two tasks given while the launch has spawned the session and
+    /// not yet recorded it. Nothing is queued, tracked or typed then; both
+    /// are queued behind the record, and typed as for any recorded session:
+    /// for Claude Code and Qwen Code after the start is reported or, with a
+    /// first task, after that one's own turn end, which ends it alone; for
+    /// Codex once its screen shows a new conversation of its own
     #[cfg(unix)]
     #[test]
-    fn refs_for_a_session_the_service_did_not_register_are_refused() {
-        let dir = socket_test_dir("mcr-427-");
-        std::fs::create_dir_all(&dir).unwrap();
-        let runner = HeldRunner::start(&dir, "/tmp");
-        let w = WorkRig::new();
-        let mut h = Harness::open(&dir);
-        h.memory = w.rig.memory.clone();
-        let with_refs = || h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]}));
-        // No row: refused, and nothing is left
-        assert_eq!(with_refs().unwrap_err(), NOT_REGISTERED);
-        assert!(!lock(&h.store).sessions.contains_key("lead") && lock(&h.store).tasks.is_empty());
-        assert!(WorkRig::read(&h, &w.signed())["bound"]["w-2"].is_null());
-        // The row appears while the task with refs is looked up in `assign`
-        // (the third list: `refuse_if_waiting` and `assign_checked` ask the
-        // first two), as main's path makes it
-        let (came, go) = runner.hold_after("list", 2);
-        let refused = std::thread::scope(|scope| {
-            let go = go;
-            let assign = scope.spawn(with_refs);
-            came.recv_timeout(crate::memory::tests::HEARD).unwrap();
-            h.update(|s| s.sessions.insert("lead".into(), Tracked { state: "unknown".into(), since: 1, ..Tracked::default() }));
-            go.send(()).unwrap();
-            assign.join().unwrap()
+    fn a_task_given_before_the_record_lands_behind_the_launch() {
+        for (profile, first) in [("claude", None), ("claude", Some("First")), ("qwen", None), ("codex", None)] {
+            let what = format!("{profile}, first task {first:?}");
+            let (dir, cwd, runner, h) = unrecorded_rig();
+            let mut args = json!({"profile": profile, "cwd": cwd});
+            if let Some(first) = first {
+                args["task"] = json!(first);
+            }
+            let screen = |folder: &str, top: &str| format!("{top}\n     {folder}\n\n\u{203a} Ask Codex to do anything\n  GPT-6.2-Sol high \u{b7} {folder}\n  ? for shortcuts\n");
+            let folder = shown_folder(&cwd);
+            let (spawned, go) = hold_at(&h, "spawned");
+            let (id, given) = std::thread::scope(|scope| {
+                let (go, h, args) = (go, &h, &args);
+                let launch = scope.spawn(move || h.tool("session_create", args).unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                let id = runner.last_spawned();
+                // Another conversation is on Codex's screen, at its input box
+                lock(&h.shown).insert(id.clone(), screen(&folder, "\u{203a} resume\n\u{2022} Ran git status"));
+                let given: Vec<_> = ["One", "Two"].into_iter().map(|text| {
+                    let (waiting, _) = hold_at(h, "unrecorded");
+                    let to = id.clone();
+                    let call = scope.spawn(move || h.tool("task_assign", &json!({"session": to, "text": text})));
+                    waiting.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    call
+                }).collect();
+                {
+                    let store = lock(&h.store);
+                    assert!(!store.sessions.contains_key(&id) && store.tasks.is_empty(), "{what}");
+                }
+                go.send(()).unwrap();
+                assert_eq!(launch.join().unwrap()["id"], json!(id));
+                (id.clone(), given.into_iter().map(|g| g.join().unwrap().unwrap()).collect::<Vec<_>>())
+            });
+            assert!(given.iter().all(|t| t["state"] == "queued"), "{what}: {given:?}");
+            assert_eq!(typed_lines(&h, &id), Vec::<String>::new(), "{what}: typed before the session was ready");
+            let row = lock(&h.store).sessions[&id].clone();
+            assert_eq!(row.profile, profile);
+            let states = || {
+                let store = lock(&h.store);
+                let mut tasks: Vec<&Task> = store.tasks.values().filter(|t| t.session == id).collect();
+                tasks.sort_by_key(|t| (t.started == 0, t.started, t.created));
+                tasks.iter().map(|t| (t.text.clone(), t.state.clone())).collect::<Vec<_>>()
+            };
+            let hook = |event: &str, more: Value| {
+                let mut payload = json!({"hook_event_name": event, "session_id": row.agent_session});
+                payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+                h.hook(&id, event, &payload);
+                h.pump(&id);
+            };
+            match (profile, first) {
+                ("codex", _) => {
+                    h.pump(&id);
+                    assert_eq!(typed_lines(&h, &id), Vec::<String>::new(), "{what}: typed into another conversation");
+                    lock(&h.shown).insert(id.clone(), screen(&folder, "  >_ OpenAI Codex (v0.172.0)"));
+                    h.pump(&id);
+                }
+                (_, None) => hook("SessionStart", json!({"source": "startup"})),
+                (_, Some(first)) => {
+                    assert_eq!(states()[0], (first.to_string(), "working".to_string()));
+                    hook("SessionStart", json!({"source": "startup"}));
+                    assert_eq!(typed_lines(&h, &id), Vec::<String>::new(), "{what}: typed into the first task's turn");
+                    hook("Stop", json!({"last_assistant_message": "first done"}));
+                    assert_eq!(states()[0], (first.to_string(), "completed".to_string()));
+                }
+            }
+            // One of them is typed, the other waits for its turn end
+            let one = typed_lines(&h, &id);
+            assert!(one == ["One"] || one == ["Two"], "{what}: {one:?}");
+            let left: Vec<String> = states().into_iter().skip(usize::from(first.is_some())).map(|(_, state)| state).collect();
+            assert_eq!(left, ["working", "queued"], "{what}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// One hook of the session that runs in this process, over a connection
+    /// of its own, answered before this returns
+    #[cfg(unix)]
+    fn send(h: &Harness, event: &str, payload: &Value) {
+        let (mut agent, service) = Stream::pair().unwrap();
+        std::thread::scope(|scope| {
+            let served = scope.spawn(|| h.handle(service, now_ms()));
+            writeln!(agent, "{}", json!({"op": "hook", "session": "any", "event": event, "payload": payload})).unwrap();
+            let mut answer = String::new();
+            BufReader::new(agent.try_clone().unwrap()).read_line(&mut answer).unwrap();
+            drop(agent);
+            served.join().unwrap().unwrap();
+            assert_eq!(answer, "{}\n");
         });
-        assert_eq!(refused.unwrap_err(), NOT_REGISTERED);
-        // Nothing bound or queued (main's lookups note the runner's folder on the row)
-        let t = lock(&h.store).sessions["lead"].clone();
-        assert!(t.refs.is_empty() && t.refs_under.is_none() && t.profile.is_empty() && t.state == "unknown", "{t:?}");
-        assert!(lock(&h.store).tasks.is_empty());
-        let row = |h: &Harness| { let t = lock(&h.store).sessions["lead"].clone(); (t.profile, t.refs, t.refs_under, t.supervisor, t.state) };
-        h.update(|s| s.sessions.remove("lead"));
-        // Without refs: main's way, the tracking row with no profile and no refs
-        let task = h.tool("task_assign", &json!({"session": "lead", "text": "do it"})).unwrap();
-        assert_eq!(task["refs"], Value::Null);
-        let t = lock(&h.store).sessions["lead"].clone();
-        assert!(t.profile.is_empty() && t.refs.is_empty() && t.refs_under.is_none() && t.supervisor.is_none(), "{t:?}");
-        assert_eq!(lock(&h.store).tasks.len(), 1);
-        // Refs for that row are refused (today by main's check of the
-        // agent, as its row has no profile), and nothing is bound to it
-        let before = row(&h);
-        assert!(with_refs().is_err());
-        assert_eq!(row(&h), before);
-        assert_eq!(lock(&h.store).tasks.len(), 1);
+    }
+
+    /// A hook of the session spawned last, in the conversation its launch gave it
+    #[cfg(unix)]
+    fn report(h: &Harness, runner: &HeldRunner, event: &str, more: Value) {
+        let line = runner.spawned.lock().unwrap().last().unwrap()["argv"].to_string();
+        let conversation = line.split(|c: char| !c.is_ascii_hexdigit() && c != '-').find(|word| word.len() == 36).unwrap().to_string();
+        let mut payload = json!({"hook_event_name": event, "session_id": conversation});
+        payload.as_object_mut().unwrap().extend(more.as_object().unwrap().clone());
+        send(h, event, &payload);
+    }
+
+    /// MCR-465 review: a start and then a permission prompt, both reported
+    /// before the record. The prompt stands, whatever the older start says, so
+    /// no task is given and nothing is typed (D6)
+    #[cfg(unix)]
+    #[test]
+    fn a_prompt_reported_before_the_record_stands_over_the_start_before_it() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        std::thread::scope(|scope| {
+            let go = go;
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            report(&h, &runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            assert!(lock(&h.store).sessions.is_empty());
+            go.send(()).unwrap();
+            launch.join().unwrap();
+        });
+        let id = runner.last_spawned();
+        let t = lock(&h.store).sessions[&id].clone();
+        assert_eq!((t.state.as_str(), t.attention.map(|a| a.kind)), ("waiting", Some("permission".into())));
+        let refused = h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap_err();
+        assert!(refused.contains("waiting for the operator"), "{refused}");
+        h.pump(&id);
+        assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: the agent reports its only start, and the record comes
+    /// later than `RECORD_WAIT` after it. A task given then is typed, for each
+    /// launch an agent or the operator can ask for
+    #[cfg(unix)]
+    #[test]
+    fn a_start_reported_long_before_the_record_lets_a_later_task_be_typed() {
+        for way in ["session_create", "executor_create", "session_restart"] {
+            let (dir, cwd, runner, mut h) = unrecorded_rig();
+            h.record_wait = None;
+            let h = h;
+            h.update(|s| s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "working".into(), cwd: cwd.clone(), ..Tracked::default() }));
+            let old = (way == "session_restart").then(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap()["id"].clone());
+            runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+            let (spawned, go) = hold_at(&h, "spawned");
+            std::thread::scope(|scope| {
+                let go = go;
+                let launch = scope.spawn(|| match way {
+                    "session_create" => h.tool(way, &json!({"profile": "claude", "cwd": cwd})),
+                    "executor_create" => h.agent_tool("lead", way, &json!({"profile": "claude", "name": "worker"})),
+                    _ => h.tool(way, &json!({"session": old, "force": true})),
+                }.unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+                std::thread::sleep(RECORD_WAIT + RECORD_LOOK);
+                go.send(()).unwrap();
+                launch.join().unwrap();
+            });
+            let id = runner.last_spawned();
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            // An executor is told first whose it is; its turn end lets the task in
+            if way == "executor_create" {
+                report(&h, &runner, "Stop", json!({"last_assistant_message": "read"}));
+            }
+            assert_eq!(typed_lines(&h, &id).last().map(String::as_str), Some("One"), "{way}");
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-465 review: while the early hooks are applied, nothing is claimed
+    /// between a start and the prompt behind it, neither a task nor a message
+    /// notice, and a hook that comes meanwhile is applied after them: its
+    /// turn end lets the task in, once, where the prompt would have stood last
+    #[cfg(unix)]
+    #[test]
+    fn a_hook_that_comes_while_the_early_ones_are_applied_is_applied_after_them() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        let id = std::thread::scope(|scope| {
+            let (go, start, h, runner) = (go, start, &h, &runner);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            report(h, runner, "SessionStart", json!({"source": "startup"}));
+            report(h, runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            assert!(h.worktree_lifecycle.try_lock().is_ok(), "applied under the launches' lock");
+            let id = runner.last_spawned();
+            assert_eq!(h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap()["state"], "queued");
+            let (applying, prompt) = hold_at(h, "applying");
+            start.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            // The start is applied, the prompt is on the screen and not yet on the record
+            assert_eq!(lock(&h.store).sessions[&id].state, "idle");
+            h.pump(&id);
+            h.notice(&id, "A message".into());
+            assert_eq!(typed_lines(h, &id), Vec::<String>::new(), "typed at the permission prompt");
+            report(h, runner, "Stop", json!({"last_assistant_message": "done"}));
+            assert_eq!(lock(&h.store).sessions[&id].state, "idle", "applied before the prompt");
+            assert_eq!(typed_lines(h, &id), Vec::<String>::new());
+            prompt.send(()).unwrap();
+            launch.join().unwrap();
+            id
+        });
+        assert_eq!(typed_lines(&h, &id), ["One"]);
+        let store = lock(&h.store);
+        assert_eq!((store.sessions[&id].state.as_str(), store.sessions[&id].attention.is_none()), ("working", true));
+        assert!(store.early.is_empty());
+        drop(store);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: while hooks of a session are still kept, its record says less
+    /// than its agent reported. Nothing that goes by the record's state or
+    /// mark types into it or signals it: before the record, and between an
+    /// applied start and the prompt behind it, where it stands idle (D6)
+    #[cfg(unix)]
+    #[test]
+    fn nothing_is_typed_or_signalled_while_early_hooks_are_kept() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        h.update(|s| s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() }));
+        let input = |id: &str| {
+            [json!({"session": id, "input": "1", "submit": true}), json!({"session": id, "input": "1"})]
+                .map(|args| h.tool("terminal_write", &args))
+                .into_iter()
+                .chain([h.tool("session_interrupt", &json!({"session": id}))])
+                .map(|said| said.unwrap_err())
+                .collect::<Vec<_>>()
+        };
+        let starting = |said: &[String]| assert!(said.iter().all(|why| why.contains("still starting") && why.contains("ry again")), "{said:?}");
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        let id = std::thread::scope(|scope| {
+            let (go, start, h, runner) = (go, start, &h, &runner);
+            let launch = scope.spawn(|| h.agent_tool("lead", "executor_create", &json!({"profile": "claude", "name": "worker"})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = runner.last_spawned();
+            report(h, runner, "SessionStart", json!({"source": "startup"}));
+            report(h, runner, "Notification", json!({"notification_type": "permission_prompt", "message": "Claude needs your permission to use Bash"}));
+            starting(&input(&id));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let (applying, prompt) = hold_at(h, "applying");
+            start.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let t = lock(&h.store).sessions[&id].clone();
+            assert_eq!((t.state.as_str(), t.hooked, t.attention.is_none()), ("idle", true, true));
+            starting(&input(&id));
+            // Asked again under the writer's lock, just before the text
+            starting(&[h.submit(&id, "1").unwrap_err(), h.write_raw(&id, "1").unwrap_err()]);
+            starting(&[
+                h.place(&id, "yes", Placed::of(cockpit::Act::Place, now_ms())).unwrap_err(),
+                h.agent_tool("lead", "executor_end", &json!({"session": id})).unwrap_err(),
+                h.tool("session_restart", &json!({"session": id})).unwrap_err(),
+            ]);
+            prompt.send(()).unwrap();
+            launch.join().unwrap();
+            id
+        });
+        assert!(input(&id).iter().all(|why| why.contains("Only the human answers permission prompts")));
+        assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
+        report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        h.tool("terminal_write", &json!({"session": id, "input": "1"})).unwrap();
+        h.tool("session_interrupt", &json!({"session": id})).unwrap();
+        assert_eq!(typed_lines(&h, &id).last().map(String::as_str), Some("1"), "behind the notice of its supervisor");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: a prompt seen in the terminal after a start was kept, and
+    /// before that start is applied, is newer than the start: its mark stands
+    /// and the waiting task is not typed into it (D6). What only guesses that
+    /// the session has not started says nothing of one whose start is kept
+    #[cfg(unix)]
+    #[test]
+    fn a_kept_start_does_not_clear_a_prompt_seen_after_it() {
+        for (profile, asks) in [("claude", true), ("codex", true), ("claude", false)] {
+            let (dir, cwd, runner, h) = unrecorded_rig();
+            runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+            let (spawned, go) = hold_at(&h, "spawned");
+            let (applying, start) = hold_at(&h, "applying");
+            let id = std::thread::scope(|scope| {
+                let (go, start, h) = (go, start, &h);
+                let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": profile, "cwd": cwd})).unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                let id = runner.last_spawned();
+                h.hook(&id, "SessionStart", &json!({"source": "startup"}));
+                go.send(()).unwrap();
+                applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+                // The prompt comes after the start, by the clock both are told by
+                std::thread::sleep(Duration::from_millis(5));
+                if !asks {
+                    // Quiet for long, and nothing asked on its screen
+                    let mut spawned = runner.spawned.lock().unwrap();
+                    let listed = spawned.last_mut().unwrap();
+                    (listed["started"], listed["lastOutput"]) = (json!(1), json!(1));
+                    drop(spawned);
+                    lock(&h.shown).insert(id.clone(), String::new());
+                    h.stalled();
+                } else if profile == "claude" {
+                    lock(&h.shown).insert(id.clone(), "Do you want to proceed?\n\u{276f} 1. Yes\n  2. No".into());
+                    h.look(&id, "", Some(now_ms()));
+                } else {
+                    h.runner_event(&json!({"event": "notify", "id": id, "title": "", "body": "Approval requested: cargo test"}));
+                }
+                assert_eq!(lock(&h.store).sessions[&id].attention.is_some(), asks, "{profile}");
+                start.send(()).unwrap();
+                launch.join().unwrap();
+                id
+            });
+            let t = lock(&h.store).sessions[&id].clone();
+            assert_eq!(typed_lines(&h, &id), if asks { vec![] } else { vec!["One"] }, "{profile}, asks: {asks}");
+            if asks {
+                assert_eq!((t.state.as_str(), t.hooked, t.attention.map(|a| a.kind)), ("waiting", true, Some("permission".into())), "{profile}");
+                assert!(h.tool("terminal_write", &json!({"session": id, "input": "1"})).unwrap_err().contains("Only the human"), "{profile}");
+            }
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-465 review: as many early hooks as are kept are all applied. One
+    /// more, and none is, not the start alone: the task stays queued, and the
+    /// session's next hook after the record counts as ever
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_over_the_limit_are_dropped_as_a_whole() {
+        for over in [false, true] {
+            let (dir, cwd, runner, h) = unrecorded_rig();
+            runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+            let (spawned, go) = hold_at(&h, "spawned");
+            std::thread::scope(|scope| {
+                let go = go;
+                let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+                spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                let (registered, on) = hold_at(&h, "registered");
+                report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+                for _ in 0..EARLY_HOOKS - 2 + usize::from(over) {
+                    report(&h, &runner, "PostToolUse", json!({"tool_name": "Read"}));
+                }
+                report(&h, &runner, "Stop", json!({"last_assistant_message": "ready"}));
+                go.send(()).unwrap();
+                registered.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                if !over {
+                    // With the record there, one more is no longer too many
+                    report(&h, &runner, "Stop", json!({"last_assistant_message": "ready"}));
+                }
+                on.send(()).unwrap();
+                launch.join().unwrap();
+            });
+            let id = runner.last_spawned();
+            let t = lock(&h.store).sessions[&id].clone();
+            assert_eq!((t.state.as_str(), t.hooked), if over { ("starting", false) } else { ("idle", true) });
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            let typed = if over { Vec::new() } else { vec!["One".to_string()] };
+            assert_eq!(typed_lines(&h, &id), typed);
+            report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+            assert_eq!(typed_lines(&h, &id), ["One"]);
+            assert!(lock(&h.store).early.is_empty());
+            drop(h);
+            drop(runner);
+            let _ = std::fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// MCR-465 review: a launch that fails with its session already running
+    /// writes no record. What the session reported is dropped, also what it
+    /// reports after that, and nothing of it is left in memory or in a row
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_of_a_launch_that_fails_are_dropped() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (fail, failing) = std::sync::mpsc::channel();
+        *runner.lost.lock().unwrap() = Some(failing);
+        std::thread::scope(|scope| {
+            let fail = fail;
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})));
+            let until = Instant::now() + crate::memory::tests::HEARD;
+            while runner.spawned.lock().unwrap().is_empty() && Instant::now() < until {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            assert_eq!(lock(&h.store).early[&runner.last_spawned()].hooks.len(), 1);
+            fail.send(()).unwrap();
+            assert!(launch.join().unwrap().unwrap_err().contains("The spawn failed"));
+        });
+        assert!(lock(&h.store).early.is_empty());
+        report(&h, &runner, "Stop", json!({"last_assistant_message": "done"}));
+        let store = lock(&h.store);
+        assert!(store.early.is_empty() && store.sessions.is_empty());
+        drop(store);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: the session ends after its record is written and before
+    /// its early start is applied. It stays ended, the task queued for it has
+    /// failed with it, and nothing is typed
+    #[cfg(unix)]
+    #[test]
+    fn early_hooks_of_a_session_that_ended_change_nothing() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        runner.pid.store(std::process::id() as usize, Ordering::SeqCst);
+        let (spawned, go) = hold_at(&h, "spawned");
+        let (applying, start) = hold_at(&h, "applying");
+        std::thread::scope(|scope| {
+            let (go, start) = (go, start);
+            let launch = scope.spawn(|| h.tool("session_create", &json!({"profile": "claude", "cwd": cwd})).unwrap());
+            spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            report(&h, &runner, "SessionStart", json!({"source": "startup"}));
+            go.send(()).unwrap();
+            applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            let id = runner.last_spawned();
+            h.tool("task_assign", &json!({"session": id, "text": "One"})).unwrap();
+            h.runner_event(&json!({"event": "exited", "id": id, "exit": 0}));
+            start.send(()).unwrap();
+            launch.join().unwrap();
+        });
+        let id = runner.last_spawned();
+        assert_eq!(typed_lines(&h, &id), Vec::<String>::new());
+        let store = lock(&h.store);
+        assert_eq!(store.sessions[&id].state, ENDED);
+        assert_eq!(store.tasks.values().map(|t| t.state.as_str()).collect::<Vec<_>>(), ["failed"]);
+        assert!(store.early.is_empty());
+        drop(store);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: a session the runner hosts and the service never recorded (a
+    /// launch whose answer was lost): a task is refused, with refs and
+    /// without in the same words, and leaves no row, no task, no refs and
+    /// nothing typed. A shell without a record is refused as a shell. What
+    /// the refusal says of a restart holds: the runner's row alone carries
+    /// enough to start the agent again, in a new conversation, and a session
+    /// of a build that did not note its endpoint is not restarted at all
+    #[cfg(unix)]
+    #[test]
+    fn a_task_for_a_session_that_was_never_recorded_is_refused_and_leaves_nothing() {
+        let (dir, cwd, runner, mut h) = unrecorded_rig();
+        let w = WorkRig::new();
+        h.memory = w.rig.memory.clone();
+        let h = h;
+        let lost = |profile: &str| {
+            let id = h.tool("session_create", &json!({"profile": profile, "cwd": cwd})).unwrap()["id"].as_str().unwrap().to_string();
+            let row = h.update(|s| s.sessions.remove(&id)).unwrap();
+            (id, row)
+        };
+        let (agent, was) = lost("claude");
+        let (shell, _) = lost("shell");
+        for id in ["lead", &agent] {
+            let plain = h.tool("task_assign", &json!({"session": id, "text": "do it"}));
+            let with_refs = h.tool("task_assign", &json!({"session": id, "text": "do it", "refs": ["demo/w-2"]}));
+            assert_eq!((plain.unwrap_err().as_str(), with_refs.unwrap_err().as_str()), (NO_RECORD, NO_RECORD));
+        }
+        let refused = h.tool("task_assign", &json!({"session": shell, "text": "do it"})).unwrap_err();
+        assert!(refused.contains("In a shell"), "{refused}");
+        {
+            let store = lock(&h.store);
+            assert!(store.sessions.is_empty() && store.tasks.is_empty(), "{:?}", store.sessions.keys());
+        }
+        assert!(WorkRig::read(&h, &w.signed())["bound"]["w-2"].is_null());
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        // The restart
+        let why = h.tool("session_restart", &json!({"session": "lead", "force": true})).unwrap_err();
+        assert!(why.contains("no record of where") && why.contains("start a new one"), "{why}");
+        let again = h.tool("session_restart", &json!({"session": agent})).unwrap();
+        assert_eq!(again["resumed"], json!(false));
+        let new = again["id"].as_str().unwrap();
+        let row = lock(&h.store).sessions[new].clone();
+        assert!(row.agent_session.is_some() && row.agent_session != was.agent_session);
+        assert_eq!(h.tool("task_assign", &json!({"session": new, "text": "do it"})).unwrap()["state"], "queued");
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: the launches' lock stays busy. Past the bound the task is
+    /// refused as one to give again, not as one without a record, and leaves
+    /// nothing. While it waits, others use the store; and once the lock is
+    /// let go without a record, the refusal says that there is none
+    #[cfg(unix)]
+    #[test]
+    fn a_task_waits_for_a_busy_launch_only_to_the_bound_and_holds_up_nobody() {
+        let (dir, _, runner, mut h) = unrecorded_rig();
+        let nothing = |h: &Harness| {
+            let store = lock(&h.store);
+            assert!(store.sessions.is_empty() && store.tasks.is_empty());
+            drop(store);
+            assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+        };
+        h.record_wait = Some(Duration::ZERO);
+        {
+            let _launching = lock(&h.worktree_lifecycle);
+            for args in [json!({"session": "lead", "text": "do it"}), json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]})] {
+                assert_eq!(h.tool("task_assign", &args).unwrap_err(), STILL_LAUNCHING);
+            }
+        }
+        nothing(&h);
+        h.record_wait = Some(crate::memory::tests::HEARD);
+        let h = h;
+        let (waiting, _) = hold_at(&h, "unrecorded");
+        let told = std::thread::scope(|scope| {
+            let launching = lock(&h.worktree_lifecycle);
+            let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "lead", "text": "do it"})));
+            waiting.recv_timeout(crate::memory::tests::HEARD).unwrap();
+            h.update(|s| s.restarting.remove("nobody"));
+            h.sessions().unwrap();
+            drop(launching);
+            given.join().unwrap()
+        });
+        assert_eq!(told.unwrap_err(), NO_RECORD);
+        nothing(&h);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: the record goes while the task's last lookup is out (the
+    /// third list: `refuse_if_waiting` and `assign_checked` ask the first
+    /// two). The update that would queue the task makes no row for it, and a
+    /// row of an earlier build, without a profile, is refused there as well
+    #[cfg(unix)]
+    #[test]
+    fn a_record_that_goes_before_the_task_is_queued_is_not_made_anew() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        for (after, why) in [(None, "The session has ended"), (Some(Tracked { state: "idle".into(), ..Tracked::default() }), NO_RECORD)] {
+            for refs in [json!([]), json!(["demo/w-2"])] {
+                h.update(|s| s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "idle".into(), cwd: cwd.clone(), ..Tracked::default() }));
+                let (came, go) = runner.hold_after("list", 2);
+                let refused = std::thread::scope(|scope| {
+                    let go = go;
+                    let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": refs})));
+                    came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    h.update(|s| {
+                        s.sessions.remove("lead");
+                        if let Some(row) = &after {
+                            s.sessions.insert("lead".into(), row.clone());
+                        }
+                    });
+                    go.send(()).unwrap();
+                    given.join().unwrap()
+                });
+                assert_eq!(refused.unwrap_err(), why);
+                let store = lock(&h.store);
+                assert_eq!(store.sessions.contains_key("lead"), after.is_some());
+                assert!(store.tasks.is_empty() && store.sessions.values().all(|t| t.refs.is_empty()));
+                drop(store);
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty());
+            }
+        }
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465: the state file of an earlier build holds rows without a
+    /// profile, with tasks queued. The service leaves those queued, also over
+    /// a start, and types nothing there: not by the timer, after a turn end
+    /// or for a message. A task already typed ends with its turn, no new one
+    /// is taken, and the session's end ends the queued one
+    #[cfg(unix)]
+    #[test]
+    fn a_row_without_a_profile_from_an_earlier_build_is_never_typed_into() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        let task = |id: &str, session: &str, state: &str| Task { id: id.into(), session: session.into(), text: "do it".into(), state: state.into(), created: 1, started: 0, finished: 0, result: None, by: String::new(), told: false, refs: Vec::new() };
+        h.update(|s| {
+            for (id, state) in [("lead", "working"), ("quiet", "unknown")] {
+                s.sessions.insert(id.into(), Tracked { state: state.into(), cwd: cwd.clone(), ..Tracked::default() });
+            }
+            for t in [task("t1", "lead", "working"), task("t2", "lead", "queued"), task("t3", "quiet", "queued")] {
+                s.tasks.insert(t.id.clone(), t);
+            }
+        });
+        drop(h);
+        let mut h = Harness::open(&dir);
+        h.record_wait = Some(crate::memory::tests::HEARD);
+        *lock(&h.typed) = Some(Vec::new());
+        let of = |id: &str| { let t = lock(&h.store).tasks[id].clone(); (t.state, t.result) };
+        let queued = ("queued".to_string(), None);
+        // Its turn ends, it is idle, and a message waits for it
+        h.hook("lead", "Stop", &json!({"hook_event_name": "Stop", "last_assistant_message": "done"}));
+        assert_eq!(of("t1"), ("completed".to_string(), Some("done".to_string())));
+        assert_eq!(lock(&h.store).sessions["lead"].state, "idle");
+        h.update(|s| s.post(Message { to: "lead".into(), text: "hello".into(), ..Message::default() }));
+        for id in ["lead", "quiet"] {
+            h.pump(id);
+            h.nudge(id);
+        }
+        for args in [json!({"session": "lead", "text": "do it"}), json!({"session": "lead", "text": "do it", "refs": ["demo/w-2"]})] {
+            assert_eq!(h.tool("task_assign", &args).unwrap_err(), NO_RECORD);
+        }
+        let why = h.tool("session_restart", &json!({"session": "lead", "force": true})).unwrap_err();
+        assert!(why.contains("Only an agent session"), "{why}");
+        assert_eq!((of("t2"), of("t3")), (queued.clone(), queued));
+        assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "not an Enter either");
+        h.runner_event(&json!({"id": "lead", "event": "exited"}));
+        assert_eq!(of("t2"), ("failed".to_string(), Some("The session ended".to_string())));
+        assert_eq!(lock(&h.store).tasks.len(), 3);
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// MCR-465 review: what came between the last look at the session and the
+    /// write that queues. An exit swept the open tasks already, so a task
+    /// queued after it would stay open for good; at a permission prompt none
+    /// is taken (D6). Both are refused as the checks before are. A session
+    /// being restarted keeps its queue for the new process
+    #[cfg(unix)]
+    #[test]
+    fn a_session_that_ended_or_asks_before_the_task_is_queued_gets_none() {
+        let (dir, cwd, runner, h) = unrecorded_rig();
+        let prompt = || Attention { kind: "permission".into(), text: "Bash: ls".into(), since: 1, ..Attention::default() };
+        let asks = "Refused: the session is waiting for the operator (Bash: ls). Only the human answers permission prompts.";
+        for (what, refused) in [("ended", Some("The session has ended")), ("asks", Some(asks)), ("restarts", None)] {
+            for refs in [json!([]), json!(["demo/w-2"])] {
+                h.update(|s| {
+                    s.tasks.clear();
+                    s.sessions.insert("lead".into(), Tracked { profile: "claude".into(), state: "working".into(), cwd: cwd.clone(), ..Tracked::default() })
+                });
+                let (came, go) = runner.hold_after("list", 2);
+                let given = std::thread::scope(|scope| {
+                    let go = go;
+                    let given = scope.spawn(|| h.tool("task_assign", &json!({"session": "lead", "text": "do it", "refs": refs})));
+                    came.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    match what {
+                        "asks" => h.update(|s| s.sessions.get_mut("lead").unwrap().attention = Some(prompt())),
+                        _ => {
+                            if what == "restarts" {
+                                h.update(|s| s.restarting.insert("lead".into()));
+                            }
+                            h.runner_event(&json!({"id": "lead", "event": "exited"}));
+                        }
+                    }
+                    go.send(()).unwrap();
+                    given.join().unwrap()
+                });
+                let store = lock(&h.store);
+                match refused {
+                    Some(why) => {
+                        assert_eq!(given.unwrap_err(), why, "{what}");
+                        assert!(store.tasks.is_empty() && store.sessions["lead"].refs.is_empty(), "{what}: {:?}", store.tasks);
+                    }
+                    None => {
+                        assert_eq!(given.unwrap()["state"], "queued", "{what}");
+                        assert_eq!(store.tasks.len(), 1, "{what}");
+                    }
+                }
+                drop(store);
+                assert!(lock(&h.typed).as_ref().unwrap().is_empty(), "{what}");
+            }
+        }
         drop(h);
         drop(runner);
         let _ = std::fs::remove_dir_all(&dir);
@@ -24588,7 +25489,7 @@ mod tests {
             });
             let draft = |on: bool| harness.control(&json!({"op": "operator_draft", "id": "s", "draft": on})).unwrap()["draft"].as_bool().unwrap();
             let stored = || lock(&harness.store).sessions["s"].draft;
-            let refused = || write_refusal(lock(&harness.store).sessions.get("s")).is_some();
+            let refused = || write_refusal(&lock(&harness.store), "s").is_some();
             let asks = || harness.hook("s", "Notification", &json!({"session_id": conversation, "agent_id": "sub-1", "notification_type": "permission_prompt", "message": "a child asks"}));
             let goes_on = || harness.hook("s", "PostToolUse", &json!({"session_id": conversation, "agent_id": "sub-1", "tool_name": "read_file"}));
             let child_mark = || lock(&harness.store).sessions["s"].attention.as_ref().is_some_and(|a| a.child);
@@ -24859,7 +25760,7 @@ mod tests {
         assert_eq!((old.launched, old.foreign.as_deref(), old.launch_conversation.as_deref()), (0, None, None));
         // An unreadable launch time takes no new conversation; an unreadable mark types nothing
         assert!(!takes_conversation(&store, "ex", "codex-notify", "01a2182c-f44c-7ef3-be26-22469e20be39", &json!({})));
-        assert_eq!(write_refusal(Some(ex)), Some(FOREIGN_LINE));
+        assert_eq!(write_refusal(&store, "ex"), Some(FOREIGN_LINE));
     }
 
     /// Review 17361 (1): a turn end alone never binds a conversation. A
@@ -27609,6 +28510,59 @@ mod tests {
         fn stop(self) {
             drop(self.h);
             stop_test_runner(&self.dir, self.server);
+        }
+    }
+
+    /// MCR-465 with MCR-518: the hooks a Codex session with automatic review
+    /// reported before its record are applied with the review on the record,
+    /// so a kept request marks nothing. Its terminal alone says that the
+    /// operator is asked, and no kept hook, older than that question, takes
+    /// the mark away (D6)
+    #[test]
+    #[cfg(unix)]
+    fn kept_hooks_of_a_reviewed_codex_session_leave_the_question_its_terminal_asks() {
+        use crate::agents::CODEX_HOOK;
+        let kept = |name: &str| (CODEX_HOOK, json!({"hook_event_name": name, "tool_name": "Bash"}));
+        let ended = ("codex-notify", json!({"type": "agent-turn-complete", "conversation-here": true}));
+        for (last, then) in [(kept("UserPromptSubmit"), "working"), (kept("PostToolUse"), "working"), (ended, "idle")] {
+            for asks in [true, false] {
+                let t = UnderRoot::new("mcr-465-auto-");
+                let (spawned, go) = hold_at(&t.h, "spawned");
+                let (applying, start) = hold_at(&t.h, "applying");
+                let id = std::thread::scope(|scope| {
+                    let (go, start, t) = (go, start, &t);
+                    let launch = scope.spawn(|| t.start("codex", json!({})));
+                    spawned.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    let id = lock(&t.spawned).last().unwrap()["id"].as_str().unwrap().to_string();
+                    // Began after the launch, in its folder: its own conversation (MCR-179)
+                    let began = format!("{:012x}", now_ms());
+                    for (event, mut payload) in [kept("PermissionRequest"), last.clone()] {
+                        payload["thread-id"] = json!(format!("{}-{}-7a1b-8e2f-5a6b7c8d9e0f", &began[..8], &began[8..]));
+                        t.h.hook(&id, event, &payload);
+                    }
+                    assert!(!lock(&t.h.store).sessions.contains_key(&id));
+                    go.send(()).unwrap();
+                    applying.recv_timeout(crate::memory::tests::HEARD).unwrap();
+                    assert!(t.row(&id).codex_auto_review && !t.row(&id).own_hooks);
+                    if asks {
+                        // The question comes after the hooks, by the clock both are told by
+                        std::thread::sleep(Duration::from_millis(5));
+                        lock(&t.h.shown).insert(id.clone(), String::new());
+                        t.h.look(&id, "[ ! ] Action Required | repo", None);
+                    }
+                    start.send(()).unwrap();
+                    launch.join().unwrap()
+                });
+                let what = format!("{last:?}, asks: {asks}");
+                let row = t.row(&id);
+                assert!(lock(&t.h.store).early.is_empty());
+                assert_eq!(row.attention.map(|a| a.kind), asks.then(|| "permission".to_string()), "{what}");
+                assert_eq!(row.state, if asks { "waiting" } else { then }, "{what}");
+                // Answered: it goes on from where its hooks left it
+                t.h.look(&id, "Working | repo", None);
+                assert_eq!((t.row(&id).state.as_str(), t.row(&id).attention.is_none()), (then, true), "{what}");
+                t.stop();
+            }
         }
     }
 

@@ -45,14 +45,52 @@ export const failed = (event: LiveEvent) => event.kind === 'error' || !!event.fa
 interface Activity {
   seq: number;
   turn: string;
-  calls: { event: LiveEvent; result?: LiveEvent }[];
+  // `copies` are the sequence numbers of repeated records this entry stands for.
+  calls: { event: LiveEvent; result?: LiveEvent; copies: number[] }[];
+}
+type Call = Activity['calls'][number];
+
+// A transcript can hold one call twice. Only the same ID, turn, tool and
+// complete input prove it; a clipped input can differ after the cut.
+function identity(event: LiveEvent) {
+  const { fact } = event;
+  return JSON.stringify([fact?.callId, fact?.turnId, fact?.namespace ?? '', event.tool, event.text,
+    fact?.explicitError, fact?.exitCode, event.truncated && event.seq]);
+}
+
+// The index gives a Codex exit to the first copy of a reply only, so a copy
+// may lack it. A copy that says anything new is another result, and so is one
+// of another turn or with a turn where the first has none, and one that names
+// another namespace than the first: in doubt both show.
+function repeats(first: LiveEvent, next: LiveEvent) {
+  const a = first.fact, b = next.fact;
+  return a?.turnId === b?.turnId && (!b?.namespace || a?.namespace === b.namespace) &&
+    first.text === next.text && !first.truncated && !next.truncated && (
+    (a?.explicitError === b?.explicitError && a?.exitCode === b?.exitCode) ||
+    (b?.explicitError == null && b?.exitCode == null));
 }
 
 // Keep unpaired results (including failures) when the call is on an earlier page.
 // Claude puts a message id on the call but can leave the result's turn empty.
-export function timeline(events: LiveEvent[]) {
+export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
   const rows: (LiveEvent | Activity)[] = [];
-  const pending = new Map<string, Activity['calls'][number]>();
+  // First which calls there are: records with one identity and no user message
+  // between them are one call. By ID, all its calls in the loaded events.
+  const records = new Map<LiveEvent, Call[]>();
+  const known = new Map<string, Set<Call[]>>();
+  const same = new Map<string, Call[]>();
+  for (const event of events) {
+    if (event.kind === 'user') same.clear();
+    const id = event.fact?.callId;
+    if (event.kind !== 'tool' || !id) continue;
+    const key = identity(event);
+    const call = same.get(key) ?? [];
+    same.set(key, call);
+    records.set(event, call);
+    known.set(id, (known.get(id) ?? new Set()).add(call));
+  }
+  // By ID, the latest call since the last user message.
+  const pending = new Map<string, Call[]>();
   let group: Activity | undefined;
   for (const event of events) {
     if (event.kind !== 'tool' && event.kind !== 'result') {
@@ -63,22 +101,49 @@ export function timeline(events: LiveEvent[]) {
     }
     const turn = event.fact?.turnId || '';
     const id = event.fact?.callId;
-    const call = id && pending.get(id);
-    if (event.kind === 'result' && call && (!turn || !call.event.fact?.turnId || turn === call.event.fact.turnId)) {
-      call.result = event;
-      pending.delete(id);
-      continue;
+    const calls = id && pending.get(id);
+    const owner = calls && calls[0].event.fact?.turnId;
+    if (event.kind === 'result' && calls && (!turn || !owner || turn === owner)) {
+      // With any other call under this ID, a repeated result can be that
+      // one's outcome: it stays visible.
+      const copy = known.get(id)!.size === 1 && calls.find(c => c.result && repeats(c.result, event));
+      // A further result goes to a copy of the call only when it names no
+      // other namespace than that one: the copy is no proof of a second call.
+      const further = event.fact?.namespace && calls.some(c => c.result);
+      const open = calls.find(c => !c.result && (!further || event.fact?.namespace === c.event.fact?.namespace));
+      if (copy) copy.copies.push(event.seq);
+      else if (open) open.result = event;
+      if (copy || open) continue;
     }
     if (!group || (turn && group.turn && turn !== group.turn)) {
       group = { seq: event.seq, turn, calls: [] };
       rows.push(group);
     }
     if (turn) group.turn = turn;
-    const entry = { event };
+    const entry: Call = { event, copies: [] };
     group.calls.push(entry);
-    if (event.kind === 'tool' && id) pending.set(id, entry);
+    const call = records.get(event);
+    if (id && call) {
+      call.push(entry);
+      pending.set(id, call);
+    }
   }
-  return rows;
+  // Two different results prove two calls. A further record without a result
+  // of its own is a copy of the first one.
+  const copies = new Set<Call>();
+  for (const [first, ...rest] of new Set(records.values())) {
+    for (const entry of rest) {
+      if (entry.result) continue;
+      first.copies.push(entry.event.seq);
+      copies.add(entry);
+    }
+  }
+  if (!copies.size) return rows;
+  return rows.flatMap<LiveEvent | Activity>(row => {
+    if (!('calls' in row)) return [row];
+    const calls = row.calls.filter(c => !copies.has(c));
+    return calls.length ? [{ ...row, seq: calls[0].event.seq, calls }] : [];
+  });
 }
 
 // Legacy facts could mistake stdout for a zero exit. A running header

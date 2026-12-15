@@ -9,6 +9,8 @@
 - The Conversation view no longer labels messages You and Assistant: your own messages have a clearer background instead. A screen reader still reads who wrote each one (MCR-507).
 - Agent MCR itself no longer adds the `Write(…)` deny rule that Claude Code never matches and warns of at each start (MCR-494).
 - A new session or executor in a folder or repository on a network share that no longer answers holds up only itself, not other starts. Not covered: a session resumed from History or restarted in such a folder, a share that goes away while the start is under way, and an auto-mode root on such a share (MCR-447).
+- Conversation: a tool call that the transcript records twice no longer shows as both requested and failed (MCR-504).
+- A task given to a session that is still starting now waits until Agent MCR has recorded the session, so it is no longer typed too early or into another Codex conversation. A session whose start was never recorded gets no task: the Supervisor is told to end it and start a new one. A task is also refused when the session ends or asks for permission just before it is queued (MCR-465).
 
 ### Codex approval review under an auto-mode root
 

@@ -76,6 +76,86 @@ it('pairs parallel results across pages, keeps orphan and standalone errors visi
   expect(timeline([call(1, 'a'), call(2, 'b', 'two')])).toHaveLength(2);
 });
 
+it('shows one outcome for a call recorded on both sides of a page edge, also after a reopen', async () => {
+  const call = (seq: number, command = 'ls', id = 'c') =>
+    ({ ...event(seq, 'tool', JSON.stringify({ command })), tool: 'Bash', fact: fact(id, 'one') });
+  const denied = { ...event(4, 'result', 'denied'), fact: { ...fact('c'), explicitError: true } };
+  const all = [call(1), event(2), call(3), denied, call(5, 'ls', 'd')];
+  const once = () => {
+    expect(host.textContent).toContain('1 command failed');
+    expect(host.querySelectorAll('.error')).toHaveLength(1);
+    expect(host.textContent!.match(/requested/g)).toHaveLength(1);
+  };
+  const details = () => [...host.querySelectorAll('section')].map(e => e.textContent);
+  read.mockResolvedValueOnce(page(all.slice(2), { hasOlder: true }))
+    .mockResolvedValueOnce(page(all.slice(0, 2), { reset: false, hasNewer: true }))
+    .mockResolvedValueOnce(page(all));
+  show();
+  await click('Conversation');
+  once();
+  await click('1 command failed');
+  expect(details()).toEqual(['BashlsOutputdenied', 'BashlsNo matching result in this view']);
+  await click('Load earlier');
+  once();
+  // The entry the reader opened is now the earlier record of the same call.
+  expect(details()).toEqual(['BashlsOutputdenied']);
+  await click('1 command failed');
+  expect(details()).toEqual([]);
+  await click('Terminal');
+  places.clear();
+  await click('Conversation');
+  once();
+  await click('1 command failed');
+  await click('1 command requested');
+  expect(details()).toEqual(['BashlsOutputdenied', 'BashlsNo matching result in this view']);
+});
+
+it.each([[true, false], [true, true], [false, false], [false, true]])(
+  'shows a result of another namespace beside a command recorded twice, not under it (isError %s, it comes first %s)', async (explicitError, first) => {
+    const named = (namespace: string) => ({ ...fact('x', 'one'), namespace });
+    const call = (seq: number) => ({ ...event(seq, 'tool', '{"cmd":"ls"}'), tool: 'exec_command', fact: named('functions') });
+    const result = (seq: number, namespace: string) =>
+      ({ ...event(seq, 'result', 'from ' + namespace), fact: { ...named(namespace), explicitError } });
+    const late = first ? [result(3, 'other'), result(4, 'functions')] : [result(3, 'functions'), result(4, 'other')];
+    const codex = { provider: 'codex' as const };
+    read.mockResolvedValueOnce(page([call(2), ...late], { ...codex, hasOlder: true }))
+      .mockResolvedValueOnce(page([call(1)], { ...codex, reset: false, hasNewer: true }));
+    show({ profile: 'codex' });
+    await click('Conversation');
+    const state = explicitError ? 'failed' : 'with a result';
+    const errors = () => [...host.querySelectorAll('.error')].map(e => e.textContent);
+    const details = () => [...host.querySelectorAll('section')].map(e => e.textContent);
+    const [own, further] = late.map(e => e.text);
+    // One record: the further result is a row of its own, whichever it is.
+    expect(host.textContent).toContain(`1 command ${state} · Result`);
+    expect(errors()).toEqual(explicitError ? ['exec_command failed · ' + own, 'Tool failed · ' + further] : []);
+    await click('Load earlier');
+    // The second record takes a further result of its own namespace only.
+    expect(host.textContent).toContain(first ? `2 commands ${state}` : `1 command ${state} · Result`);
+    expect(errors()).toEqual(explicitError ? ['exec_command failed · ' + own, (first ? 'exec_command' : 'Tool') + ' failed · ' + further] : []);
+    if (!details().length) await click('command');
+    expect(details()).toHaveLength(2);
+    expect(details()[0]).toContain('ls');
+    expect(details()[0]).toContain(own);
+    expect(details()[1]).toContain(further);
+    expect(details()[1]!.includes('ls')).toBe(first);
+  });
+
+it('drops a pending copy of a call when its result arrives on a later page', async () => {
+  const call = (seq: number) => ({ ...event(seq, 'tool', '{"command":"ls"}'), tool: 'Bash', fact: fact('c', 'one') });
+  const denied = { ...event(3, 'result', 'denied'), fact: { ...fact('c'), explicitError: true } };
+  read.mockResolvedValueOnce(page([call(1), call(2)]))
+    .mockResolvedValueOnce(page([denied, call(4)], { reset: false, hasOlder: true }))
+    .mockResolvedValue(page([], { reset: false, hasOlder: true }));
+  show();
+  await click('Conversation');
+  expect(host.querySelector('article')!.textContent).toBe('▸ 1 command requestedNo result shown · ls');
+  await tick();
+  expect(host.querySelector('article')!.textContent).toBe('▸ 1 command failedBash failed · denied');
+  await click('1 command failed');
+  expect(host.querySelectorAll('section')).toHaveLength(1);
+});
+
 it('renders reader Markdown without document navigation, active HTML or image loads and labels clipped previews', async () => {
   read.mockResolvedValue(page([{ ...event(1, 'user', '**hello** <script>x()</script> ![x](//example.test/x) [link](file:///a)\nthe cu'), truncated: true },
     event(2, 'assistant', '# Hi\n\n![y](https://example.test/) [web](https://example.test/)\n\n```mermaid\n<img src=x>\n```')]));
