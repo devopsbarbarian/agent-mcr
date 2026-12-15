@@ -178,6 +178,8 @@ export interface Tracked {
   role?: string;
   /** The person has an unsent line in its input box: notices and tasks wait (MCR-85) */
   draft?: boolean;
+  /** When `draft` last changed, by the service's clock: names one hold to `clearDraft` */
+  typed?: number;
   /** That line is the harness's own text, typed but not sent because a permission prompt opened (MCR-339) */
   unsent?: { what: string; at: number };
   /** The session it works for (id): that one gives it tasks and reads its results */
@@ -1568,6 +1570,20 @@ export function shortPath(path: string): string {
 export function heldNote(h: Hosted): string {
   if (h.harness?.unsent && !h.exit) return 'held: text was typed here but not sent, a permission prompt opened; look at the input box';
   return h.harness?.draft && !h.exit && (h.unread || h.openTasks) ? 'held: you have an unsent line here' : '';
+}
+
+/** How long a person's line stands before its hold is offered for clearing: `HELD_SHOW_MS` in harness.rs */
+const HELD_SHOW_MS = 30_000;
+
+/** The hold a person may clear after a look at the input box, as the `since` that
+ * `clearDraft` takes; undefined when there is none. The cockpit's condition
+ * (`cockpit_facts`): the harness's own unsent text in any session and at once, a
+ * person's line only in an agent other than the Supervisor, once it has stood a while. */
+export function clearableHold(h: Hosted, now = Date.now()): number | undefined {
+  const t = h.harness;
+  if (h.exit || !t?.draft || !t.typed) return undefined;
+  if (t.unsent) return t.typed;
+  return agentInfo(t.profile)?.isAgent && !isSupervisor(h) && now - t.typed >= HELD_SHOW_MS ? t.typed : undefined;
 }
 
 /** A program's word about itself, as the Live row shows it (MCR-115). */

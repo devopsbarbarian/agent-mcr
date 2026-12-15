@@ -4350,7 +4350,7 @@ const HELD_MARK: &str = "A message or a task waits for this session, and the har
 /// What a hold is, for the sessions that wait on it.
 const HELD_NOTE: &str = "The operator has an unsent line in this session's input box. No inbox notice or task is typed into it until they send or delete it in that terminal (an Enter in an empty box ends it too); only the operator can do that";
 /// `HELD_MARK` and `HELD_NOTE` where the harness's own text stands unsent (MCR-339)
-const UNSENT_MARK: &str = "A message or a task waits for this session. The harness typed text into its input box and did not send it, because a permission prompt opened. Nothing more is typed meanwhile. Look at the input box: press Enter to send that text, or delete it and press Enter in the empty box. Clear hold in the cockpit ends the hold too";
+const UNSENT_MARK: &str = "A message or a task waits for this session. The harness typed text into its input box and did not send it, because a permission prompt opened. Nothing more is typed meanwhile. Look at the input box: press Enter to send that text, or delete it and press Enter in the empty box. Once the box is empty, Clear hold in the cockpit or in the session's row menu ends the hold too";
 const UNSENT_NOTE: &str = "The harness typed text into this session's input box and did not send it, because a permission prompt opened. No inbox notice or task is typed into it until the operator has answered the prompt and has sent or deleted that text in that terminal; only the operator can do that";
 
 /// The mark of a session that a message or a task waits for, by what stands in its box
@@ -10326,7 +10326,7 @@ impl Harness {
                     Err(crate::inference::Unreadable::Io(error)) => return Err(error),
                 })
             }
-            // The operator checked the box and dismissed the hold in the cockpit.
+            // The operator checked the box and dismissed the hold, in the cockpit or in the row's menu.
             // The timestamp prevents a stale row from clearing a newer draft.
             "clear_draft" => {
                 let id = id()?;

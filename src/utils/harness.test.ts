@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -354,6 +354,31 @@ describe('choosing a supervisor', () => {
     expect(supervisorChoices(me, [session('a', '/other', 'A')])).toEqual({ here: [], elsewhere: [expect.objectContaining({ id: 'a' })] });
     expect(supervisorChoices(me, [session('a', '/w', 'A')]).elsewhere).toEqual([]);
     expect(supervisorChoices(me, [])).toEqual({ here: [], elsewhere: [] });
+  });
+});
+
+describe('clearableHold', () => {
+  const at = 1_000_000;
+  const unsent = { what: 'task', at };
+  const session = (profile: string, harness: object = {}, over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile, state: 'idle', draft: true, typed: at, ...harness } as Hosted['harness'], ...over });
+  it("is a person's line only in an agent, once it has stood as long as the cockpit asks", () => {
+    for (const profile of ['claude', 'codex', 'qwen']) {
+      expect(clearableHold(session(profile), at + 29_999)).toBeUndefined();
+      expect(clearableHold(session(profile), at + 30_000)).toBe(at);
+    }
+    // Not where the keys may go to a program that runs there; the Supervisor's own line is not offered in the cockpit either
+    for (const profile of ['shell', 'antigravity', 'pi', 'opencode']) expect(clearableHold(session(profile), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', {}, { meta: { role: 'supervisor' } }), at + 60_000)).toBeUndefined();
+  });
+  it("is the harness's own unsent text in any session, at once", () => {
+    for (const profile of ['claude', 'shell', 'a-later-agent']) expect(clearableHold(session(profile, { unsent }), at)).toBe(at);
+    expect(clearableHold(session('claude', { unsent }, { meta: { role: 'supervisor' } }), at)).toBe(at);
+  });
+  it('is nothing without a hold, in an ended session, or without the time that names it', () => {
+    expect(clearableHold(hosted(), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { draft: false }), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { unsent }, { exit: { code: 0, signal: null, at } }), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { unsent, typed: undefined }), at + 60_000)).toBeUndefined();
   });
 });
 
