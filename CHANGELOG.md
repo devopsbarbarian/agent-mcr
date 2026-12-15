@@ -7,6 +7,7 @@
 - Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
 - In the Conversation view, table columns no longer collapse to one letter per line: words stay whole, a ticket key that is a link, short or written in full, stays on one line, cells have less space at their sides, and a table too wide for the pane scrolls sideways. Bold text in a message has the size of the text around it (MCR-505).
 - The Conversation view no longer labels messages You and Assistant: your own messages have a clearer background instead. A screen reader still reads who wrote each one (MCR-507).
+- Claude Code sessions no longer start with a warning about a `Write(…)` deny rule that never matches. Agent MCR's config folder stays closed to Claude Code's and Qwen Code's file tools, now through one `Edit(…)` rule (MCR-494).
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 
