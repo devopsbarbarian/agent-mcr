@@ -102,6 +102,37 @@ it('shows one outcome for a call recorded on both sides of a page edge, also aft
   expect(details()).toEqual(['BashlsOutputdenied', 'BashlsNo matching result in this view']);
 });
 
+it.each([[true, false], [true, true], [false, false], [false, true]])(
+  'shows a result of another namespace beside a command recorded twice, not under it (isError %s, it comes first %s)', async (explicitError, first) => {
+    const named = (namespace: string) => ({ ...fact('x', 'one'), namespace });
+    const call = (seq: number) => ({ ...event(seq, 'tool', '{"cmd":"ls"}'), tool: 'exec_command', fact: named('functions') });
+    const result = (seq: number, namespace: string) =>
+      ({ ...event(seq, 'result', 'from ' + namespace), fact: { ...named(namespace), explicitError } });
+    const late = first ? [result(3, 'other'), result(4, 'functions')] : [result(3, 'functions'), result(4, 'other')];
+    const codex = { provider: 'codex' as const };
+    read.mockResolvedValueOnce(page([call(2), ...late], { ...codex, hasOlder: true }))
+      .mockResolvedValueOnce(page([call(1)], { ...codex, reset: false, hasNewer: true }));
+    show({ profile: 'codex' });
+    await click('Conversation');
+    const state = explicitError ? 'failed' : 'with a result';
+    const errors = () => [...host.querySelectorAll('.error')].map(e => e.textContent);
+    const details = () => [...host.querySelectorAll('section')].map(e => e.textContent);
+    const [own, further] = late.map(e => e.text);
+    // One record: the further result is a row of its own, whichever it is.
+    expect(host.textContent).toContain(`1 command ${state} · Result`);
+    expect(errors()).toEqual(explicitError ? ['exec_command failed · ' + own, 'Tool failed · ' + further] : []);
+    await click('Load earlier');
+    // The second record takes a further result of its own namespace only.
+    expect(host.textContent).toContain(first ? `2 commands ${state}` : `1 command ${state} · Result`);
+    expect(errors()).toEqual(explicitError ? ['exec_command failed · ' + own, (first ? 'exec_command' : 'Tool') + ' failed · ' + further] : []);
+    if (!details().length) await click('command');
+    expect(details()).toHaveLength(2);
+    expect(details()[0]).toContain('ls');
+    expect(details()[0]).toContain(own);
+    expect(details()[1]).toContain(further);
+    expect(details()[1]!.includes('ls')).toBe(first);
+  });
+
 it('drops a pending copy of a call when its result arrives on a later page', async () => {
   const call = (seq: number) => ({ ...event(seq, 'tool', '{"command":"ls"}'), tool: 'Bash', fact: fact('c', 'one') });
   const denied = { ...event(3, 'result', 'denied'), fact: { ...fact('c'), explicitError: true } };

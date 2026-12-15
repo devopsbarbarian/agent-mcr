@@ -107,7 +107,10 @@ export function timeline(events: LiveEvent[]): (LiveEvent | Activity)[] {
       // With any other call under this ID, a repeated result can be that
       // one's outcome: it stays visible.
       const copy = known.get(id)!.size === 1 && calls.find(c => c.result && repeats(c.result, event));
-      const open = calls.find(c => !c.result);
+      // A further result goes to a copy of the call only when it names no
+      // other namespace than that one: the copy is no proof of a second call.
+      const further = event.fact?.namespace && calls.some(c => c.result);
+      const open = calls.find(c => !c.result && (!further || event.fact?.namespace === c.event.fact?.namespace));
       if (copy) copy.copies.push(event.seq);
       else if (open) open.result = event;
       if (copy || open) continue;

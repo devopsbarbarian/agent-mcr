@@ -98,6 +98,23 @@ it.each<[string, string | undefined, string | undefined, (number | null)[][]]>([
   expect(shown(events).pairs).toEqual(pairs);
 });
 
+// MCR-504 review: a later record of the call is no proof that a further result
+// of another namespace is the call's own. The first result pairs as it comes.
+it.each([true, false])('gives no record of a call the further result of another namespace, isError %s', explicitError => {
+  const both = [call(1, {}, { namespace: 'functions' }), call(2, {}, { namespace: 'functions' })];
+  const own = (seq: number) => reply(seq, 'own', { explicitError, namespace: 'functions' });
+  const other = (seq: number) => reply(seq, 'other', { explicitError, namespace: 'other' });
+  expect(shown([...both, own(3), other(4)]).pairs).toEqual([[1, 3], [4, null]]);
+  expect(shown([both[0], own(2), { ...both[1], seq: 3 }, other(4)]).pairs).toEqual([[1, 2], [4, null]]);
+  expect(shown([...both, other(3), own(4)]).pairs).toEqual([[1, 3], [2, 4]]);
+  // The first record is on an earlier page
+  expect(shown([both[1], own(3), other(4)]).pairs).toEqual([[2, 3], [4, null]]);
+  expect(shown([both[1], other(3), own(4)]).pairs).toEqual([[2, 3], [4, null]]);
+  // A result without a namespace can be the second record's, one that names a namespace the record lacks cannot
+  expect(shown([...both, own(3), reply(4, 'more', { explicitError })]).pairs).toEqual([[1, 3], [2, 4]]);
+  expect(shown([call(1), call(2), reply(3, 'own', { explicitError }), other(4)]).pairs).toEqual([[1, 3], [4, null]]);
+});
+
 it('joins a result to a later copy of its call only once the call itself is loaded', () => {
   const page = [failure(2), call(3)];
   expect(shown(page).pairs).toEqual([[2, null], [3, null]]);
