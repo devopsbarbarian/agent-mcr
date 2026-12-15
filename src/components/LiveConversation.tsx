@@ -1,4 +1,4 @@
-import { memo, useLayoutEffect, useMemo, useRef, useState, type ReactNode, type SyntheticEvent } from 'react';
+import { memo, useLayoutEffect, useMemo, useRef, useState, type MouseEvent, type ReactNode, type SyntheticEvent } from 'react';
 import MarkdownIt from 'markdown-it';
 import { parseMarkdown } from '@lambda-house/reader';
 import { ConversationComposer, type ConversationDrafts } from './ConversationComposer';
@@ -53,7 +53,7 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
   const walker = document.createTreeWalker(content, NodeFilter.SHOW_TEXT);
   while (walker.nextNode()) {
     const node = walker.currentNode as Text;
-    if (node.parentElement?.closest('pre, .code-block-header')) continue;
+    if (node.parentElement?.closest('pre, .code-block-wrapper')) continue;
     const block = node.parentElement?.closest('p, li, td, th, h1, h2, h3, h4, h5, h6') ?? null;
     const nodes = blocks.get(block);
     if (nodes) nodes.push(node); else blocks.set(block, [node]);
@@ -90,6 +90,9 @@ function linkReferences(content: DocumentFragment, references: ReferenceMatcher)
   }
 }
 
+// How far, in CSS pixels, the pointer may move in a click that is no drag
+const JITTER = 3;
+
 // A failed open is dropped, as in WorkPane: the title still has the address.
 function follow(e: SyntheticEvent) {
   const link = (e.target as Element).closest('a');
@@ -106,11 +109,20 @@ function follow(e: SyntheticEvent) {
 // navigation, remote or local assets, diagram scripts or reader controls. Web
 // and mail links and the short forms of the person's setting open outside the app.
 const Message = memo(function Message({ text, references }: { text: string; references: ReferenceMatcher | null }) {
+  // Where the mouse button went down, and whether the pointer has left that place
+  const press = useRef({ x: 0, y: 0, drag: false });
+  const move = (e: MouseEvent) => {
+    const p = press.current;
+    if (Math.hypot(e.clientX - p.x, e.clientY - p.y) > JITTER) p.drag = true;
+  };
   const html = useMemo(() => {
     const template = document.createElement('template');
     template.innerHTML = parseMarkdown(text);
     const content = template.content;
-    content.querySelectorAll('img, .remote-image').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
+    // The reader puts all the text after a fence's ``` into these classes: no
+    // selector or style of the app may meet them. Nothing here needs the language.
+    content.querySelectorAll('pre, code').forEach(el => el.removeAttribute('class'));
+    content.querySelectorAll('img, span.remote-image[data-src]').forEach(el => el.replaceWith(el.getAttribute('alt') || el.textContent || 'Image'));
     content.querySelectorAll('button, input').forEach(el => el.remove());
     const links = [...content.querySelectorAll('a')];
     const guessed = links.length ? guesses(text) : [];
@@ -130,7 +142,14 @@ const Message = memo(function Message({ text, references }: { text: string; refe
     return template.innerHTML;
   }, [text, references]);
   return <div className="markdown-body" dangerouslySetInnerHTML={{ __html: html }}
-    onClick={follow}
+    onMouseDown={e => { press.current = { x: e.clientX, y: e.clientY, drag: false }; }}
+    onMouseMove={move}
+    onClick={e => {
+      // The browser may leave nothing selected after a drag (Chromium, from just
+      // inside a bold link). A click without a press (detail 0) is no drag's end.
+      move(e);
+      if (!e.detail || !press.current.drag) follow(e);
+    }}
     onKeyDown={e => { if (e.key === 'Enter' && !e.repeat) follow(e); }}/>;
 });
 

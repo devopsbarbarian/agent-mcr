@@ -236,6 +236,40 @@ it('holds a click back only for a selection that touches its link', async () => 
   selection.removeAllRanges();
 });
 
+it('opens nothing on the click that ends a drag which selected nothing, and holds no later click back', async () => {
+  const [link] = await message('before [**web**](https://example.test/) after');
+  const label = link.querySelector('strong')!;
+  const at = (type: string, x: number, y = 5, init: MouseEventInit = {}) => fire(label, mouse(type, { clientX: x, clientY: y, detail: 1, ...init }));
+  const opens = (times: number) => { expect(open).toHaveBeenCalledTimes(times); open.mockClear(); };
+  document.getSelection()!.removeAllRanges();
+  // Chromium leaves the selection collapsed when a drag starts just inside a bold link
+  for (const moves of [[60, 112], [112], [60, 10], []]) {
+    at('mousedown', 10);
+    moves.forEach(x => at('mousemove', x, 5, { buttons: 1 }));
+    at('mouseup', moves[1] ?? 62);
+    expect(at('click', moves[1] ?? 62)).toBe(false);
+    opens(0);
+  }
+  // Jitter is no drag, and a press starts anew
+  at('mousedown', 10);
+  at('mousemove', 12, 7, { buttons: 1 });
+  at('mouseup', 11, 6);
+  expect(at('click', 11, 6)).toBe(true);
+  opens(1);
+  // A press that ended elsewhere: assistive technology, the keyboard and the next press still open
+  at('mousedown', 10);
+  at('mousemove', 60, 5, { buttons: 1 });
+  fire(document.body, mouse('mouseup', { clientX: 400, clientY: 400 }));
+  act(() => link.click());
+  opens(1);
+  fire(link, press('Enter'));
+  opens(1);
+  at('mousedown', 80);
+  at('mouseup', 80);
+  at('click', 80);
+  opens(1);
+});
+
 const SETTINGS: ReferenceSettings = {
   jira: [{ site: 'https://jira.test', projects: ['MCR'] }],
   repos: [{ folder: '/hub', kind: 'github', url: 'https://github.test/o/r' }, { folder: '/lab', kind: 'gitlab', url: 'https://gitlab.test/g/p' }],
@@ -292,10 +326,31 @@ it('keeps as text a form the setting does not name, one in a code block or a ref
 
 it('links a short form in a link the Markdown parser refuses, whose text stays as written (MCR-506)', async () => {
   references = rules('/hub');
-  for (const address of ['file:///tmp/test', 'javascript:alert(1)', 'data:text/html,x']) {
+  for (const address of ['file:///tmp/test', 'javascript:alert(1)', 'data:text/html,x', 'data:image/svg+xml,x', 'data:image/avif;base64,aa']) {
     const links = await message(`[MCR-1](${address})`);
     expect(links.map(a => [a.textContent, a.title])).toEqual([['MCR-1', 'https://jira.test/browse/MCR-1']]);
     expect(host.querySelector('.markdown-body')!.textContent!.trim()).toBe(`[MCR-1](${address})`);
+    await click('Terminal');
+  }
+});
+
+it('ends a refused link where another link stands in its label, and links a short form after that', async () => {
+  references = rules('/hub');
+  const links = await message('[MCR-1 <https://a.test> MCR-2](tel:1)\n\n[MCR-3](data:image/png;base64,aa)');
+  expect(links.map(a => a.title)).toEqual(['https://a.test/', 'https://jira.test/browse/MCR-2']);
+});
+
+it('takes no class, id or data attribute from the text of a message', async () => {
+  references = rules('/hub');
+  const names = 'hs-speaker remote-image error hs-reference markdown-body code-block-header code-block-wrapper mermaid-container';
+  const body = 'MCR-417 #88 https://example.test/';
+  for (const info of [names, `js ${names}`, 'remote-image', 'js" data-mermaid="x" id="y', 'mermaid remote-image']) {
+    const links = await message(`~~~${info}\n${body}\n~~~\n\n- > ~~~${info}\n  > ${body}\n  > ~~~\n\n# hs-speaker {.error #id}\n\n![a](https://example.test/i "remote-image")`);
+    expect(links, info).toEqual([]);
+    const root = host.querySelector('.markdown-body')!;
+    expect([...root.querySelectorAll('pre > code')].map(code => code.textContent)).toEqual([body + '\n', body + '\n']);
+    const attributes = [...root.querySelectorAll('*')].flatMap(el => [...el.attributes].map(a => a.name === 'data-line' ? a.name : `${a.name}=${a.value}`));
+    expect([...new Set(attributes)].sort()).toEqual(['class=code-block-header', 'class=code-block-language', 'class=code-block-wrapper', 'data-line']);
     await click('Terminal');
   }
 });
