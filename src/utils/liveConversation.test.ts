@@ -112,10 +112,20 @@ it.each<[string, LiveEvent[], string[], (number | null)[][]]>([
   expect(view.labels).toEqual(labels);
 });
 
+// The same failure in two turns is two results, also for a call without a turn.
+it.each<[string, string[], (number | null)[][]]>([
+  ['t, u', ['t', 'u'], [[1, 3], [2, 4]]],
+  ['none, t, u', ['', 't', 'u'], [[1, 3], [2, 4], [5, null]]],
+  ['t, t, u', ['t', 't', 'u'], [[1, 3], [2, 5]]],
+])('keeps the results of a call recorded twice without a turn apart by their turns: %s', (_, turns, pairs) => {
+  const results = turns.map((turnId, i) => failure(i + 3, 'denied', { turnId }));
+  expect(shown([call(1, {}, { turnId: '' }), call(2, {}, { turnId: '' }), ...results]).pairs).toEqual(pairs);
+});
+
 // One ID, every transcript of up to five events: calls of two commands and a
 // failure, each in turn t, in turn u or without a turn, and user messages. The
 // later part of each is in the list too, as a page without its earlier one.
-it('hides no result of an ID with two different calls in any short transcript', () => {
+it('hides no result that can be another one in any short transcript of one ID', () => {
   const turns = ['t', 'u', ''];
   const alphabet = [
     ...['ls', 'pwd'].flatMap(text => turns.map(turnId => (seq: number) => call(seq, { text }, { turnId }))),
@@ -129,19 +139,26 @@ it('hides no result of an ID with two different calls in any short transcript', 
     const calls = events.filter(e => e.kind === 'tool');
     const asked = (e: LiveEvent) => events.filter(o => o.kind === 'user' && o.seq < e.seq).length;
     const pairs = timeline(events).flatMap(row => 'calls' in row ? row.calls.map(c => [c.event.seq, c.result?.seq ?? null]) : []);
-    const visible = pairs.flat().filter(seq => results.some(r => r.seq === seq));
+    const visible = results.filter(r => pairs.flat().includes(r.seq));
+    const requested = pairs.filter(([seq, result]) => result === null && calls.some(c => c.seq === seq)).length;
+    const turnsOf = (list: LiveEvent[]) => new Set(list.map(r => r.fact!.turnId));
     const tell = () => wrong.push(events.map(e => e.kind === 'user' ? 'user' : `${e.text}/${e.fact!.turnId}`).join(', ') + ' shows ' + JSON.stringify(pairs));
     if (new Set(calls.map(e => [e.text, e.fact!.turnId, asked(e)].join())).size > 1) {
       different++;
       if (visible.length !== results.length) tell();
     } else if (events[0]?.kind === 'tool' && !events.some(e => e.kind === 'user')) {
-      // All records are of one call: it shows once, with one of the repeated results
+      // All records are of one call. Results in one turn are one failure, those
+      // in more turns at least one for each, and no request shows beside them.
+      // A result of another turn than the call's is none of its own.
       single++;
-      const turn = calls[0].fact!.turnId;
-      const others = results.filter(r => turn && r.fact!.turnId && r.fact!.turnId !== turn).length;
-      const own = results.length > others ? 1 : 0;
-      if (pairs.length !== 1 + others || visible.length !== own + others) tell();
+      const { turnId } = calls[0].fact!;
+      const others = turnId ? results.filter(r => !['', turnId].includes(r.fact!.turnId)) : [];
+      const own = turnsOf(results.filter(r => !others.includes(r))).size;
+      const shows = visible.length - others.length;
+      if (shows < own || (own < 2 && shows !== own) || requested !== (own ? 0 : 1)) tell();
     }
+    // On any page, also one that starts after the call
+    if (turnsOf(visible).size !== turnsOf(results).size) tell();
   };
   const grow = (events: LiveEvent[]) => {
     check(events);

@@ -59,10 +59,11 @@ function identity(event: LiveEvent) {
 }
 
 // The index gives a Codex exit to the first copy of a reply only, so a copy
-// may lack it. A copy that says anything new is another result.
+// may lack it. A copy that says anything new is another result, and so is one
+// of another turn or with a turn where the first has none: in doubt both show.
 function repeats(first: LiveEvent, next: LiveEvent) {
   const a = first.fact, b = next.fact;
-  return first.text === next.text && !first.truncated && !next.truncated && (
+  return a?.turnId === b?.turnId && first.text === next.text && !first.truncated && !next.truncated && (
     (a?.explicitError === b?.explicitError && a?.exitCode === b?.exitCode) ||
     (b?.explicitError == null && b?.exitCode == null));
 }
