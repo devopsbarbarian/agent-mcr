@@ -100,6 +100,6 @@ it('shows the Codex launch permissions and reviewer reason in Live', async () =>
   const session = hosted({ harness: { ...base.harness!, profile: 'codex', effectiveMode } });
   await act(async () => root.render(<HostedRow hosted={session} label="Codex"/>));
   expect(host.querySelector('small[title^="Permissions at launch"]')?.textContent).toBe(effectiveMode);
-  await act(async () => root.render(<HostedRow hosted={base} label="Claude"/>));
+  await act(async () => root.render(<HostedRow hosted={hosted({ harness: { ...base.harness!, effectiveMode: 'acceptEdits (adapter default)' } })} label="Claude"/>));
   expect(host.querySelector('small[title^="Permissions at launch"]')).toBeNull();
 });

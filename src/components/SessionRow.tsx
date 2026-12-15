@@ -3,6 +3,7 @@ import { BellRing, Check, Hourglass, SquareKanban } from 'lucide-react';
 import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
+import { agentInfo } from '../utils/agents';
 import { formatUntil, harnessApi, heldNote, hostedState, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted } from '../utils/harness';
 import { sessionKey, sessionTooltip, type Session } from '../utils/sessions';
 import type { BoardCount } from '../utils/cockpit';
@@ -76,7 +77,8 @@ export function HostedRow({ hosted: h, label, tooltip = label, session, detail =
     <span className="hs-item-text">
       <strong title={tooltip}>{before}<AgentMark profile={h.harness?.profile || h.meta.profile || ''}/> {label}{after}</strong>
       {under}
-      {!h.exit && h.harness?.profile === 'codex' && h.harness.effectiveMode &&
+      {/* Of an agent that works in a sandbox of its own: what that is at launch, and who reviews a way out of it */}
+      {!h.exit && h.harness?.effectiveMode && agentInfo(h.harness.profile)?.guard === 'sandbox' &&
         <small title={`Permissions at launch · ${h.harness.effectiveMode}`}>{h.harness.effectiveMode}</small>}
       {detail && <small>{detail}</small>}
       {needsYou(h) && <small className="hs-needs">{h.harness?.attention?.text}</small>}

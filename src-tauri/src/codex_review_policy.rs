@@ -50,15 +50,22 @@ fn config(result: &Value) -> Result<(), &'static str> {
     }
     // Codex redacts the instruction leaves (and their origins) under these
     // Guardian v3 tables. Their presence on an active project layer still
-    // identifies who supplied them. Disabled layers do not reach the thread.
+    // identifies who supplied them. A disabled layer (a project not trusted
+    // yet) reaches the thread once the operator trusts the project in the
+    // started session, so there any key counts, also one not known here.
     let layers = result
         .get("layers")
         .and_then(Value::as_array)
         .ok_or(UNAVAILABLE)?;
-    for layer in layers.iter().filter(|l| {
-        l.pointer("/name/type").and_then(Value::as_str) == Some("project")
-            && l.get("disabledReason").is_none_or(Value::is_null)
-    }) {
+    for layer in layers
+        .iter()
+        .filter(|l| l.pointer("/name/type").and_then(Value::as_str) == Some("project"))
+    {
+        if layer.get("disabledReason").is_some_and(|r| !r.is_null())
+            && layer.get("config") != Some(&json!({}))
+        {
+            return Err(PROJECT);
+        }
         let v3 = layer.pointer("/config/features/guardianv3");
         if v3.is_some_and(|v| v.get("housekeeper").is_some() || v.get("reviewer").is_some()) {
             return Err(PROJECT);
@@ -247,9 +254,23 @@ mod tests {
             reply["layers"] =
                 json!([{"name":{"type":"project"},"config":{"features":{"guardianv3":{key:{}}}}}]);
             assert_eq!(config(&reply), Err(PROJECT));
-            reply["layers"][0]["disabledReason"] = json!("untrusted");
-            assert_eq!(config(&reply), Ok(()));
         }
+        // Not trusted yet: without a config of its own the clone keeps
+        // automatic review, and any key selects operator review
+        for (layer, expected) in [
+            (json!({"config":{}}), Ok(())),
+            (json!({"config":{"auto_review":{"policy":"theirs"}}}), Err(PROJECT)),
+            (json!({"config":{"features":{"guardianv3":{"reviewer":{}}}}}), Err(PROJECT)),
+            (json!({"config":{"some_future_key":1}}), Err(PROJECT)),
+            (json!({"config":null}), Err(PROJECT)),
+            (json!({}), Err(PROJECT)),
+        ] {
+            reply["layers"] = json!([layer]);
+            reply["layers"][0]["name"] = json!({"type":"project"});
+            reply["layers"][0]["disabledReason"] = json!("not trusted");
+            assert_eq!(config(&reply), expected, "{layer}");
+        }
+        reply["layers"] = json!([]);
         reply["config"]["features"]["guardian_approval"] = json!(false);
         assert_eq!(config(&reply), Err(DISABLED));
         reply["config"]["features"]["guardian_approval"] = json!(true);

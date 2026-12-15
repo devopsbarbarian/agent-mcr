@@ -350,18 +350,7 @@ fn launch_for(l: &Launch) -> Result<(Vec<String>, BTreeMap<String, String>), Str
 /// version managers the user has in Terminal.
 #[cfg(unix)]
 pub fn argv_for(l: &Launch) -> Result<Vec<String>, String> {
-    let mut command = command_line(l)?;
-    if l.codex_uses_auto_review() {
-        command = in_review_folder(l.cwd.ok_or("The automatic reviewer needs a launch folder")?, &command);
-    }
-    Ok(session_argv(command, l.tmpdir))
-}
-
-/// Enter the checked folder after the login shell's startup files, for
-/// both Codex's config lookup and the session using its verdict.
-#[cfg(unix)]
-pub(crate) fn in_review_folder(cwd: &str, command: &str) -> String {
-    format!("\\command cd -P -- {} && {command}", sh(cwd))
+    Ok(session_argv(command_line(l)?, l.tmpdir))
 }
 
 /// A session's line as its login shell runs it (`login_argv`), with the
@@ -2576,6 +2565,16 @@ impl Store {
             ended.resume_auto_review = self.can_resume_review(t);
             ended.review_launch = (t.launched > 0).then_some(t.launched);
             ended.profile = t.profile.clone();
+        }
+        self.ended.remove(id);
+        // Records go by when they were forgotten, so one of an earlier launch
+        // can outlive the newest: only the newest launch of a conversation
+        // may grant, and at equal times both must (`review_ceiling_allows`)
+        for other in self.ended.values_mut().filter(|e| e.profile == ended.profile && e.conversations.iter().any(|c| ended.conversations.contains(c))) {
+            let both = other.resume_auto_review && ended.resume_auto_review;
+            let order = other.review_launch.cmp(&ended.review_launch);
+            other.resume_auto_review &= order.is_gt() || order.is_eq() && both;
+            ended.resume_auto_review &= order.is_lt() || order.is_eq() && both;
         }
         self.ended.insert(id.to_string(), ended);
         let oldest = now.saturating_sub(ENDED_DAYS * 86_400_000);
@@ -14484,11 +14483,11 @@ mod tests {
             assert_eq!(line.matches("on-request").count(), 1, "{line}");
         }
         let repo = work.join("repo");
-        let under_root = |prefix| in_review_folder(repo.to_str().unwrap(), prefix);
-        assert!(line(2).starts_with(&under_root("exec codex '--enable' 'network_proxy'")) == macos, "{}", line(2));
+        let under_root = |words: &str| crate::agents::in_folder(repo.to_str().unwrap(), "") + words;
+        assert!(line(2).starts_with(&under_root("codex '--enable' 'network_proxy'")) == macos, "{}", line(2));
         assert!(line(3).starts_with("exec codex --sandbox workspace-write --ask-for-approval on-request "), "{}", line(3));
         if macos {
-            assert!(line(8).starts_with(&under_root("exec codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' ")), "{}", line(8));
+            assert!(line(8).starts_with(&under_root("codex '--sandbox' 'workspace-write' '-c' 'sandbox_workspace_write.network_access=false' '--ask-for-approval' 'on-request' ")), "{}", line(8));
         }
         for (i, auto) in [(0, true), (1, false), (2, true), (3, false), (4, false), (6, false), (7, true), (8, true), (9, false), (10, !macos), (11, false), (12, false), (13, false), (14, true)] {
             let line = line(i);
@@ -22793,10 +22792,23 @@ mod tests {
         let dir = home.path().join("repo's folder");
         std::fs::create_dir(&dir).unwrap();
         let dir = dunce::canonicalize(dir).unwrap();
-        let cmd = in_review_folder(dir.to_str().unwrap(), "exec /bin/pwd -P");
-        let run = std::process::Command::new("/bin/sh").current_dir("/").args(["-c", &cmd]).output().unwrap();
-        assert!(run.status.success());
-        assert_eq!(String::from_utf8_lossy(&run.stdout).trim_end(), dir.to_str().unwrap());
+        let text = dir.to_str().unwrap();
+        let cmd = crate::agents::in_folder(text, "") + "/bin/pwd -P";
+        // The session's line and the check's enter it with the same words
+        let session = Launch { auto_root: Some("~/work"), codex_review: Some(Ok(())), codex_socket_granted: true, cwd: Some(text), ..launch("codex") };
+        assert!(command_line(&session).unwrap().starts_with(&(crate::agents::in_folder(text, "") + "codex ")));
+        for shell in ["/bin/zsh", "/bin/bash", "/bin/sh"].into_iter().filter(|s| Path::new(s).exists()) {
+            let run = |before: &str, cmd: &str| {
+                let out = std::process::Command::new(shell).current_dir("/").env_clear().args(["-c", &format!("{before}{cmd}")]).output().unwrap();
+                (out.status.success(), String::from_utf8(out.stdout).unwrap().trim_end().to_string())
+            };
+            for before in ["", "cd() { :; }; ", "cd() { command cd /; }; "] {
+                assert_eq!(run(before, &cmd), (true, text.to_string()), "{shell}: {before}");
+            }
+            // One that cannot get there runs nothing, so the check gives operator review
+            assert_eq!(run("builtin() { :; }; command() { :; }; ", &cmd), (false, String::new()), "{shell}");
+            assert_eq!(run("", &(crate::agents::in_folder("/no such folder", "") + "/bin/pwd -P")), (false, String::new()), "{shell}");
+        }
     }
 
     #[test]
@@ -26902,6 +26914,28 @@ mod tests {
         assert!(resume(&store));
         store.ended.clear();
         assert!(!resume(&store));
+        // The newest launch had no grant, and its record is gone first or
+        // last: an earlier one that outlives it grants nothing
+        for order in [["auto", "later"], ["later", "auto"]] {
+            let mut store = Store::default();
+            store.sessions.insert("auto".into(), row(1, true));
+            store.sessions.insert("later".into(), row(2, false));
+            for (at, id) in order.into_iter().enumerate() {
+                store.remember_ended(id, at as u64 + 3);
+                store.sessions.remove(id);
+                assert!(!resume(&store), "{order:?}");
+            }
+            store.ended.remove("later");
+            assert!(store.ended.contains_key("auto") && !resume(&store), "{order:?}");
+        }
+        // Another conversation's record keeps its own
+        let mut store = Store::default();
+        store.sessions.insert("auto".into(), row(1, true));
+        store.sessions.insert("other".into(), Tracked { agent_session: Some("another".into()), ..row(2, false) });
+        store.remember_ended("auto", 3);
+        store.remember_ended("other", 4);
+        store.sessions.clear();
+        assert!(resume(&store));
     }
 
     /// MCR-125 S1 with the review ceiling, through the service: a Codex fork

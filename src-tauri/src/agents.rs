@@ -467,9 +467,26 @@ pub(crate) const KEPT: [&str; 23] = [
     "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
 ];
 
+/// Words that run the program after them in the checked folder `cwd`, after
+/// the login shell's startup files: for an endpoint session, for a Codex
+/// session with automatic review and for the check of that review's config.
+/// `\builtin cd` goes past a `cd` function or alias of theirs (bash, zsh),
+/// `\command cd` where there is no `builtin` (dash; in zsh it runs
+/// `/usr/bin/cd`, which changes nothing), and a folder that cannot be entered
+/// runs nothing (`&&`). Then a `/bin/sh`, started by `env` (empty, or
+/// `/usr/bin/env -i ` for one with no variables, so none of the shell's
+/// functions), runs the program only from that folder, asked of
+/// `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
+#[cfg(any(unix, test))]
+pub(crate) fn in_folder(cwd: &str, env: &str) -> String {
+    let q = sh(cwd);
+    format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec {env}/bin/sh -c {} {q} ", sh(IN_FOLDER))
+}
+
 /// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
-/// as it was. An endpoint launch runs it under `/usr/bin/env -i`, after the
-/// login shell's files, with what `KEPT` names that is set and the
+/// as it was, and from the checked folder (`in_folder`) with automatic
+/// review, whose config was read there. An endpoint launch runs it under
+/// `/usr/bin/env -i`, after the login shell's files, with what `KEPT` names that is set and the
 /// adapter's own variables (`set`, its `env` for the launch: the endpoint and
 /// the home); a variable `set` names is not kept, and an empty one is left
 /// out. So nothing of the person's environment reaches the agent but what
@@ -477,37 +494,18 @@ pub(crate) const KEPT: [&str; 23] = [
 #[cfg(any(unix, test))]
 pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
     if l.inference.is_none() {
-        return Ok("exec ".into());
+        return Ok(l.cwd.filter(|_| l.codex_uses_auto_review()).map_or_else(|| "exec ".into(), |cwd| in_folder(cwd, "")));
     }
-    // Into the folder that was checked, after the startup files: `\builtin
-    // cd` past a `cd` function or alias of theirs (bash, zsh), `\command cd`
-    // where there is no `builtin` (dash), and one that cannot be entered
-    // runs nothing (`&&`). Then a `/bin/sh` with no variables, so none of
-    // the shell's functions, starts the agent only from that folder, asked
-    // of `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
     let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
-    let q = sh(cwd);
-    let mut w = vec![
-        format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}"),
-        "&&".into(),
-        "exec".into(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-        "/bin/sh".into(),
-        "-c".into(),
-        sh(IN_FOLDER),
-        q.clone(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-    ];
+    let mut w = vec![in_folder(cwd, "/usr/bin/env -i ") + "/usr/bin/env -i"];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
     Ok(w.join(" ") + " ")
 }
 
-/// What starts an endpoint session's agent once its folder is entered
-/// (`exec_words`): only when the process is in the checked folder (`$0`)
+/// What starts the program once its folder is entered (`in_folder`): only
+/// when the process is in the checked folder (`$0`)
 #[cfg(any(unix, test))]
 const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 

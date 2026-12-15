@@ -110,12 +110,12 @@ fn run(
     tmpdir: Option<&str>,
     until: Instant,
 ) -> Result<(), &'static str> {
-    let cmd = format!(
-        "exec {} {}",
+    let command = format!(
+        "{}{} {}",
+        crate::agents::in_folder(dir.to_str().ok_or(UNAVAILABLE)?, ""),
         crate::agents::sh(exe),
         crate::codex_review_policy::FLAG
     );
-    let command = crate::harness::in_review_folder(dir.to_str().ok_or(UNAVAILABLE)?, &cmd);
     let argv = crate::harness::session_argv(command, tmpdir);
     let ran =
         crate::bounded::run(&argv, Some(dir), env, until, MAX_OUTPUT).map_err(|_| UNAVAILABLE)?;
