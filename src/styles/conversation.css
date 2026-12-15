@@ -48,7 +48,7 @@
 .hs-feed .error, .hs-feed .error strong { color: var(--danger); }
 .hs-feed section { padding: 6px 12px; border-left: 2px solid var(--line); }
 .hs-feed pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-12); }
-/* `anywhere` lets a column shrink to one letter. Whole words set the width here, and a short form that is a link (MCR-505) is one word; a table too wide for the feed scrolls by itself. */
+/* `anywhere` lets a column shrink to one letter. Whole words set the width here, and a short form or a ticket key that is a link (MCR-505) is one word; a table too wide for the feed scrolls by itself. */
 .hs-feed table { display: block; overflow-x: auto; overflow-wrap: break-word; }
 .hs-feed table :is(th, td) { padding-inline: var(--sp-2); }
 .hs-feed :is(th, td) .hs-reference { white-space: nowrap; }

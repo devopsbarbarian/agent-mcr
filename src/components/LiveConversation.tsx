@@ -33,9 +33,14 @@ const parser = new MarkdownIt({ linkify: true });
 const guesses = (text: string) => parser.parse(text, {}).flatMap(t => t.children ?? []).flatMap((t, i, all) =>
   t.type !== 'link_open' ? [] : [t.markup === 'linkify' && /^http:/.test(t.attrGet('href') ?? '') && !/^https?:/i.test(all[i + 1].content)]);
 
+// A ticket key as the whole label of a link (MCR-505), whatever the setting names
+const TICKET = /^[A-Z][A-Z0-9_]{1,11}-[1-9][0-9]{0,6}$/;
+
 function messageLink(source: Element, guessed: boolean): HTMLElement | null {
   const link = guessed ? null : linkTo(source.getAttribute('href') ?? '');
-  if (!link || !source.textContent?.trim()) return null;
+  const label = source.textContent?.trim();
+  if (!link || !label) return null;
+  if (TICKET.test(label)) link.className = 'hs-reference';
   link.append(...source.childNodes);
   return link;
 }

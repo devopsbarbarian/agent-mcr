@@ -307,6 +307,14 @@ it('does not look for short forms in a code block', async () => {
   expect(matcher.mock.calls.map(([text]) => text.trim()).filter(Boolean)).toEqual(['MCR-1']);
 });
 
+it('keeps a ticket key on one line as a short form and as a link in full, and lets a longer label wrap (MCR-505)', async () => {
+  references = rules('/hub');
+  const key = (label: string) => `[${label}](https://jira.test/browse/MCR-502)`;
+  const links = await message(`| a | b |\n|---|---|\n| ${key('MCR-502')} | MCR-502 |\n| ${key('`INFRA-285`')} | ${key('MCR-502 and more')} |\n| ${key('a-long-label')} | https://jira.test/browse/MCR-502 |`);
+  expect(links.map(a => [a.textContent, a.className])).toEqual([['MCR-502', 'hs-reference'], ['MCR-502', 'hs-reference'],
+    ['INFRA-285', 'hs-reference'], ['MCR-502 and more', ''], ['a-long-label', ''], ['https://jira.test/browse/MCR-502', '']]);
+});
+
 it('leaves the short forms of tool detail and errors as text', async () => {
   references = rules('/hub');
   read.mockResolvedValue(page([{ ...event(1, 'tool', 'MCR-1'), tool: 'Read', fact: fact('a') },
