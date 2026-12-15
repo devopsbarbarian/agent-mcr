@@ -7364,7 +7364,11 @@ impl Harness {
             if let Some(t) = s.sessions.get_mut(session).filter(|_| refused.is_none()) {
                 // The prompt that follows is the harness's own, not the operator's answer
                 t.injected = now_ms();
-                t.claimed = None;
+                // What the Supervisor types is not the task or notice that
+                // may wait behind it for this lock: that claim stays
+                if own {
+                    t.claimed = None;
+                }
             }
             refused
         });
@@ -20144,6 +20148,27 @@ mod tests {
             drop(runner);
             let _ = std::fs::remove_dir_all(&dir);
         }
+    }
+
+    /// MCR-339: what `terminal_write` submits while a claimed task waits for
+    /// the writer's lock is not that task: the turn its Enter starts does not
+    /// complete a task of which nothing is typed
+    #[cfg(unix)]
+    #[test]
+    fn the_supervisors_input_does_not_take_the_claim_of_a_task_that_waits() {
+        let (dir, runner, h) = prompted_rig("claude");
+        h.update(|s| {
+            s.add_task_for_test("p", "Step one");
+            s.next("p", false).unwrap();
+            s.claim("p");
+        });
+        h.tool("terminal_write", &json!({"session": "p", "input": "/compact", "submit": true})).unwrap();
+        h.hook("p", "UserPromptSubmit", &json!({"session_id": PROMPTED}));
+        h.hook("p", "Stop", &json!({"session_id": PROMPTED, "last_assistant_message": "Compacted"}));
+        assert_eq!((typed_lines(&h, "p"), only_task(&h).0), (vec!["/compact".into()], "working".into()));
+        drop(h);
+        drop(runner);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// MCR-339: an inbox notice as a task. Its message counts as not told,
