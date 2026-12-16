@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useState } from 'react';
 import { Button, SettingRow } from '@lambda-house/ui';
 import { SettingsSection } from '@lambda-house/workbench';
-import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies } from '../utils/terminalFont';
+import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_SIZE, cleanFamily, cleanSize, fontAvailable, fontMonospaced, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies } from '../utils/terminalFont';
 import { installedMonospaceFonts } from '../utils/tauri';
 
 const PREVIEW = ['$ git log --oneline -3', '0O 1lI {}[]() -> => != <= _gjpqy', '│ ╭──╮ ✓ ✗ … ⏺'];
@@ -40,6 +40,7 @@ export default function TerminalSettings() {
   }, []);
   const suggestions = useMemo(() => offeredFamilies([...installed, ...web]), [installed, web]);
   const missing = useMemo(() => family !== '' && fontAvailable(family) === false, [family]);
+  const proportional = useMemo(() => family !== '' && !missing && fontMonospaced(family) === false, [family, missing]);
 
   const commitFamily = (value = familyDraft) => {
     setFont({ family: value });
@@ -64,8 +65,9 @@ export default function TerminalSettings() {
         <SettingRow
           label="Font"
           description={<>
-            The name of a monospaced font installed on this computer. Empty for the default: SF Mono where it is installed, otherwise Menlo.
+            The name of a monospaced font installed on this computer. Empty for the default: the system's monospaced font.
             {missing && <><br/><span role="status" className="hs-local-error">{`"${family}" is not installed, or this window cannot draw it: terminals use the default.`}</span></>}
+            {proportional && <><br/><span role="status" className="hs-local-warning">{`"${family}" is not monospaced: terminals fit each letter to a column, so text looks uneven.`}</span></>}
           </>}
           control={<>
             <input
@@ -100,7 +102,7 @@ export default function TerminalSettings() {
         </div>
         <SettingRow
           label="Default font"
-          description={`${DEFAULT_TERMINAL_FONT.size} pixels in SF Mono where it is installed, otherwise Menlo.`}
+          description={`${DEFAULT_TERMINAL_FONT.size} pixels in the system's monospaced font.`}
           control={<Button size="sm" disabled={!changed} onClick={reset}>Reset</Button>}
         />
       </div>

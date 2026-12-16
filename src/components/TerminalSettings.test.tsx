@@ -142,3 +142,26 @@ it('says when the chosen family cannot be drawn here, and nothing when it cannot
   await act(async () => useTerminalFont.getState().setFont({ family: 'Nope Sans' }));
   expect(host.querySelector('[role="status"]')?.textContent).toContain('"Nope Sans" is not installed');
 });
+
+it('warns of a family that is installed but not monospaced, and of none that is', async () => {
+  // Arial draws i and l narrower than W, Fira Code every letter alike; anything else falls back to the generic family
+  vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+    const first = this.style.fontFamily.split(',')[0].trim().replace(/^"|"$/g, '');
+    const each = first === 'Arial' ? (c: string) => ('il'.includes(c) ? 3 : 9) : first === 'Fira Code' ? () => 7 : () => 6;
+    return { width: [...this.textContent ?? ''].reduce((sum, c) => sum + each(c), 0) } as DOMRect;
+  });
+  const notes = () => [...host.querySelectorAll('[role="status"]')].map(s => s.textContent);
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Arial' }));
+  expect(notes()).toEqual(['"Arial" is not monospaced: terminals fit each letter to a column, so text looks uneven.']);
+  expect(font().family).toBe('Arial');
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Fira Code' }));
+  expect(notes()).toEqual([]);
+  await act(async () => useTerminalFont.getState().setFont({ family: 'Nope Sans' }));
+  expect(notes()).toEqual(['"Nope Sans" is not installed, or this window cannot draw it: terminals use the default.']);
+});
+
+it('names the default in words that hold on every platform', () => {
+  expect(host.textContent).toContain("Empty for the default: the system's monospaced font.");
+  expect(host.textContent).toContain(`${DEFAULT_TERMINAL_FONT.size} pixels in the system's monospaced font.`);
+  expect(host.textContent).not.toMatch(/SF Mono|Menlo/);
+});

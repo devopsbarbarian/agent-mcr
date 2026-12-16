@@ -72,6 +72,12 @@ function withProbe<T>(measure: (width: (text: string, font: string) => number) =
   }
 }
 
+/** Whether narrow and wide letters in `font` are as wide; null without layout. */
+function evenWidths(width: (text: string, font: string) => number, font: string): boolean | null {
+  const narrow = width('iiiiiiiiii', font);
+  return narrow > 0 ? narrow === width('WWWWWWWWWW', font) : null;
+}
+
 /**
  * Whether this window can draw `family`, or null when it cannot tell (no
  * layout). Text in a missing family falls back to the generic one, so its
@@ -93,6 +99,17 @@ export function fontAvailable(family: string): boolean | null {
 }
 
 /**
+ * Whether a terminal given `family` draws monospaced letters, or null when it
+ * cannot tell. A family that is missing falls back to the default list, which
+ * does: `fontAvailable` speaks for that one.
+ */
+export function fontMonospaced(family: string): boolean | null {
+  const name = cleanFamily(family);
+  if (!name) return true;
+  return withProbe((width) => evenWidths(width, terminalFontFamily(name)));
+}
+
+/**
  * The page's web font families that draw monospaced text, such as the
  * JetBrains Mono the app bundles: each is loaded, then its narrow and wide
  * letters are measured.
@@ -107,11 +124,7 @@ export async function webMonospaceFamilies(): Promise<string[]> {
     if (!name || cleanFamily(name) !== name) continue;
     try { await fonts.load(`16px "${name}"`); } catch { continue; }
     // A face that did not load falls back to serif, which is not monospaced
-    const even = withProbe((width) => {
-      const narrow = width('iiiiiiiiii', `"${name}", serif`);
-      return narrow > 0 && narrow === width('WWWWWWWWWW', `"${name}", serif`);
-    });
-    if (even) found.push(name);
+    if (withProbe((width) => evenWidths(width, `"${name}", serif`))) found.push(name);
   }
   return found;
 }

@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, normalizeTerminalFont, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies, whenFontLoads } from './terminalFont';
+import { DEFAULT_TERMINAL_FONT, TERMINAL_FONT_FALLBACK, cleanFamily, cleanSize, fontAvailable, fontMonospaced, normalizeTerminalFont, offeredFamilies, terminalFontFamily, useTerminalFont, webMonospaceFamilies, whenFontLoads } from './terminalFont';
 
 describe('the terminal font setting', () => {
   beforeEach(() => { useTerminalFont.getState().reset(); });
@@ -77,6 +77,25 @@ describe('whether a font can be drawn', () => {
     expect(fontAvailable('')).toBe(true);
   });
 
+});
+
+describe('whether a terminal draws a family monospaced', () => {
+  afterEach(() => { vi.restoreAllMocks(); });
+
+  it('says no for an installed proportional family, yes for a monospaced or missing one, and cannot tell without layout', () => {
+    expect(fontMonospaced('Arial')).toBeNull();
+    // Arial draws i narrower than W, Fira Code every letter alike; a missing family falls back to the default list
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const first = this.style.fontFamily.split(',')[0].trim().replace(/^"|"$/g, '');
+      const each = first === 'Arial' ? (c: string) => (c === 'i' ? 3 : 9) : first === 'Fira Code' ? () => 7 : () => 6;
+      return { width: [...this.textContent ?? ''].reduce((sum, c) => sum + each(c), 0) } as DOMRect;
+    });
+    expect(fontMonospaced('Arial')).toBe(false);
+    expect(fontMonospaced('Fira Code')).toBe(true);
+    expect(fontMonospaced('Nope Sans')).toBe(true);
+    expect(fontMonospaced('')).toBe(true);
+    expect(document.body.querySelector('[aria-hidden="true"]')).toBeNull();
+  });
 });
 
 describe('the names Settings offers', () => {
