@@ -2,9 +2,9 @@
 //! decisions the service already makes, so that a waiter (MCR-294) can pin a
 //! number and learn of at least one qualifying entry into `idle`, `waiting` or
 //! `exited` after it. The design, its decisions D1 to D6 and what it does not
-//! cover (N1 to N21) are in docs/ARCHITECTURE.md, "State sequence numbers
-//! (MCR-293)". Nothing here decides anything main decides: the numbering pass
-//! runs after `trim` and reads what the writers did.
+//! cover (N1 to N21) are in docs/architecture/sequence-numbers.md. Nothing here
+//! decides anything main decides: the numbering pass runs after `trim` and
+//! reads what the writers did.
 //!
 //! A child module of `harness`, so that it reads the store's own fields.
 
