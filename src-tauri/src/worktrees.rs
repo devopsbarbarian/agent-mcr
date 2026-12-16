@@ -59,21 +59,24 @@ pub struct Managed {
 /// missing or cannot be read (a volume that went away), a file in it cannot
 /// be read, or Git did not start or answer. Any other is a finding: changes,
 /// unpushed commits, another owner, Git's own refusal (MCR-233 review, P3 1).
+/// `gone`: the finding that the folder was removed while its repository
+/// stayed, so there is no checkout to keep.
 #[derive(Debug)]
 pub struct Fault {
     pub why: String,
     pub unread: bool,
+    pub gone: bool,
 }
 
 impl Fault {
     fn unread(why: impl Into<String>) -> Self {
-        Self { why: why.into(), unread: true }
+        Self { why: why.into(), unread: true, gone: false }
     }
 }
 
 impl From<String> for Fault {
     fn from(why: String) -> Self {
-        Self { why, unread: false }
+        Self { why, unread: false, gone: false }
     }
 }
 
@@ -606,6 +609,14 @@ impl Managed {
         self.remove(deadline, None)
     }
 
+    /// Whether Git itself has no entry for this checkout any more, as after
+    /// `git worktree remove`. A folder that is only away (its volume is not
+    /// there, or somebody deleted it) leaves the entry in the repository
+    pub fn unregistered(&self) -> bool {
+        fs::symlink_metadata(&self.repo).is_ok_and(|m| m.is_dir())
+            && fs::symlink_metadata(&self.admin).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
+    }
+
     fn remove(&self, deadline: Instant, rollback_head: Option<&str>) -> Result<u64, Fault> {
         self.verify_owner(deadline)?;
         let head = self.check_checkout(deadline)?;
@@ -799,7 +810,7 @@ impl Managed {
             Err(fault) if fs::symlink_metadata(&self.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound)
                 && fs::symlink_metadata(&self.repo).is_ok_and(|m| m.is_dir()) =>
             {
-                return Err(format!("the worktree folder is gone ({fault})").into());
+                return Err(Fault { why: format!("the worktree folder is gone ({fault})"), unread: false, gone: true });
             }
             path => path?,
         };
@@ -1360,7 +1371,7 @@ pub mod tests {
         fs::rename(&repo, &moved_repo).unwrap();
         fs::rename(parent.join("wt"), &moved_wt).unwrap();
         let fault = away.cleanup(deadline()).unwrap_err();
-        assert!(fault.unread, "{fault}");
+        assert!(fault.unread && !fault.gone, "{fault}");
         fs::rename(&moved_repo, &repo).unwrap();
         fs::rename(&moved_wt, parent.join("wt")).unwrap();
         // A folder that cannot be read: nothing was found either, and once it can, it is checked
@@ -1380,10 +1391,10 @@ pub mod tests {
         let dirty = make(&repo, json!({"repo": repo, "branch": "dirty", "base": "main"})).keep();
         fs::write(dirty.path.join("untracked"), "work").unwrap();
         let fault = dirty.cleanup(deadline()).unwrap_err();
-        assert!(!fault.unread && fault.why.contains("untracked"), "{fault}");
+        assert!(!fault.unread && !fault.gone && fault.why.contains("untracked"), "{fault}");
         fs::remove_dir_all(&dirty.path).unwrap();
         let fault = dirty.cleanup(deadline()).unwrap_err();
-        assert!(!fault.unread && fault.why.contains("the worktree folder is gone"), "{fault}");
+        assert!(!fault.unread && fault.gone && fault.why.contains("the worktree folder is gone"), "{fault}");
     }
 
     /// Every hook event Git 2.54 knows (githooks(5)), so a lifecycle step
