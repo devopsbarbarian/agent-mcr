@@ -707,7 +707,7 @@ it('draws a published reference as a button only when its publisher\'s folder re
   // A click names the place, the stamp and the index; the question shows the reference with what the service read
   await act(async () => ([...host.querySelectorAll('[data-track="store"] .ck-track-body .ck-ref')].find(b => b.textContent === '#88') as HTMLButtonElement).click()); await flush();
   const dialog = document.querySelector('[role="alertdialog"]')!;
-  expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['#88', 'github.com', '/lambda-house/agent-mcr/issues/88', '(none)']);
+  expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['github.com', '/lambda-house/agent-mcr/issues/88', '(none)', '#88']);
   expect(dialog.querySelector('.ck-link-warn')).toBeNull();
   expect((document.activeElement as HTMLElement).textContent).toBe('Cancel');
   expect(dialog.textContent).toContain('the address is what Settings → Links names for it');
@@ -727,4 +727,49 @@ it('draws a published reference as a button only when its publisher\'s folder re
     ['b1', 'store', stamp, 'ref_link', 3, 'track', undefined], ['b1', 'n1', 12, 'ref_link', 0, 'need', undefined],
   ]);
   useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } });
+});
+
+/** What the link question holds, from top to bottom */
+const questionOrder = (dialog: Element) => [...dialog.querySelectorAll('.ui-dialog__body *')].flatMap(e =>
+  e.matches('.ck-link-warn') ? ['warning'] : e.matches('dt') ? [e.textContent] : e.matches('p') ? ['explanation'] : []);
+
+/** Clicks the one reference of a need and gives the question back */
+const askReference = async (text: string, link: { href: string; host: string; path: string; query: string; known: boolean }, written: boolean) => {
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, tracks: [], actions: [{ id: 'n1', title: 'Which?', kind: 'decision', by: 'b1', need: true, options: ['a', 'b'], refs: [text], risk: 'reversible', updated: 12 }] });
+  vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ link, written, question: 1 });
+  await show();
+  await act(async () => (host.querySelector('[data-action="n1"] .ck-ref') as HTMLButtonElement).click()); await flush();
+  return document.querySelector('[role="alertdialog"]')!;
+};
+
+it('never shows an address an agent wrote as it wrote it: a look-alike host is read as the parser reads it, under the warning (MCR-457)', async () => {
+  // A Cyrillic letter for the i, then wide characters to the limit, which would fill the question
+  const start = 'https://g\u0456thub.com/lambda-house/agent-mcr/pull/135';
+  const raw = start + '宽'.repeat(500 - start.length);
+  const url = new URL(raw);
+  expect(url.hostname).toMatch(/^xn--/);
+  const dialog = await askReference(raw, { href: url.href, host: url.hostname, path: url.pathname, query: '', known: false }, true);
+  expect(questionOrder(dialog)).toEqual(['warning', 'Host', 'Path', 'Query', 'explanation']);
+  expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual([url.hostname, url.pathname, '(none)']);
+  // Not as text, nor in an attribute
+  for (const agents of [raw, start, 'g\u0456thub', '宽']) expect(dialog.outerHTML).not.toContain(agents);
+  expect(dialog.querySelector('.ck-link-warn')!.textContent).toContain('or it names a site or project Settings → Links does not name');
+  expect(dialog.textContent).toContain('An agent wrote this address.');
+});
+
+it('shows a short form below where it goes, and the warning above both (MCR-457)', async () => {
+  useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [{ folder: '/work', kind: 'github', url: 'https://github.com/lambda-house/agent-mcr' }] } });
+  const dialog = await askReference('other/repo#7', { href: 'https://github.com/other/repo/issues/7', host: 'github.com', path: '/other/repo/issues/7', query: '', known: false }, false);
+  expect(questionOrder(dialog)).toEqual(['warning', 'Host', 'Path', 'Query', 'Reference', 'explanation']);
+  expect([...dialog.querySelectorAll('.ck-link dd')].map(d => d.textContent)).toEqual(['github.com', '/other/repo/issues/7', '(none)', 'other/repo#7']);
+  useReferenceLinks.getState().loaded({ settings: { jira: [], repos: [] } });
+});
+
+it('puts the warning above the host for an action\'s link too, where a long path cannot push it away (MCR-457)', async () => {
+  const path = `/${'a'.repeat(400)}`;
+  vi.mocked(harnessApi.cockpit).mockResolvedValue({ ...doc, actions: [{ id: 'pr', title: 'Read the PR', kind: 'external', by: 'b1', where: { url: `https://example.com${path}` }, updated: 9 }] });
+  vi.mocked(harnessApi.cockpitAct).mockResolvedValue({ link: { href: `https://example.com${path}`, host: 'example.com', path, query: '', known: false } });
+  await show();
+  await act(async () => ([...host.querySelectorAll('[data-action="pr"] button.ck-do')].find(b => b.textContent === 'Open link…') as HTMLButtonElement).click()); await flush();
+  expect(questionOrder(document.querySelector('[role="alertdialog"]')!)).toEqual(['warning', 'Host', 'Path', 'Query', 'explanation']);
 });

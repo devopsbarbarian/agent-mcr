@@ -66,6 +66,17 @@ impl AskedRefs {
 /// forgotten, and its Open says to click again
 const MAX_ASKED_REFS: usize = 32;
 
+/// The address `ref_open` opens: that of `link`, the service's answer now, if
+/// it is in every part what the question showed (host, path, query and whether
+/// it warned). Anything else is refused
+fn still_shown<'a>(shown: &Value, link: &'a Value) -> Result<&'a str, String> {
+    let href = link["href"].as_str().ok_or("The service named no link")?;
+    if link != shown {
+        return Err("The address changed since you were asked (Settings → Links): click the reference again".into());
+    }
+    Ok(href)
+}
+
 /// Whether a session's input box may hold text the person typed and has not
 /// sent, told from the keys `terminal_input` writes (MCR-85): the harness
 /// service types notices and tasks into idle sessions and never sees a key, so
@@ -1071,11 +1082,7 @@ pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, 
                 let again = "Click the reference again: its question is no longer known here";
                 let shown = runner::lock(&asked).answer(question, &key).ok_or(again)?;
                 let link = reference()?["link"].clone();
-                let href = link["href"].as_str().ok_or("The service named no link")?;
-                // Host, path, query and the warning as the question showed them
-                if link != shown {
-                    return Err("The address changed since you were asked (Settings → Links): click the reference again".into());
-                }
+                let href = still_shown(&shown, &link)?;
                 app.opener().open_url(href, None::<&str>).map_err(|e| format!("The link could not be opened: {e}"))?;
                 Ok(json!({ "opened": link["host"] }))
             }
@@ -2779,5 +2786,25 @@ mod tests {
         assert_eq!(asked.shown.len(), MAX_ASKED_REFS);
         assert_eq!(asked.answer(Some(numbers[1]), "k1"), None);
         assert_eq!(asked.answer(Some(numbers[2]), "k2"), Some(json!(2)));
+    }
+
+    /// `ref_open` opens the link the question showed and no other (MCR-457)
+    #[test]
+    fn a_reference_opens_only_while_its_link_is_the_one_the_question_showed() {
+        let shown = serde_json::to_value(crate::cockpit::web_link("https://github.com/lambda-house/agent-mcr/issues/88?a=1").unwrap()).unwrap();
+        assert_eq!(still_shown(&shown, &shown.clone()), Ok("https://github.com/lambda-house/agent-mcr/issues/88?a=1"));
+        // Each part alone, so that none is left to another's comparison
+        for (part, other) in [("host", json!("example.com")), ("path", json!("/lambda-house/other/issues/88")), ("query", json!("a=2")), ("known", json!(false)), ("href", json!("https://example.com/"))] {
+            let mut now = shown.clone();
+            assert_ne!(now[part], other);
+            now[part] = other;
+            assert!(still_shown(&shown, &now).unwrap_err().contains("The address changed"), "{part}");
+        }
+        // No address: refused, also when the question showed none
+        let mut none = shown.clone();
+        none.as_object_mut().unwrap().remove("href");
+        assert_eq!(still_shown(&shown, &none), Err("The service named no link".into()));
+        assert_eq!(still_shown(&none, &none), Err("The service named no link".into()));
+        assert!(still_shown(&shown, &Value::Null).is_err());
     }
 }

@@ -61,20 +61,27 @@ function Stale({ marks }: { marks: string[] }) {
  * service's parser read them. In the page's body, not in the row: a column of
  * the panel is a container (MCR-105), and a container boxes in what is fixed
  * inside it, so the question could land out of sight.
+ *
+ * The warning and the host come first: a long path scrolls, and must not push
+ * them out of view. An address the agent wrote is never shown as it wrote it,
+ * as a look-alike host (a Cyrillic letter in `github.com`) would be read for
+ * the real one; only a short form is (at most 40 plain characters), below the
+ * parser's parts.
  */
 function LinkQuestion({ link, from, reference, written, onCancel, onOpen }: { link: CockpitLink; from: string; reference?: string; written?: boolean; onCancel: () => void; onOpen: () => void }) {
+  const short = reference !== undefined && !written;
   return createPortal(
     <ConfirmDialog title="Open this link in your browser?" confirmLabel="Open link" cancelIsDefault onCancel={onCancel} onConfirm={onOpen}>
+      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a site or project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
       <dl className="ck-link">
-        {reference !== undefined && <><dt>Reference</dt><dd>{reference}</dd></>}
         <dt>Host</dt><dd>{link.host}</dd>
         <dt>Path</dt><dd>{link.path || '/'}</dd>
         <dt>Query</dt><dd>{link.query || '(none)'}</dd>
+        {short && <><dt>Reference</dt><dd>{reference}</dd></>}
       </dl>
-      {reference !== undefined && !written
+      {short
         ? <p>{from ? `Published ${from}.` : ''} An agent wrote this reference; the address is what Settings → Links names for it in that session's folder. It acts with what your browser is signed in to.</p>
         : <p>{from ? `Published ${from}.` : ''} An agent wrote this address. A link can carry data out in its path or query, and it acts with what your browser is signed in to.</p>}
-      {!link.known && <p className="ck-link-warn" role="alert">Look twice: this host is not on your list of known hosts, or the path is one where you sign in, grant an app access or change an account{reference !== undefined ? ', or it names a site or project Settings → Links does not name' : ''}. Open it only if you know this address and expected it.</p>}
     </ConfirmDialog>,
     document.body,
   );
