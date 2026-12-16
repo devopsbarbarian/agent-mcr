@@ -5,7 +5,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { useEffect, useMemo } from 'react';
 import { create } from 'zustand';
 import { HARNESS_PREFERENCES_CHANGED } from './harness';
-import { referenceMatcher, rulesFor, type ReferenceMatcher, type ReferenceSettings, type RepoKind } from './terminalLinks';
+import { referenceFor, referenceMatcher, rulesFor, type ReferenceMatcher, type ReferenceRules, type ReferenceSettings, type RepoKind } from './terminalLinks';
 
 /** `error`: reference-links.json is there but not valid; `settings` is then empty, and a save replaces the file */
 export interface ReferenceRead { settings: ReferenceSettings; error?: string }
@@ -67,4 +67,31 @@ export function useReferenceMatchers(): (cwd: string) => ReferenceMatcher | null
       return made.get(cwd) ?? null;
     };
   }, [settings]);
+}
+
+/**
+ * For the cockpit and the Board (MCR-457): the address a whole reference
+ * opens under the setting of a session's folder, or null. `cwd` is the folder
+ * of the session that wrote the text (for the Supervisor's part, the
+ * Supervisor session's); no folder, no link. The terminal's resolver, so a
+ * reference opens the same address wherever it is shown.
+ */
+export function useReferenceResolver(): (token: string, cwd: string | undefined) => string | null {
+  const settings = useReferenceLinks(s => s.settings);
+  useEffect(() => { watch(); }, []);
+  return useMemo(() => {
+    const made = new Map<string, ReferenceRules>();
+    return (token: string, cwd: string | undefined) => {
+      if (!cwd || (!settings.jira.length && !settings.repos.length)) return null;
+      if (!made.has(cwd)) made.set(cwd, rulesFor(cwd, settings));
+      return referenceFor(token, made.get(cwd)!);
+    };
+  }, [settings]);
+}
+
+/** The rules of one session's folder for a Live row (MCR-457), or null when the setting names nothing. */
+export function useReferenceRules(cwd: string): ReferenceRules | null {
+  const settings = useReferenceLinks(s => s.settings);
+  useEffect(() => { watch(); }, []);
+  return useMemo(() => (settings.jira.length || settings.repos.length ? rulesFor(cwd, settings) : null), [settings, cwd]);
 }

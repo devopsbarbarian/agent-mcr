@@ -561,6 +561,13 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .hs-wait { display: inline-flex; align-items: center; gap: 4px; color: var(--text-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-wait.overdue { color: var(--warn); }
 /* MCR-427: the work items a session holds or works on, text only */
+/* A Live row's references (MCR-457): links on a line of their own after the row's button, never inside it */
+.hs-list p.hs-row-refs { flex: 0 0 calc(100% - 22px); display: flex; flex-wrap: wrap; gap: 2px 8px; margin: 0 0 4px 22px; min-width: 0; font-size: 10.5px; }
+.hs-row-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.hs-row-ref-failed { color: var(--danger); }
+/* Session details → Tickets: each key a whole click target, the list wraps instead of clipping (review of efec9c5) */
+.hs-stats dd.hs-stats-tickets { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 0 4px; white-space: normal; overflow: visible; }
+.hs-ticket { white-space: nowrap; }
 .hs-work-refs { display: block; color: var(--text-muted); font-size: 10px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .hs-preview { padding: 0 4px; border: 1px solid var(--line); border-radius: 7px; color: var(--text-muted); font-size: 9px; font-weight: 500; }
 /* Feature channels (features.rs): a badge beside a feature's or an agent's name, the preset choice, a surface that is off */
@@ -610,6 +617,10 @@ textarea.hs-local-ids { resize: vertical; line-height: 1.4; }
 .ck-kind { color: var(--text-muted); font-size: 11px; }
 .session-cockpit .ck-session, .ck-session { padding: 0; border: 0; background: transparent; color: var(--accent); font-size: 12px; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; white-space: nowrap; height: auto; min-width: 0; max-width: 100%; overflow: hidden; text-overflow: ellipsis; padding-bottom: 2px; }
 .ck-session.gone, .ck-session.you { color: var(--text-muted); text-decoration: none; cursor: default; }
+/* A reference a session published that opens (MCR-457): a link-style button of its own, the address in its title */
+.ck-ref { padding: 0; border: 0; background: transparent; color: var(--accent); font: inherit; text-decoration: underline; text-underline-offset: 2px; cursor: pointer; height: auto; min-width: 0; }
+.ck-ref:disabled { cursor: default; opacity: .6; }
+.ck-ref.ck-ref-more { color: var(--text-muted); }
 .ck-live { padding: 0 6px; border: 1px solid var(--line); border-radius: 8px; font-size: 10.5px; color: var(--text-muted); white-space: nowrap; }
 .ck-live::before { content: ''; display: inline-block; width: 5px; height: 5px; margin-right: 4px; border-radius: 50%; background: currentColor; vertical-align: middle; }
 .ck-live.late { color: var(--danger); border-color: var(--danger-line); }

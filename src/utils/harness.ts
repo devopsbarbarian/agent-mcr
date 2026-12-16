@@ -552,6 +552,8 @@ export interface CockpitAction {
   unclickable?: ('say' | 'options' | 'url' | 'command')[];
   /** The action form of a need asked with `report` (MCR-124): a click names the need, and the service resolves it */
   need?: boolean;
+  /** A need's references, in its order: a click names one by its index (MCR-457) */
+  refs?: string[];
   /**
    * From the service, never published. `reportOpen`: it names a report in
    * `source`, and whether that report is still open. The rest is what the
@@ -575,8 +577,14 @@ export interface CockpitLive {
 /** A link as the service's parser reads it: what the question shows and what is opened (MCR-97). */
 export interface CockpitLink { href: string; host: string; path: string; query: string; known: boolean }
 /** What a click in the cockpit asks for. `open` opens the link the service names for that action. */
-export type CockpitAct = 'place' | 'choose' | 'ask' | 'link' | 'open' | 'copy';
-export interface CockpitActed { placed?: string; link?: CockpitLink; opened?: string; copied?: boolean }
+export type CockpitAct = 'place' | 'choose' | 'ask' | 'link' | 'open' | 'copy' | 'ref_link' | 'ref_open';
+/** Where a reference sits that a click names by its place (MCR-457): `option` is its index there */
+export type CockpitRefOn = 'track' | 'item' | 'need';
+export interface CockpitActed { placed?: string; link?: CockpitLink; opened?: string; copied?: boolean;
+  /** `ref_link` (MCR-457): the agent wrote the address itself, rather than the setting building it */
+  written?: boolean;
+  /** `ref_link`: the question's number, which its `ref_open` sends back */
+  question?: number }
 
 /** What the service knows of a session the cockpit names. The details only where the reader may see them. */
 export interface CockpitSession {
@@ -959,7 +967,7 @@ export const harnessApi = {
    * the panel showed, and for `choose` the option's place in the list. No text,
    * session, link or command is ever sent from the page; the service takes them from its store.
    */
-  cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null }),
+  cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number, on?: CockpitRefOn, question?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null, on: on ?? null, question: question ?? null }),
   /** Copy as task (MCR-125 v0): the instruction and the excerpt as one task text on the clipboard. Starts and stores nothing */
   copyAsTask: (source: string, instruction: string, excerpt: string) => invoke<void>('harness_copy_as_task', { source, instruction, excerpt }),
   /**

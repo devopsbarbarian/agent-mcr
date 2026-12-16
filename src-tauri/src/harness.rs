@@ -153,7 +153,7 @@ A peer in your folder may be changing the same files. Take its role into account
 ## Say what you are doing
 - `set_status` when you start a piece of work and when it changes. Peers and the operator read it in the session list. Change `role` only when your part really changes.
 - When you name another session for the operator (one they must look at or act in), write it as `mcr:<id>` with its name after it, not as a bare id: the app shows that pointer as a link that opens the session.
-- Name a ticket, a pull or merge request, an issue and a commit in the short forms `whoami` lists under `references` (`MCR-417`, `#88`, a short commit hash), each standing alone: the app shows those to the operator as links in your terminal, so a long address is not needed there. Where your text goes elsewhere (a report, a cockpit, a Jira comment, a pull request, Slack), write the full address, built as `references` shows. No `references` in `whoami`: nothing is set, so write addresses.
+- Name a ticket, a pull or merge request, an issue and a commit in the short forms `whoami` lists under `references` (`MCR-417`, `#88`, a short commit hash), each standing alone: the app shows those to the operator as links in your terminal, so a long address is not needed there, nor in the `refs` of a cockpit you publish, which the cockpit shows as links too. Where your text goes elsewhere (a report, the rest of a cockpit, a Jira comment, a pull request, Slack), write the full address, built as `references` shows. No `references` in `whoami`: nothing is set, so write addresses.
 
 ## Reach a peer
 - By name or id, with these tools only. They work for every agent kind and are recorded; other messaging between sessions is not.
@@ -7832,6 +7832,26 @@ impl Harness {
         }
     }
 
+    /// A click on a reference in the cockpit (MCR-457): the ids name it, the
+    /// store gives its text and the folder of the session that published it,
+    /// and the person's setting, read with the store unlocked, its address.
+    /// Answers the link's parts as `cockpit_act` does; opens nothing.
+    #[allow(clippy::too_many_arguments)]
+    fn cockpit_ref(&self, root: Option<String>, by: &str, on: cockpit::RefOn, id: &str, updated: u64, index: usize) -> Result<Value, String> {
+        let (token, cwd) = {
+            let store = lock(&self.store);
+            let mut facts = store.cockpit_facts(now_ms());
+            facts.root = root;
+            let (session, token) = store.cockpit.reference(by, on, id, updated, index, &facts)?;
+            let cwd = store.sessions.get(&session).map(|t| t.cwd.clone()).unwrap_or_default();
+            (token, cwd)
+        };
+        let settings = crate::reference_links::Settings::load(&self.dir);
+        let link = cockpit::reference_link(&settings, Path::new(&cwd), &token)?;
+        // Whether the agent wrote the address itself or the setting built it: the question says which
+        Ok(json!({ "link": link, "written": token.starts_with("https://") }))
+    }
+
     /// Why a line cannot be placed in a session's input box now, by what the
     /// store knows: it must be an agent that is idle by its own word, asks
     /// nothing, has no line of the operator's, and has nothing on its way.
@@ -10658,6 +10678,31 @@ impl Harness {
                 };
                 let root = Self::root_of(&self.sessions()?);
                 self.cockpit_act(root, req["by"].as_str().ok_or("by is required")?, req["id"].as_str().ok_or("id is required")?, req["updated"].as_u64().ok_or("updated is required")?, act)
+            }
+            // A click on a reference in the panel (MCR-457): ids and a place
+            // in a list; the text and the folder come from the store
+            "cockpit_ref" => {
+                let on = match req["on"].as_str() {
+                    Some("track") => cockpit::RefOn::Track,
+                    Some("item") => cockpit::RefOn::Item,
+                    Some("need") => cockpit::RefOn::Need,
+                    _ => return Err("on is track, item or need".into()),
+                };
+                let index = req["option"].as_u64().and_then(|n| usize::try_from(n).ok()).ok_or("option is required")?;
+                let by = req["by"].as_str().ok_or("by is required")?;
+                // Which Supervisor runs, only for a reference of the root part, from
+                // the runner's list as it is: no reconciling, so a click writes no
+                // state file under the store's lock (review of 63e70f2)
+                let root = if by == cockpit::ROOT {
+                    let mut list = self.runner(json!({"op": "list"}))?;
+                    match list["sessions"].take() {
+                        Value::Array(sessions) => Self::root_of(&sessions),
+                        _ => return Err("The runner did not return its session list".into()),
+                    }
+                } else {
+                    None
+                };
+                self.cockpit_ref(root, by, on, req["id"].as_str().ok_or("id is required")?, req["updated"].as_u64().ok_or("updated is required")?, index)
             }
             // The human left a note for the sessions: for one folder, or for all
             "note_post" => {
@@ -17185,7 +17230,7 @@ mod tests {
         // A session named for the operator is written as the pointer the app links (MCR-82)
         assert!(body.contains("write it as `mcr:<id>` with its name after it, not as a bare id"));
         // A ticket, a request and a commit are written in the forms the app links (MCR-455)
-        assert!(body.contains("in the short forms `whoami` lists under `references`") && body.contains("write the full address"));
+        assert!(body.contains("in the short forms `whoami` lists under `references`") && body.contains("write the full address") && body.contains("nor in the `refs` of a cockpit you publish"));
         // Every tool the note and the guides name exists
         let tools = agent_tools();
         let names: Vec<&str> = tools["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
@@ -23753,6 +23798,51 @@ mod tests {
         }
         assert!(harness.tool("cockpit_act", &json!({"by": "lead", "id": "word", "updated": stamp, "act": "place"})).is_err());
         assert!(harness.agent_tool("lead", "cockpit_act", &json!({"by": "lead", "id": "word", "updated": stamp, "act": "place"})).is_err());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_click_on_a_cockpit_reference_resolves_it_in_the_publishers_folder() {
+        let (dir, harness, stamp) = clickable("cockpit-ref");
+        // Absolute folders on every system (a Windows folder has a drive): below the test's own folder
+        let (mcr, other) = (dir.join("work").join("mcr"), dir.join("work").join("other"));
+        let path = |p: &Path| p.to_string_lossy().into_owned();
+        harness.update(|s| {
+            s.sessions.get_mut("lead").unwrap().cwd = path(&mcr.join("wt").join("lane"));
+            s.sessions.get_mut("ex").unwrap().cwd = path(&other);
+            let facts = s.cockpit_facts(stamp);
+            s.cockpit.patch(&cockpit::Who { id: "lead", root: false }, &facts, &json!({"track": {"id": "t", "refs": ["#88", "MCR-457", "https://github.com/lh/other/pull/9"]}}), stamp).unwrap();
+        });
+        let click = |index: usize| harness.cockpit_ref(None, "lead", cockpit::RefOn::Track, "t", stamp, index);
+        // Nothing set: no address, and nothing typed or opened
+        assert!(click(0).unwrap_err().contains("names no address"));
+        std::fs::create_dir_all(&dir).unwrap();
+        crate::reference_links::Settings {
+            jira: vec![crate::reference_links::Jira { site: "https://teob.atlassian.net".into(), projects: vec!["MCR".into()] }],
+            repos: vec![
+                crate::reference_links::Repo { folder: path(&mcr), kind: crate::reference_links::Kind::Github, url: "https://github.com/lambda-house/agent-mcr".into() },
+                crate::reference_links::Repo { folder: path(&other), kind: crate::reference_links::Kind::Github, url: "https://github.com/lh/other".into() },
+            ],
+        }
+        .save(&dir)
+        .unwrap();
+        // The publisher's folder (`lead`), not the track's lead (`ex`)
+        let out = click(0).unwrap();
+        assert_eq!((out["link"]["href"].as_str(), out["link"]["known"].as_bool(), &out["written"]), (Some("https://github.com/lambda-house/agent-mcr/issues/88"), Some(true), &json!(false)));
+        assert_eq!(click(1).unwrap()["link"]["href"], "https://teob.atlassian.net/browse/MCR-457");
+        // An address the agent wrote is said to be one
+        let written = click(2).unwrap();
+        assert_eq!((written["link"]["href"].as_str(), written["link"]["known"].as_bool(), &written["written"]), (Some("https://github.com/lh/other/pull/9"), Some(true), &json!(true)));
+        assert!(click(3).unwrap_err().contains("no such reference"));
+        assert!(harness.cockpit_ref(None, "lead", cockpit::RefOn::Track, "t", stamp + 1, 0).unwrap_err().contains("published again"));
+        assert!(harness.control(&json!({"op": "cockpit_ref", "by": "lead", "on": "lane", "id": "t", "updated": stamp, "option": 0})).unwrap_err().contains("on is"));
+        assert!(typed_so_far(&harness).is_empty());
+        // No agent can click a reference either
+        for catalog in [supervisor_tools(), agent_tools()] {
+            assert!(!catalog["tools"].as_array().unwrap().iter().any(|t| t["name"].as_str().unwrap_or("").contains("cockpit_ref")));
+        }
+        assert!(harness.tool("cockpit_ref", &json!({"by": "lead", "on": "track", "id": "t", "updated": stamp, "option": 0})).is_err());
+        assert!(harness.agent_tool("lead", "cockpit_ref", &json!({"by": "lead", "on": "track", "id": "t", "updated": stamp, "option": 0})).is_err());
         let _ = std::fs::remove_dir_all(&dir);
     }
 
