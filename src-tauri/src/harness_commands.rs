@@ -28,6 +28,53 @@ pub struct HarnessState {
     told: Told,
     /// Sessions whose input box may hold a line the person has not sent (MCR-85)
     drafts: std::sync::Arc<Mutex<BTreeMap<String, Draft>>>,
+    /// The address each cockpit reference question showed (MCR-457):
+    /// `ref_open` opens only that one
+    asked_refs: std::sync::Arc<Mutex<AskedRefs>>,
+}
+
+/// The reference questions the page shows, each by a number of its own, used
+/// once: two questions for the same reference (two panels, or a click again
+/// after Settings → Links changed) are two entries, so an Open never opens
+/// what another question showed (review of c712990)
+#[derive(Default)]
+struct AskedRefs {
+    next: u64,
+    /// Question → (the reference's ids, the link it showed)
+    shown: BTreeMap<u64, (String, Value)>,
+}
+
+impl AskedRefs {
+    /// A new question for the reference `key` that showed `link`: its number. The oldest go past `MAX_ASKED_REFS`.
+    fn ask(&mut self, key: String, link: Value) -> u64 {
+        while self.shown.len() >= MAX_ASKED_REFS {
+            self.shown.pop_first();
+        }
+        self.next += 1;
+        self.shown.insert(self.next, (key, link));
+        self.next
+    }
+
+    /// What `question` showed, once, if it was asked for the reference `key`
+    fn answer(&mut self, question: Option<u64>, key: &str) -> Option<Value> {
+        let (asked_for, shown) = self.shown.remove(&question?)?;
+        (asked_for == key).then_some(shown)
+    }
+}
+
+/// At most this many reference questions are remembered; the oldest is
+/// forgotten, and its Open says to click again
+const MAX_ASKED_REFS: usize = 32;
+
+/// The address `ref_open` opens: that of `link`, the service's answer now, if
+/// it is in every part what the question showed (host, path, query and whether
+/// it warned). Anything else is refused
+fn still_shown<'a>(shown: &Value, link: &'a Value) -> Result<&'a str, String> {
+    let href = link["href"].as_str().ok_or("The service named no link")?;
+    if link != shown {
+        return Err("The address changed since you were asked (Settings → Links): click the reference again".into());
+    }
+    Ok(href)
 }
 
 /// Whether a session's input box may hold text the person typed and has not
@@ -1007,13 +1054,38 @@ pub async fn harness_cockpit(session: Option<String>) -> Result<Value, String> {
 /// * `open`: asks the service for the same link again and opens the
 ///   parser's own serialisation in the browser. Answers `{opened: host}`.
 /// * `copy`: puts the stored command on the clipboard. Answers `{copied: true}`.
+/// * `ref_link`, `ref_open` (MCR-457): as `link` and `open`, for a reference
+///   on a track, an item or a need (`on`; `option` is its place in the
+///   list). The service builds its address from the person's setting, which
+///   has no stamp: `ref_link` answers a `question` number, and `ref_open`
+///   with it opens only the link that question showed, for the same ids, and
+///   only if the service answers it again (review c19520, P3-1).
 #[tauri::command]
-pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, HarnessState>, by: String, id: String, updated: u64, act: String, option: Option<u64>) -> Result<Value, String> {
+#[allow(clippy::too_many_arguments)]
+pub async fn harness_cockpit_act(app: tauri::AppHandle, state: tauri::State<'_, HarnessState>, by: String, id: String, updated: u64, act: String, option: Option<u64>, on: Option<String>, question: Option<u64>) -> Result<Value, String> {
     use tauri_plugin_opener::OpenerExt;
     let drafts = state.drafts.clone();
+    let asked = state.asked_refs.clone();
     blocking(move || {
         let ask = |act: &str| service(json!({"op": "cockpit_act", "by": by, "id": id, "updated": updated, "act": act, "option": option}));
+        let reference = || service(json!({"op": "cockpit_ref", "by": by, "on": on, "id": id, "updated": updated, "option": option}));
+        let key = json!([by, on, id, updated, option]).to_string();
         match act.as_str() {
+            "ref_link" => {
+                let found = reference()?;
+                let link = found["link"].clone();
+                link["href"].as_str().ok_or("The service named no link")?;
+                let question = runner::lock(&asked).ask(key, link.clone());
+                Ok(json!({ "link": link, "written": found["written"].as_bool().unwrap_or(false), "question": question }))
+            }
+            "ref_open" => {
+                let again = "Click the reference again: its question is no longer known here";
+                let shown = runner::lock(&asked).answer(question, &key).ok_or(again)?;
+                let link = reference()?["link"].clone();
+                let href = still_shown(&shown, &link)?;
+                app.opener().open_url(href, None::<&str>).map_err(|e| format!("The link could not be opened: {e}"))?;
+                Ok(json!({ "opened": link["host"] }))
+            }
             "place" | "choose" | "ask" => {
                 let out = ask(&act)?;
                 // The box now holds text no key of the person's put there: the
@@ -2694,5 +2766,45 @@ mod tests {
         assert_eq!(image_extension(b"RIFF\0\0\0\0WEBPVP8 "), Some("webp"));
         assert_eq!(image_extension(b"#!/bin/sh"), None);
         assert!(valid_id("../etc").is_err());
+    }
+
+    /// Two questions open at once keep their own links; each answers once, for its own reference (review of c712990)
+    #[test]
+    fn a_reference_question_answers_once_with_what_it_showed() {
+        let mut asked = AskedRefs::default();
+        let first = asked.ask("a".into(), json!({"href": "https://x.example/1"}));
+        let second = asked.ask("a".into(), json!({"href": "https://x.example/2"}));
+        assert_ne!(first, second);
+        assert_eq!(asked.answer(Some(first), "a"), Some(json!({"href": "https://x.example/1"})));
+        assert_eq!(asked.answer(Some(first), "a"), None);
+        // Another reference's ids, or no number: nothing, and the question is spent
+        assert_eq!(asked.answer(Some(second), "b"), None);
+        assert_eq!(asked.answer(Some(second), "a"), None);
+        assert_eq!(asked.answer(None, "a"), None);
+        // The oldest go first past the limit
+        let numbers: Vec<u64> = (0..MAX_ASKED_REFS + 2).map(|i| asked.ask(format!("k{i}"), json!(i))).collect();
+        assert_eq!(asked.shown.len(), MAX_ASKED_REFS);
+        assert_eq!(asked.answer(Some(numbers[1]), "k1"), None);
+        assert_eq!(asked.answer(Some(numbers[2]), "k2"), Some(json!(2)));
+    }
+
+    /// `ref_open` opens the link the question showed and no other (MCR-457)
+    #[test]
+    fn a_reference_opens_only_while_its_link_is_the_one_the_question_showed() {
+        let shown = serde_json::to_value(crate::cockpit::web_link("https://github.com/lambda-house/agent-mcr/issues/88?a=1").unwrap()).unwrap();
+        assert_eq!(still_shown(&shown, &shown.clone()), Ok("https://github.com/lambda-house/agent-mcr/issues/88?a=1"));
+        // Each part alone, so that none is left to another's comparison
+        for (part, other) in [("host", json!("example.com")), ("path", json!("/lambda-house/other/issues/88")), ("query", json!("a=2")), ("known", json!(false)), ("href", json!("https://example.com/"))] {
+            let mut now = shown.clone();
+            assert_ne!(now[part], other);
+            now[part] = other;
+            assert!(still_shown(&shown, &now).unwrap_err().contains("The address changed"), "{part}");
+        }
+        // No address: refused, also when the question showed none
+        let mut none = shown.clone();
+        none.as_object_mut().unwrap().remove("href");
+        assert_eq!(still_shown(&shown, &none), Err("The service named no link".into()));
+        assert_eq!(still_shown(&none, &none), Err("The service named no link".into()));
+        assert!(still_shown(&shown, &Value::Null).is_err());
     }
 }

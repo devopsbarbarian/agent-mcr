@@ -194,3 +194,23 @@ export function rulesFor(cwd: string, settings: ReferenceSettings): ReferenceRul
   }
   return { jira: settings.jira, repo: repo ? { kind: repo.kind, url: repo.url } : null };
 }
+
+/** Host endings `web_link` in cockpit.rs takes for this machine or a local network */
+const LOCAL_ENDS = ['.local', '.localhost', '.internal', '.lan', '.home', '.test'];
+
+/**
+ * Whether the cockpit would open this address: the shape `web_link` in
+ * cockpit.rs takes (https, a public host name, no user part, port or
+ * fragment, at most 500 characters). The panel draws a button only for such
+ * an address, so a click that can only be refused is not offered (review
+ * 19520, MCR-457). It decides nothing: the service checks again at the click.
+ */
+export function cockpitOpens(address: string): boolean {
+  if ([...address].length > 500 || /[\s\p{Cc}]/u.test(address)) return false;
+  let url: URL;
+  try { url = new URL(address); } catch { return false; }
+  if (url.protocol !== 'https:' || url.username || url.password || url.port || url.hash || address.includes('#')) return false;
+  const host = url.hostname.replace(/\.+$/, '').toLowerCase();
+  if (!host || host.startsWith('[') || host === 'localhost' || !host.includes('.') || LOCAL_ENDS.some(end => host.endsWith(end))) return false;
+  return !host.split('.').every(label => /^[0-9]*$/.test(label)) && !/^(?:0x[0-9a-f]*|[0-9]+)$/i.test(host.split('.').pop() ?? '');
+}

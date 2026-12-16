@@ -14,11 +14,20 @@
 - A task given to a session that is still starting now waits until Agent MCR has recorded the session, so it is no longer typed too early or into another Codex conversation. A session whose start was never recorded gets no task: the Supervisor is told to end it and start a new one. A task is also refused when the session ends or asks for permission just before it is queued (MCR-465).
 - A task, a message notice, text typed by the Supervisor or an interrupt that had to wait its turn is no longer sent into a permission prompt that opened in the meantime: a task or a notice waits and is typed once after you answer, the others are refused. When a prompt opens in the quarter second between a text and its Enter, the Enter is not sent: the task fails with "typed but not sent", and the session is held, and says why, until you have looked at its input box. "Clear hold" in the session's row menu ends a hold on an empty box, also without a Supervisor (MCR-339).
 - An executor that an agent starts without naming a folder no longer starts outside the agent's folder when that folder was replaced by a link: the call is refused (MCR-508).
+- Ending an executor now waits up to 5 seconds for its agent to leave, as a restart does. Claude Code often needs about 3 and the wait was 2, so its worktree was left unchecked and its row stayed in Live (MCR-525).
+- A session that was closed or ended by its supervisor no longer shows as "Failed · exited with 129" in Live on macOS and Linux: it shows as ended. A crash still shows as failed (MCR-525).
+- Close session no longer says that a worktree "is kept" when its folder is not there. If Git still lists that worktree, Live says so: it may be on a disk that is away (MCR-525).
 
 ### Codex approval review under an auto-mode root
 
 - In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
 - Implementers, and every session below one, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
+### Links for tickets and pull requests: the cockpit and the Board (Beta)
+
+- A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. A full address an agent wrote is shown as the agent's, with a warning when Settings → Links does not name its site or project. A list shows six references and folds the rest behind **N more**. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
+- A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. **Tickets**, under Usage in the session's Profile pane, links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
+- Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
 
 ## Agent MCR 202612.13.1 (2026-12-13)
 

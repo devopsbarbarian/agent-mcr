@@ -178,6 +178,14 @@ impl Settings {
         written
     }
 
+    /// The address is on a Jira site, or is a project page the setting names
+    /// or below it: for the cockpit's question, where `owner/repo#1` of
+    /// another repository is not one of the person's (MCR-457)
+    pub fn names(&self, address: &str) -> bool {
+        let under = |base: &str| address.strip_prefix(base.trim_end_matches('/')).is_some_and(|rest| rest.is_empty() || rest.starts_with('/') || rest.starts_with('?'));
+        self.jira.iter().any(|j| under(&j.site)) || self.repos.iter().any(|r| under(&r.url))
+    }
+
     /// Something is set (the feature list's "in use"). A file that cannot be
     /// read counts as in use, so the switch is not turned off under it
     pub fn present(dir: &Path) -> bool {
@@ -273,7 +281,7 @@ impl Rules<'_> {
         (!forms.is_empty()).then(|| {
             json!({
                 "forms": forms,
-                "note": "Agent MCR shows these forms as links to the operator in your terminal. Where your text goes elsewhere (a report, a cockpit, a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
+                "note": "Agent MCR shows these forms as links to the operator in your terminal. The `refs` of a cockpit you publish show them as links too. Where your text goes elsewhere (a report, the rest of a cockpit, a Jira comment, a pull request, Slack), write the address, built as in `opens`.",
             })
         })
     }
@@ -531,6 +539,20 @@ odd name\thttps://github.com/a/b (fetch)\n";
             assert_eq!(Settings { jira: jira.clone(), repos: folder }.validate(), Ok(()), "{named}");
             let rules = Rules { jira: &jira, repo: repo.as_ref().map(|(k, u)| (*k, u.as_str())) };
             assert_eq!(rules.resolve(case["token"].as_str().unwrap()).as_deref(), case["url"].as_str(), "{case}");
+        }
+    }
+
+    /// The shared folder rows (reference_cases.json): the page compares path parts as
+    /// `Path::starts_with` does; Rust runs the rows of the system it is built for
+    #[test]
+    fn holds_a_folder_repository_as_the_shared_table_says() {
+        let table: Value = serde_json::from_str(include_str!("reference_cases.json")).unwrap();
+        let os = if cfg!(windows) { "windows" } else { "unix" };
+        let rows: Vec<&Value> = table["folders"].as_array().unwrap().iter().filter(|r| r["os"] == os).collect();
+        assert!(rows.len() >= 5);
+        for row in rows {
+            let s = Settings { jira: vec![], repos: vec![Repo { folder: row["folder"].as_str().unwrap().into(), kind: Kind::Github, url: "https://github.com/o/r".into() }] };
+            assert_eq!(s.rules(Path::new(row["cwd"].as_str().unwrap())).repo.is_some(), row["holds"].as_bool().unwrap(), "{row}");
         }
     }
 

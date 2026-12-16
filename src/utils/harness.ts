@@ -115,18 +115,24 @@ export function branchRequest(branch: string, base: string): OnBranch | undefine
   return from ? { branch: name, base: from } : { branch: name };
 }
 /** What became of a session's managed worktree when Close session closed it (`Harness::close_worktree`, through `end_worktree`) */
-export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
+export interface WorktreeEnd { status: 'removed' | 'kept' | 'gone'; path: string; bytesFreed: number; reason?: string;
+  /** With `gone`: the folder was not found, but Git still has its entry, so it may be on a volume that is away */
+  listed?: boolean }
 /**
  * What `harness_forget` answers (MCR-233). `worktree`: the session was closed with Close session and had a managed
  * worktree, checked before it was forgotten. `checkout`: the session was NOT forgotten, because it holds that managed
  * worktree and the forget was no Close session; it stays in the list as ended
  */
 export type Forgotten = { worktree?: WorktreeEnd; checkout?: string } | null | void;
-/** The line Live shows when a closed session's worktree stayed; nothing when it was removed, which Reports records */
+/**
+ * The line Live shows when a closed session's worktree stayed, or was not found while Git still lists it: nobody manages it
+ * after the close. Nothing when it was removed, by the close or through Git before it, which Reports records
+ */
 export function keptWorktreeNote(forgotten: Forgotten): string {
   const end = forgotten ? forgotten.worktree : undefined;
+  if (end?.status === 'gone' && end.listed) return `The session is closed. Its worktree folder ${end.path} was not found, but Git still lists it. If it is on a disk that is away, look there for unsaved work: Agent MCR no longer manages it. Reports has a note of it.`;
   if (end?.status !== 'kept') return '';
-  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Git keeps its branch. Reports has the same note.`;
+  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Reports has the same note.`;
 }
 /** The managed worktree an ended session was left in the list for, when a forget that was no Close session met it; else nothing */
 export function heldCheckout(forgotten: Forgotten): string {
@@ -546,6 +552,8 @@ export interface CockpitAction {
   unclickable?: ('say' | 'options' | 'url' | 'command')[];
   /** The action form of a need asked with `report` (MCR-124): a click names the need, and the service resolves it */
   need?: boolean;
+  /** A need's references, in its order: a click names one by its index (MCR-457) */
+  refs?: string[];
   /**
    * From the service, never published. `reportOpen`: it names a report in
    * `source`, and whether that report is still open. The rest is what the
@@ -569,8 +577,14 @@ export interface CockpitLive {
 /** A link as the service's parser reads it: what the question shows and what is opened (MCR-97). */
 export interface CockpitLink { href: string; host: string; path: string; query: string; known: boolean }
 /** What a click in the cockpit asks for. `open` opens the link the service names for that action. */
-export type CockpitAct = 'place' | 'choose' | 'ask' | 'link' | 'open' | 'copy';
-export interface CockpitActed { placed?: string; link?: CockpitLink; opened?: string; copied?: boolean }
+export type CockpitAct = 'place' | 'choose' | 'ask' | 'link' | 'open' | 'copy' | 'ref_link' | 'ref_open';
+/** Where a reference sits that a click names by its place (MCR-457): `option` is its index there */
+export type CockpitRefOn = 'track' | 'item' | 'need';
+export interface CockpitActed { placed?: string; link?: CockpitLink; opened?: string; copied?: boolean;
+  /** `ref_link` (MCR-457): the agent wrote the address itself, rather than the setting building it */
+  written?: boolean;
+  /** `ref_link`: the question's number, which its `ref_open` sends back */
+  question?: number }
 
 /** What the service knows of a session the cockpit names. The details only where the reader may see them. */
 export interface CockpitSession {
@@ -953,7 +967,7 @@ export const harnessApi = {
    * the panel showed, and for `choose` the option's place in the list. No text,
    * session, link or command is ever sent from the page; the service takes them from its store.
    */
-  cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null }),
+  cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number, on?: CockpitRefOn, question?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null, on: on ?? null, question: question ?? null }),
   /** Copy as task (MCR-125 v0): the instruction and the excerpt as one task text on the clipboard. Starts and stores nothing */
   copyAsTask: (source: string, instruction: string, excerpt: string) => invoke<void>('harness_copy_as_task', { source, instruction, excerpt }),
   /**
@@ -1066,9 +1080,16 @@ export function liveSessionLabel(h: Hosted, titles: Record<string, string> = {})
 
 export type HostedState = 'running' | 'starting' | 'working' | 'idle' | 'waiting' | 'exited' | 'failed';
 
+/**
+ * Ended by a hangup, which on macOS and Linux is how Close session, a supervisor's end and a restart end a session: no failure.
+ * Windows has no hangup: a session ended there leaves with code 1, as a failure does, and is not told apart here. The runner
+ * names the signal ("Hangup: 1" on macOS, "Hangup" on Linux), or the program caught it and left with 128 + 1, as Claude Code does
+ */
+export const hungUp = (exit: HostedExit) => exit.signal ? /^(SIG)?HUP\b|^Hangup\b/i.test(exit.signal) : exit.code === 129;
+
 /** `running` means alive with nothing more known (a shell, or an agent that hasn't reported yet). */
 export function hostedState(h: Hosted): HostedState {
-  if (h.exit) return h.exit.code === 0 && !h.exit.signal ? 'exited' : 'failed';
+  if (h.exit) return (h.exit.code === 0 && !h.exit.signal) || hungUp(h.exit) ? 'exited' : 'failed';
   const state = h.harness?.state;
   return state === 'starting' || state === 'working' || state === 'idle' || state === 'waiting' ? state : 'running';
 }
