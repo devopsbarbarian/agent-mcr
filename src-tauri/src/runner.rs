@@ -493,11 +493,19 @@ impl Session {
 }
 
 #[cfg(windows)]
-struct WinJob(windows_sys::Win32::Foundation::HANDLE);
+pub(crate) struct WinJob(windows_sys::Win32::Foundation::HANDLE);
 
 // SAFETY: Win32 job object handle is thread-safe for TerminateJobObject / CloseHandle.
 #[cfg(windows)]
 unsafe impl Send for WinJob {}
+
+#[cfg(windows)]
+impl WinJob {
+    pub(crate) fn terminate(&self) -> bool {
+        // SAFETY: this object owns the job handle for the duration of the call.
+        unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(self.0, 1) != 0 }
+    }
+}
 
 #[cfg(windows)]
 impl Drop for WinJob {
@@ -510,7 +518,7 @@ impl Drop for WinJob {
 }
 
 #[cfg(windows)]
-fn assign_job(pid: Option<u32>) -> Result<WinJob, String> {
+pub(crate) fn assign_job(pid: Option<u32>) -> Result<WinJob, String> {
     use windows_sys::Win32::Foundation::CloseHandle;
     use windows_sys::Win32::System::JobObjects::{AssignProcessToJobObject, CreateJobObjectW};
     use windows_sys::Win32::System::Threading::{
@@ -946,7 +954,7 @@ impl Runner {
                 let job_res = match lock(&session.job).take() {
                     Some(job) => {
                         // SAFETY: `job.0` is a valid job object handle.
-                        if unsafe { windows_sys::Win32::System::JobObjects::TerminateJobObject(job.0, 1) } == 0 {
+                        if !job.terminate() {
                             Err(std::io::Error::last_os_error().to_string())
                         } else {
                             Ok(())
@@ -974,10 +982,10 @@ impl Runner {
             "hello" => Ok(json!({
                 "protocol": PROTOCOL,
                 "pid": std::process::id(),
-                "version": env!("CARGO_PKG_VERSION"),
+                "version": crate::upgrade::version(),
                 // Which program file it runs (MCR-251 S3): another build of the same version differs
                 "build": crate::upgrade::build(),
-                "exe": std::env::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
+                "exe": crate::peer::current_exe().map(|p| p.display().to_string()).unwrap_or_default(),
             })),
             "spawn" => {
                 let spawn: SpawnRequest = serde_json::from_value(req.clone()).map_err(|e| e.to_string())?;
@@ -1560,7 +1568,7 @@ pub fn unit_is_ours(socket: &Path, unit: &Unit, pid: Option<i32>) -> bool {
     }
     #[cfg(target_os = "macos")]
     {
-        let (Ok(exe), Some(plist)) = (std::env::current_exe(), plist_path(unit)) else { return false };
+        let (Ok(exe), Some(plist)) = (crate::peer::current_exe(), plist_path(unit)) else { return false };
         let content = launch_agent_plist(unit, &exe, &socket.with_extension("log"));
         // SAFETY: getuid has no preconditions
         let service = format!("gui/{}/{}", unsafe { libc::getuid() }, unit.label);
@@ -1810,7 +1818,7 @@ pub fn launch_agent_plist(unit: &Unit, exe: &Path, log: &Path) -> String {
 
 #[cfg(target_os = "macos")]
 fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     let log = socket.with_extension("log");
     let home = dirs::home_dir().ok_or("Home directory unavailable")?;
     let agents = home.join("Library/LaunchAgents");
@@ -1843,7 +1851,7 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
 #[cfg(all(unix, not(target_os = "macos")))]
 fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
     use std::os::unix::process::CommandExt;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = socket.parent() {
         std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
     }
@@ -1871,7 +1879,7 @@ fn start(socket: &Path, unit: &Unit) -> Result<(), String> {
         CREATE_BREAKAWAY_FROM_JOB, CREATE_NEW_PROCESS_GROUP, DETACHED_PROCESS,
     };
     let _ = unit.label;
-    let exe = std::env::current_exe().map_err(|e| e.to_string())?;
+    let exe = crate::peer::current_exe().map_err(|e| e.to_string())?;
     if let Some(dir) = socket.parent() {
         ipc::private_dir(dir)?;
     }
@@ -2800,7 +2808,7 @@ mod tests {
     fn an_ended_session_gives_back_every_descriptor() {
         const PROBE: &str = "AMCR_FD_PROBE";
         if std::env::var_os(PROBE).is_none() {
-            let out = std::process::Command::new(std::env::current_exe().unwrap())
+            let out = std::process::Command::new(crate::peer::current_exe().unwrap())
                 .args(["runner::tests::an_ended_session_gives_back_every_descriptor", "--exact", "--test-threads=1", "--nocapture"])
                 .env(PROBE, "1")
                 .output()

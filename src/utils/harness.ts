@@ -155,10 +155,17 @@ export interface Attention { kind: 'permission' | 'assessment' | 'notification';
 export interface Tracked {
   name: string; profile: string; state: 'starting' | 'working' | 'idle' | 'waiting' | 'unknown' | 'exited';
   since: number; precise: boolean; agentSession: string | null;
+  /** Another conversation is open in this terminal (MCR-179), even under a permission notice. */
+  foreign?: string | null;
   /** The ids it had before a restart or a resume from Past (MCR-403): a pointer to one leads here */
   formerIds?: string[];
-  /** The agent profile it was launched with (MCR-126); absent for a bare launch */
-  agentProfile?: { id: string } | null;
+  /**
+   * The agent profile it was launched with (MCR-126; `profiles::ProfileRef`), set by the harness at launch;
+   * absent for a bare launch. `version` and `role` are absent from an older service
+   */
+  agentProfile?: { id: string; version?: number; role?: string; digest?: string; lowered?: boolean } | null;
+  /** The launch sandbox, reviewer and reason reported by the harness. */
+  effectiveMode?: string | null;
   /** It started in plan mode, or last reported that mode (MCR-318); absent when not */
   planning?: boolean;
   /** The agent has reported through a hook: with `precise`, the state is the hooks' word */
@@ -173,6 +180,10 @@ export interface Tracked {
   role?: string;
   /** The person has an unsent line in its input box: notices and tasks wait (MCR-85) */
   draft?: boolean;
+  /** When `draft` last changed, by the service's clock: names one hold to `clearDraft` */
+  typed?: number;
+  /** That line is the harness's own text, typed but not sent because a permission prompt opened (MCR-339) */
+  unsent?: { what: string; at: number };
   /** The session it works for (id): that one gives it tasks and reads its results */
   supervisor?: string | null;
   /** The worktree the harness made for it and still holds (MCR-204, MCR-233); absent when it has none */
@@ -282,6 +293,50 @@ export const DELIVERS_WITHOUT_ASKING = 'Pushes branches and merges pull requests
 /** A profile's name in a start menu: its label from roles.yaml, else its id */
 export function agentProfileLabel(p: AgentProfileChoice): string {
   return p.label?.trim() || p.id;
+}
+
+/**
+ * The profile a session was launched with, as its pin holds it (`harness_launch_profile`, MCR-495): the
+ * text launched, checked against the digest the harness recorded at launch. Null: launched without one
+ */
+export interface PinnedProfile { id: string; version: number; label?: string; adapter: string; model?: string | null; effort?: string | null }
+
+/** What the Profile pane shows of the profile a session was launched with (MCR-495) */
+export interface LaunchProfile {
+  /** The pinned profile's label, else the saved profile id; a bare launch: its agent's name */
+  name: string;
+  /** The saved profile id (`role@variant`), or the agent's for a bare launch */
+  id: string;
+  /** The agent it runs: the pin's adapter, else the session's own */
+  agent: string;
+  /** The model and effort it was launched with; empty when the pin does not set them or is not read */
+  model: string; effort: string;
+  /** No pin of the launch could be read: the profile changed or went since, and only the saved id is known */
+  unknown: boolean;
+  /** The text launched was lowered to its creator's (L6) */
+  lowered: boolean;
+}
+
+/**
+ * The profile a session was launched with, read before its first reply. The harness records the saved id and
+ * the digest of the text launched (`agentProfile`); its label, model and effort come only from that pin
+ * (`pinned`: undefined while it is read, an Error when it cannot be). roles.yaml now is never asked: an edited
+ * role keeps its id and version 1, so it could say what the session does not run (review P1)
+ */
+export function launchProfile(h: Hosted, pinned: PinnedProfile | null | Error | undefined): LaunchProfile {
+  const agent = h.harness?.profile || h.meta.profile || '';
+  const saved = h.harness?.agentProfile;
+  if (!saved?.id) return { name: agentInfo(agent)?.label ?? agent, id: agent, agent, model: '', effort: '', unknown: false, lowered: false };
+  const pin = pinned && !(pinned instanceof Error) && pinned.id === saved.id ? pinned : undefined;
+  return {
+    name: pin?.label?.trim() || saved.id,
+    id: saved.id,
+    agent: pin?.adapter || agent,
+    model: pin?.model || '',
+    effort: pin?.effort || '',
+    unknown: pinned instanceof Error || (!!pinned && !pin),
+    lowered: !!saved.lowered,
+  };
 }
 
 /** The tooltip of a profile in a start menu: what it is, how it runs, and whether it delivers without asking */
@@ -801,6 +856,8 @@ export const vaultApi = {
 };
 
 export const harnessApi = {
+  /** The profile a session was launched with, from its pin (MCR-495); null: launched without one. Refused when no pin is readable */
+  launchProfile: (id: string) => invoke<PinnedProfile | null>('harness_launch_profile', { id }),
   status: async () => {
     const status = await invoke<HarnessStatus>('harness_status');
     setAgents(status?.agents);
@@ -907,6 +964,13 @@ export const harnessApi = {
   cockpitAct: (by: string, id: string, updated: number, act: CockpitAct, option?: number, on?: CockpitRefOn, question?: number) => invoke<CockpitActed>('harness_cockpit_act', { by, id, updated, act, option: option ?? null, on: on ?? null, question: question ?? null }),
   /** Copy as task (MCR-125 v0): the instruction and the excerpt as one task text on the clipboard. Starts and stores nothing */
   copyAsTask: (source: string, instruction: string, excerpt: string) => invoke<void>('harness_copy_as_task', { source, instruction, excerpt }),
+  /**
+   * Ask about a selection in a session of its own (MCR-125 S1). With `fork`, a copy of the
+   * source's conversation, which the service takes from its own record; else a fresh
+   * session of `profile` in the source's folder. `supervise` lists it under the source, quiet
+   */
+  askInSession: (a: { source: string; instruction: string; excerpt: string; fork: boolean; profile: string | null; supervise: boolean; plan: boolean; cols?: number; rows?: number }) =>
+    invoke<Hosted>('harness_ask_in_session', { source: a.source, instruction: a.instruction, excerpt: a.excerpt, fork: a.fork, profile: a.profile, cwd: null, supervise: a.supervise, plan: a.plan, cols: a.cols ?? 120, rows: a.rows ?? 32 }),
   /** The operator's copy of a terminal selection, through the platform's clipboard tool */
   copyText: (text: string) => invoke<void>('harness_copy_text', { text }),
   /** A note from the person; without a folder it is for every session */
@@ -1511,9 +1575,25 @@ export function shortPath(path: string): string {
 }
 
 /** Why a session's messages or tasks are not typed into it yet: the person has
- * a line there that is not sent, and the harness keeps out of it (MCR-85). */
+ * a line there that is not sent, and the harness keeps out of it (MCR-85).
+ * The harness's own unsent text (MCR-339) is said whether something waits or not. */
 export function heldNote(h: Hosted): string {
+  if (h.harness?.unsent && !h.exit) return 'held: text was typed here but not sent, a permission prompt opened; look at the input box';
   return h.harness?.draft && !h.exit && (h.unread || h.openTasks) ? 'held: you have an unsent line here' : '';
+}
+
+/** How long a person's line stands before its hold is offered for clearing: `HELD_SHOW_MS` in harness.rs */
+const HELD_SHOW_MS = 30_000;
+
+/** The hold a person may clear after a look at the input box, as the `since` that
+ * `clearDraft` takes; undefined when there is none. The cockpit's condition
+ * (`cockpit_facts`): the harness's own unsent text in any session and at once, a
+ * person's line only in an agent other than the Supervisor, once it has stood a while. */
+export function clearableHold(h: Hosted, now = Date.now()): number | undefined {
+  const t = h.harness;
+  if (h.exit || !t?.draft || !t.typed) return undefined;
+  if (t.unsent) return t.typed;
+  return agentInfo(t.profile)?.isAgent && !isSupervisor(h) && now - t.typed >= HELD_SHOW_MS ? t.typed : undefined;
 }
 
 /** A program's word about itself, as the Live row shows it (MCR-115). */

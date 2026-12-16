@@ -379,6 +379,9 @@ pub struct Fact {
     /// The operator has an unsent line in its input box that has stood a
     /// while (MCR-85, MCR-118): since when. The line's text is not known here
     pub held: Option<u64>,
+    /// That line is the harness's own text, not sent because a permission
+    /// prompt opened (MCR-339)
+    pub unsent: bool,
     /// Its open `needs_human` report: id, text, when
     pub needs_human: Option<(String, String, u64)>,
     /// Its open `done` report: id, text, when
@@ -1946,7 +1949,16 @@ impl Cockpit {
                 }));
             }
             // Not the Supervisor's own: its input box is right under the panel, and the owner types there all day
-            if let Some(since) = fact.held.filter(|_| facts.root.as_deref() != Some(id.as_str())) {
+            // The harness's own unsent text (MCR-339) is a row of its own for any
+            // session: a published action's words would not say what it is
+            if let Some(since) = fact.held.filter(|_| fact.unsent) {
+                named.insert(id.as_str());
+                actions.push(json!({
+                    "id": format!("held:{id}"), "kind": "held_line", "derived": "held", "where": { "session": id }, "since": since,
+                    "title": format!("The harness's text for {who} was typed but not sent: a permission prompt opened"),
+                    "detail": "Answer the prompt, then look at the input box: press Enter there to send the text, or delete it and press Enter in the empty box. Messages and tasks wait until then. Clear hold, here or in the session's row menu, ends the hold too, once the box is empty.",
+                }));
+            } else if let Some(since) = fact.held.filter(|_| facts.root.as_deref() != Some(id.as_str())) {
                 live.insert("held".into(), json!(since));
                 rows.push(json!({
                     "id": format!("held:{id}"), "kind": "held_line", "derived": "held", "where": { "session": id }, "since": since,

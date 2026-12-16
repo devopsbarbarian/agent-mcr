@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { normalizeLiveList } from '../store';
-import { agentProfileLabel, agentProfileTitle, canRestart, endedLinks, sessionResolver, canUnlockStore, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
+import { agentProfileLabel, agentProfileTitle, launchProfile, canRestart, endedLinks, sessionResolver, canUnlockStore, clearableHold, DEFAULT_LIVE_LIST, folderVisibility, temporaryFolder, type DirSection, gist, heldNote, hostedLabel, hostedState, pastedImage, needLinks, pointerMatcher, pointerSpans, programHint, runningFor, secretStoreName, sessionLinks, sessionReference, sessionSummary, stateMark, shellQuote, showHostedRow, type Hosted, relationRows, executorsBelow, branchRequest, keptWorktreeNote, heldCheckout, heldCheckoutNote, heldCheckoutsNote, supervisorChoices, reportGroups, type Report, directorySections, pathBelow, subfolderTag, type Resumable, unframe, frameStart, frameReplay } from './harness';
 
 const hosted = (over: Partial<Hosted> = {}): Hosted => ({ id: 'a', pid: 1, argv: ['/bin/zsh', '-l', '-i', '-c', 'exec codex'], cwd: '/w', started: 0, cols: 80, rows: 24, title: '', lastOutput: 0, exit: null, meta: {}, ...over });
 
@@ -357,6 +357,31 @@ describe('choosing a supervisor', () => {
   });
 });
 
+describe('clearableHold', () => {
+  const at = 1_000_000;
+  const unsent = { what: 'task', at };
+  const session = (profile: string, harness: object = {}, over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile, state: 'idle', draft: true, typed: at, ...harness } as Hosted['harness'], ...over });
+  it("is a person's line only in an agent, once it has stood as long as the cockpit asks", () => {
+    for (const profile of ['claude', 'codex', 'qwen']) {
+      expect(clearableHold(session(profile), at + 29_999)).toBeUndefined();
+      expect(clearableHold(session(profile), at + 30_000)).toBe(at);
+    }
+    // Not where the keys may go to a program that runs there; the Supervisor's own line is not offered in the cockpit either
+    for (const profile of ['shell', 'antigravity', 'pi', 'opencode']) expect(clearableHold(session(profile), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', {}, { meta: { role: 'supervisor' } }), at + 60_000)).toBeUndefined();
+  });
+  it("is the harness's own unsent text in any session, at once", () => {
+    for (const profile of ['claude', 'shell', 'a-later-agent']) expect(clearableHold(session(profile, { unsent }), at)).toBe(at);
+    expect(clearableHold(session('claude', { unsent }, { meta: { role: 'supervisor' } }), at)).toBe(at);
+  });
+  it('is nothing without a hold, in an ended session, or without the time that names it', () => {
+    expect(clearableHold(hosted(), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { draft: false }), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { unsent }, { exit: { code: 0, signal: null, at } }), at + 60_000)).toBeUndefined();
+    expect(clearableHold(session('claude', { unsent, typed: undefined }), at + 60_000)).toBeUndefined();
+  });
+});
+
 describe('heldNote', () => {
   const session = (draft: boolean, over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile: 'claude', state: 'idle', draft } as Hosted['harness'], ...over });
   it('says that messages or tasks wait for the unsent line, and nothing otherwise', () => {
@@ -367,6 +392,11 @@ describe('heldNote', () => {
     expect(heldNote(session(false, { unread: 1 }))).toBe('');
     expect(heldNote(session(true, { unread: 1, exit: { code: 0, signal: null, at: 1 } }))).toBe('');
     expect(heldNote(hosted({ unread: 1 }))).toBe('');
+  });
+  it("says that the harness's own text was not sent, at the prompt too and with nothing waiting (MCR-339)", () => {
+    const unsent = (over: Partial<Hosted> = {}) => hosted({ harness: { name: '', profile: 'shell', state: 'waiting', draft: true, unsent: { what: 'task', at: 1 } } as Hosted['harness'], ...over });
+    expect(heldNote(unsent())).toBe('held: text was typed here but not sent, a permission prompt opened; look at the input box');
+    expect(heldNote(unsent({ exit: { code: 0, signal: null, at: 1 } }))).toBe('');
   });
 });
 
@@ -570,6 +600,35 @@ describe('programHint (MCR-115)', () => {
     expect(programHint(hosted())).toBeNull();
     expect(programHint(hosted({ program: {} }))).toBeNull();
     expect(programHint(hosted({ program: { records: [{ state: 'done', at: now }] }, exit: { code: 0, signal: null, at: now } }))).toBeNull();
+  });
+});
+
+describe('launchProfile (MCR-495)', () => {
+  const tracked = (over: object) => hosted({ meta: { profile: 'codex' }, harness: { name: '', profile: 'codex', state: 'idle', since: 1_000, precise: true, agentSession: null, attention: null, lastMessage: null, ...over } as Hosted['harness'] });
+  const saved = { id: 'reviewer@codex', version: 1, role: 'reviewer', digest: 'a'.repeat(64) };
+  const pin = { id: 'reviewer@codex', version: 1, label: 'Reviewer', adapter: 'codex', model: 'gpt-5.5', effort: 'high' };
+
+  it('names the launch profile by the label, model and effort of the copy pinned at its launch', () => {
+    expect(launchProfile(tracked({ agentProfile: saved }), pin)).toEqual({ name: 'Reviewer', id: 'reviewer@codex', agent: 'codex', model: 'gpt-5.5', effort: 'high', unknown: false, lowered: false });
+    // The pin sets no model or effort: the agent's own default, nothing invented
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, model: null, effort: undefined })).toMatchObject({ model: '', effort: '', unknown: false });
+    // No label: the saved id
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, label: ' ' }).name).toBe('reviewer@codex');
+    // Lowered at launch: what the pin says, which is what ran
+    expect(launchProfile(tracked({ agentProfile: { ...saved, lowered: true } }), pin)).toMatchObject({ model: 'gpt-5.5', lowered: true });
+  });
+
+  it('shows only the saved id and the session\'s own agent while the pin is read, or when it cannot be (review P1)', () => {
+    expect(launchProfile(tracked({ agentProfile: saved }), undefined)).toEqual({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', unknown: false, lowered: false });
+    expect(launchProfile(tracked({ agentProfile: saved }), new Error('The pinned copy of reviewer@codex v1 was changed'))).toEqual({ name: 'reviewer@codex', id: 'reviewer@codex', agent: 'codex', model: '', effort: '', unknown: true, lowered: false });
+    // A pin of another profile is never taken for this one
+    expect(launchProfile(tracked({ agentProfile: saved }), { ...pin, id: 'lead@lead', adapter: 'claude' })).toMatchObject({ name: 'reviewer@codex', agent: 'codex', model: '', unknown: true });
+  });
+
+  it('names the agent of a session started without a profile, also before the first reply', () => {
+    expect(launchProfile(tracked({ agentProfile: null }), null)).toMatchObject({ name: 'Codex', id: 'codex', agent: 'codex', model: '', effort: '' });
+    expect(launchProfile(hosted({ meta: { profile: 'claude' } }), undefined).name).toBe('Claude Code');
+    expect(launchProfile(hosted({ meta: { profile: 'unknown-agent' } }), undefined).name).toBe('unknown-agent');
   });
 });
 

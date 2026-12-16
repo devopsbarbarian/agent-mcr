@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { act } from 'react';
+import { flushSync } from 'react-dom';
 import { createRoot, type Root } from 'react-dom/client';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { agents } from '../utils/agents';
@@ -17,8 +18,10 @@ import { liveNav } from '../utils/liveNav';
 import { hostedDetail } from './SessionRow';
 import { useSessionsLayout } from '../sessionsLayout';
 import { closeLeaf, leaves } from '@lambda-house/workbench';
+import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
+import { useReferenceLinks } from '../utils/referenceLinks';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -46,7 +49,7 @@ const renders: string[] = [];
 const kept = vi.hoisted(() => ({ retained: [] as string[][], retain(ids: Set<string>) { this.retained.push([...ids].sort()); }, protect: vi.fn(), forget: vi.fn() }));
 vi.mock('./TerminalPane', async () => {
   const { useEffect, useRef } = await import('react');
-  return { keep: kept, default: ({ id, focusOnMount, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused }: { id: string; focusOnMount?: boolean; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void }) => {
+  return { keep: kept, default: ({ id, focusOnMount, onQuit, isSession, onSession, needs, onNeed, focusAt, onFocused, ask }: { id: string; focusOnMount?: boolean; onQuit?: () => void; isSession?: (id: string) => boolean; onSession?: (id: string) => void; needs?: { open: (part: string, id: string) => boolean; own?: string }; onNeed?: (part: string, id: string) => void; focusAt?: number; onFocused?: () => void; ask?: { onAsked: (id: string) => void } }) => {
     renders.push(id);
     useEffect(() => { mounts.push(id); return () => { unmounts.push(id); }; }, [id]);
     useEffect(() => { givenIsSession.push(isSession); }, [isSession]);
@@ -55,7 +58,7 @@ vi.mock('./TerminalPane', async () => {
     const take = useRef(focusOnMount); take.current = focusOnMount;
     const keys = useRef<HTMLTextAreaElement>(null);
     useEffect(() => { const frame = requestAnimationFrame(() => { if (take.current) keys.current?.focus(); }); return () => cancelAnimationFrame(frame); }, [id]);
-    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/><textarea ref={keys} aria-label={`keyboard of ${id}`}/></div>;
+    return <div data-terminal={id} data-focus-at={focusAt ?? ''} data-links={['r1', 'e1', 's1', 'nobody'].filter(x => isSession?.(x)).join(' ')} data-needs={needs ? `${needs.own}: ${['supervisor/pr18-q2', 'r1/fix-2', 'supervisor/gone-1'].filter(k => needs.open(k.split('/')[0], k.split('/')[1])).join(' ')}` : ''}><button aria-label={`quit ${id}`} onClick={onQuit}/><button aria-label={`link in ${id}`} onClick={() => onSession?.(linkTo)}/><button aria-label={`need link in ${id}`} onClick={() => onNeed?.('supervisor', 'pr18-q2')}/>{ask && <button aria-label={`ask in ${id}`} onClick={() => ask.onAsked('n1')}/>}<textarea ref={keys} aria-label={`keyboard of ${id}`}/></div>;
   } };
 });
 
@@ -120,7 +123,7 @@ beforeEach(() => {
   useStore.setState({ liveList: DEFAULT_LIVE_LIST });
   vi.spyOn(document, 'hasFocus').mockReturnValue(true);
 });
-afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
+afterEach(async () => { await act(async () => root.unmount()); host.remove(); vi.restoreAllMocks(); vi.unstubAllGlobals(); useFeatures.setState({ status: null }); });
 
 const rows = () => [...host.querySelectorAll('.hs-dir > ul > li')];
 const folders = () => [...host.querySelectorAll('.hs-dir')];
@@ -135,6 +138,30 @@ it('only renders the previous and next session rows when selection changes', asy
   await act(async () => rowButton('Third session').click());
   expect(vi.mocked(hostedDetail).mock.calls.map(([session]) => session.id).sort()).toEqual(['r1', 'r3']);
   expect(host.querySelector('.hs-dir li.selected')?.textContent).toContain('Third session');
+});
+
+it("links the short forms of a session's own folder in its Conversation view, and follows a changed setting (MCR-506)", async () => {
+  const chat: Hosted = { ...running, harness: { ...withReport(running, 'done', '').harness!, agentSession: 'c1', attention: null } };
+  vi.mocked(harnessApi.list).mockResolvedValue([chat]);
+  const setting = (url: string) => ({ jira: [], repos: [{ folder: '/work', kind: 'github' as const, url: 'https://github.test/o/all' }, { folder: '/work/repo', kind: 'github' as const, url }] });
+  useReferenceLinks.setState({ settings: setting('https://github.test/o/repo') });
+  mockIPC((command, args) => {
+    if (command !== 'live_conversation') throw new Error(command);
+    const { sessionId, provider, id } = args as Record<string, string>;
+    return { sessionId, provider, id, revision: 'r', reset: true, hasOlder: false, hasNewer: false, events: [{ seq: 1, at: '', kind: 'assistant', text: 'See #88', tool: null, truncated: false, fact: null }] };
+  });
+  try {
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]} sessionAccess/>)); await flush();
+    await act(async () => rows()[0].querySelector('button')!.click()); await flush();
+    await act(async () => byText('Conversation').click()); await flush();
+    const link = () => host.querySelector<HTMLElement>('.hs-feed a');
+    expect([link()?.textContent, link()?.title]).toEqual(['#88', 'https://github.test/o/repo/issues/88']);
+    await act(async () => useReferenceLinks.getState().loaded({ settings: setting('https://github.test/o/moved') }));
+    expect(link()?.title).toBe('https://github.test/o/moved/issues/88');
+  } finally {
+    clearMocks();
+    useReferenceLinks.setState({ settings: { jira: [], repos: [] } });
+  }
 });
 
 it('advances hosted row and Supervisor ages while the list stamp stays the same', async () => {
@@ -795,6 +822,67 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2', true);
     expect(host.querySelector('[data-terminal="r2"]')).toBeNull();
     expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Shell']);
+  });
+
+  describe('Clear hold in the row menu (MCR-339)', () => {
+    const since = Date.now() - 60_000;
+    const held = (over: object, profile = 'claude'): Hosted => ({ ...running, meta: { ...running.meta, profile }, harness: { name: '', profile, state: 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, draft: true, typed: since, ...over } });
+    const unsent = { what: 'task', at: since };
+    const item = () => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Clear hold')) as HTMLButtonElement | undefined;
+    const menu = async () => { await act(async () => button('Actions for Fixing tests').click()); };
+    const show = async (h: Hosted) => {
+      vi.mocked(harnessApi.list).mockResolvedValue([h]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await menu();
+    };
+
+    it.each([
+      ["a person's line in an agent", held({})],
+      ["the harness's unsent text in a shell", held({ unsent }, 'shell')],
+    ])('clears the hold of %s, with no Supervisor running', async (_, h) => {
+      vi.mocked(harnessApi.clearDraft).mockResolvedValue();
+      await show(h);
+      expect(item()!.title).toContain('looked at its input box and found it empty');
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenCalledExactlyOnceWith('r1', since);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('is absent without a hold', async () => {
+      await show(held({ draft: false }));
+      expect(host.querySelector('[role="menu"]')).not.toBeNull();
+      expect(item()).toBeUndefined();
+    });
+
+    it('shows a refusal where the other actions show theirs', async () => {
+      vi.mocked(harnessApi.clearDraft).mockRejectedValue('The hold changed. Check the input box again.');
+      await show(held({ unsent }));
+      await act(async () => item()!.click()); await flush();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('The hold changed. Check the input box again.');
+    });
+
+    it('names the hold that stood when the menu opened, not one that began while it was open', async () => {
+      vi.mocked(harnessApi.clearDraft).mockResolvedValue();
+      await show(held({ unsent }));
+      const later = held({ unsent: { what: 'notice', at: since + 5 }, typed: since + 5 });
+      vi.mocked(harnessApi.list).mockResolvedValue([later]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenCalledExactlyOnceWith('r1', since);
+      // Opened again, it is about the hold that stands now
+      await menu();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenLastCalledWith('r1', since + 5);
+    });
+
+    it('does not appear in an open menu for a hold that began meanwhile', async () => {
+      await show(held({ draft: false }));
+      vi.mocked(harnessApi.list).mockResolvedValue([held({ unsent, status: 'redrawn' })]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(host.textContent).toContain('redrawn');
+      expect(host.querySelector('[role="menu"]')).not.toBeNull();
+      expect(item()).toBeUndefined();
+    });
   });
 
   it.each(['done', 'needs_human'] as const)('forgets a closed session only after its current %s report is marked as seen', async report => {
@@ -1865,7 +1953,7 @@ describe('Live workspace', () => {
 });
 
 describe('the pane beside the terminal (MCR-176)', () => {
-  beforeEach(() => { localStorage.removeItem('hs-side'); localStorage.removeItem('hs-stats'); localStorage.removeItem('hs-changes-tab'); sidePanes.length = 0; });
+  beforeEach(() => { for (const key of ['hs-side', 'hs-stats', 'hs-changes-tab', 'hs-usage']) localStorage.removeItem(key); sidePanes.length = 0; });
   const toggle = (label: string) => [...host.querySelectorAll('.hs-pane-title .hs-pane-tools button')].find(b => b.textContent?.includes(label)) as HTMLButtonElement;
 
   it('opens Changes for the session the pane shows, one side pane at a time, and keeps the choice', async () => {
@@ -1878,12 +1966,13 @@ describe('the pane beside the terminal (MCR-176)', () => {
     expect(sidePanes.every(p => p === 'changes:r1:true')).toBe(true);
     expect(toggle('Changes').getAttribute('aria-pressed')).toBe('true');
     expect(localStorage.getItem('hs-side')).toBe('changes');
-    // Usage takes its place: never both
-    await act(async () => toggle('Usage').click());
+    // Profile takes its place: never both
+    await act(async () => toggle('Profile').click());
     expect(host.querySelector('[data-changes]')).toBeNull();
-    expect(host.querySelector('[data-usage]')?.getAttribute('data-usage')).toBe('r1');
-    await act(async () => toggle('Usage').click());
-    expect(host.querySelector('[data-usage], [data-changes]')).toBeNull();
+    expect(host.querySelector('[aria-label="Session profile"] [data-usage]')?.getAttribute('data-usage')).toBe('r1');
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    await act(async () => toggle('Profile').click());
+    expect(host.querySelector('[aria-label="Session profile"], [data-changes]')).toBeNull();
     expect(localStorage.getItem('hs-side')).toBe('');
   });
 
@@ -1919,8 +2008,34 @@ describe('the pane beside the terminal (MCR-176)', () => {
     vi.mocked(harnessApi.list).mockResolvedValue([running]);
     await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
     await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
-    expect(toggle('Usage').getAttribute('aria-pressed')).toBe('true');
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
     expect(toggle('Changes').getAttribute('aria-pressed')).toBe('false');
+    // Moved once: the old key is gone (review P2)
+    expect(localStorage.getItem('hs-stats')).toBeNull();
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+  });
+
+  it('opens Profile with Usage unfolded for a viewer who had the Usage pane open, and keeps the fold (MCR-495)', async () => {
+    localStorage.setItem('hs-side', 'usage');
+    vi.mocked(harnessApi.list).mockResolvedValue([running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
+    const usage = () => host.querySelector<HTMLButtonElement>('[aria-label="Session profile"] button[aria-expanded]')!;
+    expect(usage().getAttribute('aria-expanded')).toBe('true');
+    expect(host.querySelector('[data-usage]')?.getAttribute('data-usage')).toBe('r1');
+    await act(async () => usage().click());
+    expect(usage().getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('[data-usage]')).toBeNull();
+    expect(localStorage.getItem('hs-usage')).toBe('0');
+    // The old value was moved when it was read, so the fold outlives a new start (review P2)
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    await act(async () => root.render(<></>));
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>));
+    await act(async () => rows().find(r => r.textContent?.includes('Fixing tests'))!.querySelector('button')!.click());
+    expect(toggle('Profile').getAttribute('aria-pressed')).toBe('true');
+    expect(usage().getAttribute('aria-expanded')).toBe('false');
+    expect(host.querySelector('[data-usage]')).toBeNull();
   });
 });
 
@@ -1963,6 +2078,71 @@ describe('panes on the workbench layout', () => {
     expect(shown()).toHaveLength(2);
     // Shown again, it is mounted again (and takes from the keep only what it missed)
     expect(mounts.length).toBe(before + 1);
+  });
+
+  it('presses a side pane\'s button only in the pane that shows it, and a press in the other pane moves it there (MCR-495 review P3)', async () => {
+    localStorage.removeItem('hs-side');
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    await act(async () => row('Shell').click()); await flush();
+    await act(async () => button('Two columns').click()); await flush();
+    expect(shown()).toEqual(['s1', 'r1']);
+    const titles = () => [...host.querySelectorAll<HTMLElement>('.hs-pane-title:not(.hs-pane-title--empty)')];
+    const tool = (pane: number, name: string) => [...titles()[pane].querySelectorAll<HTMLButtonElement>('.hs-pane-tools button')].find(b => b.textContent === name)!;
+    const pressed = (name: string) => titles().map((_, i) => tool(i, name).getAttribute('aria-pressed'));
+    // A press as the mouse makes it: pointerdown (on which the layout focuses that pane), mousedown, then the click.
+    // A browser lets React render between the leaf's focus listener and the pane's content (a portal inside the leaf):
+    // a capture listener after the layout's own does that render here, as happy-dom runs no task between listeners
+    for (const leaf of host.querySelectorAll('.wb-leaf')) leaf.addEventListener('pointerdown', () => flushSync(() => {}), true);
+    const press = async (pane: number, name: string) => {
+      await act(async () => { tool(pane, name).dispatchEvent(new PointerEvent('pointerdown', { bubbles: true })); });
+      await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('mousedown', { bubbles: true })); });
+      await act(async () => { tool(pane, name).dispatchEvent(new MouseEvent('click', { bubbles: true, detail: 1 })); });
+      await flush();
+    };
+    const profileBeside = () => titles().map(t => !!t.closest('.hs-pane')?.querySelector('[aria-label="Session profile"]'));
+    await press(0, 'Profile');
+    expect(pressed('Profile')).toEqual(['true', 'false']);
+    expect(profileBeside()).toEqual([true, false]);
+    // The other pane's button opens it there: it does not close it
+    await press(1, 'Profile');
+    expect(pressed('Profile')).toEqual(['false', 'true']);
+    expect(profileBeside()).toEqual([false, true]);
+    expect(localStorage.getItem('hs-side')).toBe('profile');
+    // Changes and Memory go the same way; a press on the pressed one closes it
+    await press(0, 'Changes');
+    expect(pressed('Changes')).toEqual(['true', 'false']);
+    expect(pressed('Profile')).toEqual(['false', 'false']);
+    await press(1, 'Changes');
+    expect(pressed('Changes')).toEqual(['false', 'true']);
+    await press(1, 'Changes');
+    expect(pressed('Changes')).toEqual(['false', 'false']);
+    expect(localStorage.getItem('hs-side')).toBe('');
+  });
+
+  it('opens the session asked about a selection beside the one asked in, only an agent\'s offering it (MCR-125 S1)', async () => {
+    const shell: Hosted = { ...ended, id: 's1', started: 3, exit: null, title: 'Second shell' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running]);
+    await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+    await act(async () => row('Fixing tests').click()); await flush();
+    expect(shown()).toEqual(['r1']);
+    // Not offered while its feature is off (none is read here)
+    expect(button('ask in r1')).toBeNull();
+    const ask = { id: 'ask-in-session' as const, channel: 'beta' as const, label: '', summary: '', inUse: false, own: null };
+    act(() => useFeatures.setState({ status: { preset: 'beta', chosen: true, features: [{ ...ask, on: true }] } }));
+    await flush();
+    expect(button('ask in r1')).not.toBeNull();
+    await act(async () => row('Second shell').click()); await flush();
+    expect(button('ask in s1')).toBeNull();
+    await act(async () => row('Fixing tests').click()); await flush();
+    const answer: Hosted = { ...running, id: 'n1', started: 4, title: 'Answering' };
+    vi.mocked(harnessApi.list).mockResolvedValue([shell, running, answer]);
+    await act(async () => button('ask in r1').click()); await flush();
+    // A pane of its own beside the source, which keeps its pane
+    expect(shown()).toEqual(['r1', 'n1']);
+    expect(types()).toEqual(['live-sessions', 'session', 'session']);
   });
 
   it('has the list as a pane: it splits into an empty pane, which offers the sessions no pane shows', async () => {

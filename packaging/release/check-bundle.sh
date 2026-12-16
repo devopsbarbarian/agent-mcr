@@ -33,6 +33,13 @@ archs=$(lipo -archs "$app/Contents/MacOS/agent-mcr")
 minimum=$(plutil -extract LSMinimumSystemVersion raw -o - "$app/Contents/Info.plist")
 [ "$minimum" = 26.0 ] || fail "The app declares macOS $minimum as its minimum, not 26.0"
 
+plist="$app/Contents/Info.plist"
+public=$(plutil -extract CFBundleShortVersionString raw -expect string -o - "$plist")
+[ "$public" = "$version" ] || fail "The app says version $public, expected $version"
+build=$(plutil -extract CFBundleVersion raw -expect string -o - "$plist")
+expected=$(plutil -extract CFBundleVersion raw -expect string -o - "$(dirname "$0")/../../src-tauri/Info.plist")
+[ "$build" = "$expected" ] || fail "The app says build $build, expected $expected"
+
 # A tar, because the artifact's zip keeps no permissions; without extended
 # attributes, which a signature does not allow in a bundle
 mkdir -p "$out"

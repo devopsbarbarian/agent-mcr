@@ -37,6 +37,8 @@ mod git;
 mod worktrees;
 mod session_tmp;
 mod auto_mode;
+mod codex_review;
+mod codex_review_policy;
 #[cfg(target_os = "macos")]
 mod codex_sockets;
 #[cfg(unix)]
@@ -153,6 +155,8 @@ pub struct Access {
     agent_workspace: bool,
     #[serde(default)]
     session_workspace: bool,
+    #[serde(skip)]
+    session_epoch: u64,
     #[serde(default)]
     session_memories: bool,
     /// Folders agent sessions work in, as the harness and the session index
@@ -1322,6 +1326,9 @@ fn main() {
             }
             return;
         }
+        Some(codex_review_policy::FLAG) => {
+            std::process::exit(if codex_review::run_helper() { 0 } else { 1 });
+        }
         // The harness's launch check for the Codex socket profile, run inside
         // `codex sandbox` (MCR-162, macOS only): prints one line, exits
         #[cfg(target_os = "macos")]
@@ -1381,6 +1388,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             harness_commands::harness_status,
+            harness_commands::harness_launch_profile,
             harness_commands::harness_agents,
             harness_commands::harness_agents_installed,
             harness_commands::features_status,
@@ -1420,6 +1428,7 @@ fn main() {
             harness_commands::harness_cockpit,
             harness_commands::harness_cockpit_act,
             harness_commands::harness_copy_as_task,
+            harness_commands::harness_ask_in_session,
             harness_commands::harness_copy_text,
             harness_commands::harness_changes,
             harness_commands::harness_note_post,
@@ -1465,6 +1474,7 @@ fn main() {
             session_commands::session_details,
             session_commands::session_stats,
             session_commands::session_events,
+            session_commands::live::live_conversation,
             session_commands::session_memory_access,
             session_commands::enable_session_memories,
             session_commands::session_memories,

@@ -2,6 +2,41 @@
 
 ## Unreleased
 
+- In the Conversation view, web and mail links in messages open in the browser or mail app, on a click or with Enter. Hover a link to see its real address. Any other link stays plain text, and so does a bare name such as `README.md` or `example.com/page`. `MCR-417`, `#88`, `!42` and a commit hash open there too, as in a terminal, when Settings → Links names them for the session's folder. A message over 12,000 characters is cut, and there only links written as Markdown links open (MCR-506).
+- The session toolbar's Usage button is now Profile: its pane shows the profile the session was launched with (name, model and effort), with the session's Usage below it, and an open Usage pane comes back as Profile with Usage unfolded. The app-wide Live list and terminal attach counters moved to a new All session stats button left of Settings in the top bar (MCR-495).
+- Releases are now full GitHub releases, marked latest, no longer pre-releases titled "(preview)"; 202612.13.1 was changed to one by hand.
+- In the Conversation view, table columns no longer collapse to one letter per line: words stay whole, a ticket key that is a link, short or written in full, stays on one line, cells have less space at their sides, and a table too wide for the pane scrolls sideways. Bold text in a message has the size of the text around it (MCR-505).
+- The Conversation view no longer labels messages You and Assistant: your own messages have a clearer background instead. A screen reader still reads who wrote each one (MCR-507).
+- Agent MCR itself no longer adds the `Write(…)` deny rule that Claude Code never matches and warns of at each start (MCR-494).
+- A new session or executor in a folder or repository on a network share that no longer answers holds up only itself, not other starts. Not covered: a session resumed from History or restarted in such a folder, a share that goes away while the start is under way, and an auto-mode root on such a share (MCR-447).
+- Conversation: a tool call that the transcript records twice no longer shows as both requested and failed (MCR-504).
+- A task given to a session that is still starting now waits until Agent MCR has recorded the session, so it is no longer typed too early or into another Codex conversation. A session whose start was never recorded gets no task: the Supervisor is told to end it and start a new one. A task is also refused when the session ends or asks for permission just before it is queued (MCR-465).
+- A task, a message notice, text typed by the Supervisor or an interrupt that had to wait its turn is no longer sent into a permission prompt that opened in the meantime: a task or a notice waits and is typed once after you answer, the others are refused. When a prompt opens in the quarter second between a text and its Enter, the Enter is not sent: the task fails with "typed but not sent", and the session is held, and says why, until you have looked at its input box. "Clear hold" in the session's row menu ends a hold on an empty box, also without a Supervisor (MCR-339).
+- An executor that an agent starts without naming a folder no longer starts outside the agent's folder when that folder was replaced by a link: the call is refused (MCR-508).
+
+### Codex approval review under an auto-mode root
+
+- In a configured auto-mode root such as `~/work`, eligible Codex sessions start with automatic approval review. Codex can review a request to read a remote Git ref on your behalf. The workspace sandbox and its network rules still apply. The session row in Live shows its launch mode and the reason when the harness requests operator review.
+- Implementers, and every session below one, always ask you. Read-only sessions, the root Supervisor, custom inference endpoints and executors with a lower permission ceiling explicitly request operator review. So does a project with a Codex config of its own that you have not trusted in Codex. Managed Codex policy has the final say. A new launch or restart checks the installed Codex CLI and its managed settings. An existing terminal keeps the permissions it started with. Start a fresh session to opt in when an older session has no recorded approval ceiling.
+
+### Links for tickets and pull requests: the cockpit and the Board (Beta)
+
+- A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. A full address an agent wrote is shown as the agent's, with a warning when Settings → Links does not name its site or project. A list shows six references and folds the rest behind **N more**. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
+- A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. **Tickets**, under Usage in the session's Profile pane, links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
+- Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
+
+## Agent MCR 202612.13.1 (2026-12-13)
+
+The first release with a Linux package, beside the macOS disk image and the Windows installer.
+
+### Linux (preview)
+
+- Each release now also carries a .deb for 64-bit Linux (x86_64), built on Ubuntu 22.04, so it runs there and on later Debian and Ubuntu releases, such as Debian 12. Install it with `sudo apt install ./Agent-MCR_<version>_amd64.deb`; it does not update itself. The release workflow installs it in a clean Ubuntu 22.04 container and removes it again; the Linux build has not yet been validated on a Linux desktop.
+
+## Agent MCR 202612.12.1 (2026-12-12)
+
+Agent MCR now numbers releases by calendar date. This is the first build for 12 December 2026. It includes the changes prepared for 0.4.0 and 0.4.1 since the published 0.3.2 preview.
+
 ### A session on its own branch (Beta)
 
 - **New agent** can start a session on a branch. Tick **Work on a branch, in a worktree of its own**, name the branch, and give the base of a new branch, or leave the base empty to start from what the folder has checked out. Agent MCR makes the Git worktree in a `wt` folder beside the repository and starts the session there. A branch that exists is checked out as it is. Before, only a supervising agent could ask for a worktree.
@@ -13,26 +48,21 @@
 - It is offered with roles and supervision (Beta), for Claude Code, Codex and Qwen Code. A terminal, OpenCode and Antigravity get no worktree.
 - Not in this version: a setting for where worktrees go and how they are named.
 
-### Links for tickets and pull requests: the cockpit and the Board (Beta)
-
-- A reference in the cockpit (a track's refs, a task's ref and the refs of a decision it asks for) is now a link when the Settings → **Links** of the folder of the agent that published it name where it goes. A click shows where it goes first, as an action's link does, and opens it in your browser only after you confirm. A full address an agent wrote is shown as the agent's, with a warning when Settings → Links does not name its site or project. A list shows six references and folds the rest behind **N more**. The cockpit opens only public `https://` addresses: a reference on a self-hosted GitLab over http, on a port or on a local host stays text there, and is still a link in the terminal.
-- A row in the Live list shows the tickets, pull requests and commits it names (in what it asks you, in what it waits for, and in its work) as links under the row. Session details → **Tickets** links the keys you named. A click opens the browser, as a link in the terminal does, and does not select the row.
-- Agents may now write the short forms in a cockpit's refs. Elsewhere outside the terminal they still write the full address.
-
-### Agents working together
-
-- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
-
 ### Memory beside a session
 
 - The **Documents** button of a session's pane is now **Memory**. The pane opens on the memory notes Claude Code keeps for the session's folder: the index (`MEMORY.md`) first, then the notes by type (feedback, project, reference, user), the newest first. The folder's CLAUDE.md, AGENTS.md, rules, plans and skills follow, as before.
 - A session in a git work tree, or in a subfolder of a repository, now shows the memory of the repository's main work tree: Claude Code keeps one memory for a repository. Before, such a session showed no memory notes.
 - An open note shows its type, its description, when it changed and which session wrote it. A `[[name]]` link in a note opens the note it names; a name with no note stays text.
 - A description with quotation marks inside it no longer shows backslashes.
+- In the Memory index, links and their descriptions flow together in normal Markdown lists.
 
-## Agent MCR 0.4.1 (2026-12-11)
+### Ask about a selection (Beta)
 
-0.4.0 was never published: its release was stopped before any build went out. 0.4.1 holds everything 0.4.0 was to bring, and what came after.
+- Select lines in an agent's terminal, right-click and choose **Ask in a sub-session…** (or press Cmd+Shift+C), then type your question. A new session answers it in a pane beside the one you asked in.
+- By default the answer comes from a copy of that session's conversation, so it already knows what the lines are about; the session itself goes on as it was. Claude Code, Codex and Qwen Code can be copied. For another agent, or if you choose, a new session answers with only the lines you selected.
+- The new session is listed under the one you asked in, which is not told of it: its reports reach you only. A Claude Code session starts in plan mode, because a copy works in the same folder; Codex and Qwen Code have no plan mode and start in their usual mode. You can turn both off in the dialog.
+- **Copy as task** is still there, beside Ask. Text that looks like a token or a key is refused, as before.
+- It is a Beta feature: Settings → Features shows it as **Ask about a selection**.
 
 ### Features: Stable, Beta and Experimental
 
@@ -131,7 +161,7 @@
 - The Usage pane shows what a Claude session's context starts with: tool names per MCP server (with the servers that connected late), the skill listing and how often it was sent, MCP instructions and instruction files (MCR-47).
 - It also shows the average context per response, the share of responses above 200K tokens, and tools ranked by what their answers cost while they stay in context.
 - With two or more sessions running, an **All sessions** list (closed until clicked) shows each with its start, average and peak context, compactions, cold wakeups and cost, over the session's whole life.
-- The size left after a compaction is read again (MCR-317). The session history is read again once after the update.
+- After Claude compacts a session, Usage shows the token count recorded at compaction. When the transcript omits that count, Usage estimates it from the summary. Existing session history is reread once after updating (MCR-317).
 
 ### Smaller answers from the mcr tools
 
@@ -140,6 +170,7 @@
 
 ### Agents working together
 
+- Two sessions that answer each other faster than about one message every 25 seconds between them, or in a chain of more than 8 replies, are refused. A pair may send each other 24 messages in ten minutes, and one chain of replies may hold 8; past either, the message is refused with the reason (`pair_limit` or `hop_limit`), nothing is sent, and you get one notification for the pair. A slower loop of new messages is not refused, only held to 24 messages per ten minutes. Harness notices, reports and Slack messages do not count (MCR-296).
 - A question that a peer has read and not yet answered is no longer the first message to go when the message store is full (2,000 messages). Before, any new message could then remove it: the peer's `reply` failed with "No message", and the session that asked got no answer. Such a question now stays while both sessions run: every other message goes before it, read ones before unread ones. This holds for up to 1,000 such questions; with more of them in a full store, messages go by age as before (MCR-302).
 - A message is no longer lost as read when an agent's client gives up on a waiting call (`listen`, or `ask` with `wait`) before the answer arrives, for example at the client's own time limit for one tool call. When the client says that it gave up before the answer came, or when the program that made the call (the session's `mcr` bridge, or `agent-mcr --harness-tool`) has ended before the answer is written, the message is unread again and the session is told of it as usual. This holds for sessions started after the update. Not noticed: a client that drops an answer without saying so, a client that says it gave up only after the answer was already on its way, and a client that closed its side of a bridge that is still running. `read_inbox` with `all` still shows such a message. `listen` with `reply_to` still returns a reply that was already read (MCR-300).
 - The peer guide names the default time limits for one tool call: 60 seconds in Codex, 600 in Qwen Code. Claude Code has none below the 600 seconds a wait may last.

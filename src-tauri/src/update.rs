@@ -185,7 +185,7 @@ pub fn install_for(latest: &str, installed: &str) -> &'static crate::agent_insta
 /// Homebrew replaced this app's program file since it started: another
 /// file at its path, there whole (a missing one is not yet replaced)
 pub fn replaced() -> bool {
-    let Ok(exe) = std::env::current_exe() else { return false };
+    let Ok(exe) = crate::peer::current_exe() else { return false };
     match (crate::upgrade::stamp_of(&exe), crate::upgrade::build()) {
         (Some(now), Some(started)) => now != started,
         _ => false,
@@ -238,6 +238,9 @@ mod tests {
     #[test]
     fn only_a_later_version_is_newer() {
         assert!(newer("0.3.0", "0.2.9"));
+        assert!(newer("202701.03.1", "0.4.1"));
+        assert!(newer("202701.03.10", "202701.03.9"));
+        assert!(!newer("202701.03.1", "202701.3.1"));
         assert!(newer("0.10.0", "0.9.9"), "numbers, not text");
         assert!(newer("1.0.0,abc123", "0.3.0"), "a cask's version with its build after a comma");
         assert!(!newer("0.3.0", "0.3.0"));

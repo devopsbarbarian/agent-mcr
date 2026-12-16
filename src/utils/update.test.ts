@@ -29,6 +29,7 @@ describe('update', () => {
   });
 
   it('links a release by its tag', () => {
+    expect(releaseUrl('202701.03.1')).toBe('https://github.com/lambda-house/agent-mcr/releases/tag/v202701.03.1');
     expect(releaseUrl('0.3.1')).toBe('https://github.com/lambda-house/agent-mcr/releases/tag/v0.3.1');
   });
 });

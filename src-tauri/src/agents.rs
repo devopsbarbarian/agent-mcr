@@ -300,6 +300,11 @@ pub struct Launch<'a> {
     /// A new conversation id chosen by the harness, so the transcript link is exact
     pub agent_session: Option<&'a str>,
     pub resume: Option<&'a str>,
+    /// With `resume`: continue a copy of that conversation, under the new id
+    /// in `agent_session` where the agent takes one, and leave the original
+    /// as it was (MCR-125 S1). Only for an agent whose envelope says
+    /// `history.fork`; `command_line` and `windows_args` refuse it otherwise
+    pub fork: bool,
     pub task: Option<&'a str>,
     /// Pass the hooks that the agent runs only after the person trusted them
     /// in the agent itself (Codex, MCR-74). Unix only for now: see
@@ -313,12 +318,18 @@ pub struct Launch<'a> {
     /// Set only by the harness after matching an operator-configured root
     /// (MCR-152 for Claude, MCR-162 for Codex).
     pub auto_root: Option<&'a str>,
+    /// The verdict for this launch under a matched root, after checking the
+    /// executor's ceiling and Codex's reviewer support. Only fixed reasons
+    /// from the harness go into the session's effective mode.
+    pub codex_review: Option<Result<(), &'a str>>,
     /// Why the Codex socket profile is not passed although a root matched:
     /// the harness's launch check (`codex_sockets::check`) could not
     /// establish its policy, so the session gets plain workspace-write with
     /// its network explicitly off (MCR-162 reviews 17269 P1, 17282 P1). A
     /// fixed message, never text from the check
     pub sockets_refused: Option<&'a str>,
+    /// A positive check for this launch, independent of review under the root.
+    pub codex_socket_granted: bool,
     /// With the socket profile: commands may also listen on TCP, because
     /// the macOS firewall was on at the check (owner's decision 17284)
     pub codex_ports: bool,
@@ -456,9 +467,26 @@ pub(crate) const KEPT: [&str; 23] = [
     "AGENT_MCR_PROFILE", "AGENT_MCR_SESSION", "AGENT_MCR_HARNESS", "CLAUDE_CODE_ENABLE_PROMPT_SUGGESTION",
 ];
 
+/// Words that run the program after them in the checked folder `cwd`, after
+/// the login shell's startup files: for an endpoint session, for a Codex
+/// session with automatic review and for the check of that review's config.
+/// `\builtin cd` goes past a `cd` function or alias of theirs (bash, zsh),
+/// `\command cd` where there is no `builtin` (dash; in zsh it runs
+/// `/usr/bin/cd`, which changes nothing), and a folder that cannot be entered
+/// runs nothing (`&&`). Then a `/bin/sh`, started by `env` (empty, or
+/// `/usr/bin/env -i ` for one with no variables, so none of the shell's
+/// functions), runs the program only from that folder, asked of
+/// `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
+#[cfg(any(unix, test))]
+pub(crate) fn in_folder(cwd: &str, env: &str) -> String {
+    let q = sh(cwd);
+    format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }} && exec {env}/bin/sh -c {} {q} ", sh(IN_FOLDER))
+}
+
 /// How a Unix line runs its agent: `exec ` for an ordinary launch, its line
-/// as it was. An endpoint launch runs it under `/usr/bin/env -i`, after the
-/// login shell's files, with what `KEPT` names that is set and the
+/// as it was, and from the checked folder (`in_folder`) with automatic
+/// review, whose config was read there. An endpoint launch runs it under
+/// `/usr/bin/env -i`, after the login shell's files, with what `KEPT` names that is set and the
 /// adapter's own variables (`set`, its `env` for the launch: the endpoint and
 /// the home); a variable `set` names is not kept, and an empty one is left
 /// out. So nothing of the person's environment reaches the agent but what
@@ -466,37 +494,18 @@ pub(crate) const KEPT: [&str; 23] = [
 #[cfg(any(unix, test))]
 pub(crate) fn exec_words(l: &Launch, set: &[(&'static str, String)]) -> Result<String, String> {
     if l.inference.is_none() {
-        return Ok("exec ".into());
+        return Ok(l.cwd.filter(|_| l.codex_uses_auto_review()).map_or_else(|| "exec ".into(), |cwd| in_folder(cwd, "")));
     }
-    // Into the folder that was checked, after the startup files: `\builtin
-    // cd` past a `cd` function or alias of theirs (bash, zsh), `\command cd`
-    // where there is no `builtin` (dash), and one that cannot be entered
-    // runs nothing (`&&`). Then a `/bin/sh` with no variables, so none of
-    // the shell's functions, starts the agent only from that folder, asked
-    // of `/bin/pwd -P`: a `cd` that went elsewhere stops it (review of 603d5fd)
     let cwd = l.cwd.filter(|c| !c.is_empty()).ok_or_else(|| "An endpoint launch starts in its checked folder".to_string())?;
-    let q = sh(cwd);
-    let mut w = vec![
-        format!("{{ \\builtin cd -P -- {q} 2>/dev/null || \\command cd -P -- {q}; }}"),
-        "&&".into(),
-        "exec".into(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-        "/bin/sh".into(),
-        "-c".into(),
-        sh(IN_FOLDER),
-        q.clone(),
-        "/usr/bin/env".into(),
-        "-i".into(),
-    ];
+    let mut w = vec![in_folder(cwd, "/usr/bin/env -i ") + "/usr/bin/env -i"];
     // `${N+"N=$N"}`: one word when the variable is set, none when not
     w.extend(KEPT.iter().filter(|n| !set.iter().any(|(s, _)| s == *n)).map(|n| format!("${{{n}+\"{n}=${n}\"}}")));
     w.extend(set.iter().filter(|(_, v)| !v.is_empty()).map(|(n, v)| sh(&format!("{n}={v}"))));
     Ok(w.join(" ") + " ")
 }
 
-/// What starts an endpoint session's agent once its folder is entered
-/// (`exec_words`): only when the process is in the checked folder (`$0`)
+/// What starts the program once its folder is entered (`in_folder`): only
+/// when the process is in the checked folder (`$0`)
 #[cfg(any(unix, test))]
 const IN_FOLDER: &str = "case \"$(/bin/pwd -P)\" in \"$0\") exec \"$@\" ;; esac; echo \"Agent MCR: not started, as the session is not in the folder that was checked\" >&2; exit 1";
 
@@ -627,7 +636,39 @@ impl Launch<'_> {
     /// A Codex session under a root in workspace-write gets Unix sockets
     /// (MCR-162) unless the launch check refused them; read-only keeps its mode
     pub fn codex_sockets(&self) -> bool {
-        self.takes_sockets() && self.auto_root.is_some() && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+        self.takes_sockets() && self.auto_root.is_some() && self.codex_socket_granted && self.sockets_refused.is_none() && self.codex_mode() == "workspace-write"
+    }
+
+    /// Before reading the roots or probing Codex, check what the launch can
+    /// use. A custom endpoint has no verified reviewer. Codex cannot enforce
+    /// the delivery tool denies below a delivering lead.
+    pub fn codex_could_auto_review(&self) -> bool {
+        self.takes_sockets()
+            && self.codex_mode() == "workspace-write"
+            && !self.supervisor
+            && !self.plan_first
+            && self.inference.is_none()
+            && !self.below_delivering_lead
+            && (self.sockets_refused.is_none() || self.network_off_checked)
+    }
+
+    /// The reviewed thread starts or resumes in the checked folder. cmd.exe
+    /// can only pass paths accepted by the Windows launch line.
+    pub fn codex_review_cwd_supported(&self, os: &str) -> bool {
+        self.cwd.is_some_and(|p| !p.is_empty() && !p.contains('\0') && (os != "windows" || !p.chars().any(unsupported_cmd_char)))
+    }
+
+    /// The same decision controls the command, its label and what an executor
+    /// can inherit from this session.
+    pub fn codex_uses_auto_review(&self) -> bool {
+        self.auto_root.is_some() && self.codex_review == Some(Ok(())) && self.codex_could_auto_review() && self.codex_review_cwd_supported(host_os())
+    }
+
+    /// Pin the reviewer in both directions. The CLI or the person's config
+    /// may otherwise select auto-review for a session outside the root or
+    /// above the executor's ceiling. Single-quoted TOML works on Windows.
+    fn codex_reviewer_word(&self) -> &'static str {
+        if self.codex_uses_auto_review() { "approvals_reviewer='auto_review'" } else { "approvals_reviewer='user'" }
     }
 
     fn codex_mode(&self) -> &str {
@@ -665,6 +706,7 @@ impl Launch<'_> {
             Some(root) if self.codex_sockets_on(os) && self.codex_ports => format!("root {root}, macOS firewall on at launch"),
             Some(root) if self.codex_sockets_on(os) => format!("root {root}, no ports: {}", self.ports_refused.unwrap_or("not checked")),
             Some(root) if self.claude_uses_auto() => format!("root {root}"),
+            Some(root) if self.codex_review.is_some() && self.sockets_refused.is_none() => format!("root {root}"),
             Some(root) if self.codex_sockets() => format!("root {root}, unix sockets are passed on {CODEX_SOCKETS_OS} only"),
             Some(root) if self.takes_sockets() && self.codex_mode() == "workspace-write" && self.sockets_refused.is_some() => {
                 let network = if self.network_off_checked { CODEX_OFF_CHECKED } else { CODEX_OFF_UNCHECKED };
@@ -681,6 +723,14 @@ impl Launch<'_> {
         for note in notes {
             reason.push_str(", ");
             reason.push_str(note);
+        }
+        if self.codex_uses_auto_review() {
+            return Some(format!("{mode} · automatic approval review ({reason})"));
+        }
+        if let Some(Err(why)) = self.codex_review {
+            reason.push_str(", ");
+            reason.push_str(why);
+            return Some(format!("{mode} · operator review requested ({reason}, managed policy applies)"));
         }
         Some(format!("{mode} ({reason})"))
     }
@@ -937,7 +987,7 @@ pub static CLAUDE_ENVELOPE: Envelope = Envelope {
         supervision: true,
     },
     inference: &[Api::AnthropicMessages],
-    history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true },
+    history: History { store: Store::Jsonl { root: ".claude/projects", depth: 1, records: Records::Claude }, resume: true, fork: true },
     stop: Envelope::stop_with(Interrupt::Key("\x1b")),
 };
 
@@ -975,7 +1025,7 @@ pub static CODEX_ENVELOPE: Envelope = Envelope {
         supervision: false,
     },
     inference: &[Api::OpenaiResponses],
-    history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true },
+    history: History { store: Store::Jsonl { root: ".codex/sessions", depth: 3, records: Records::Codex }, resume: true, fork: true },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 
@@ -1021,7 +1071,7 @@ pub static QWEN_ENVELOPE: Envelope = Envelope {
     // No endpoint until Qwen Code can skip the person's home and upward
     // `.env` and settings files (owner, 10 Dec 2026; MCR-428)
     inference: &[],
-    history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true },
+    history: History { store: Store::Jsonl { root: ".qwen/projects", depth: 2, records: Records::Qwen }, resume: true, fork: true },
     stop: envelope::Stop { idle: Interrupt::Key("\x1b"), working: Interrupt::Key("\x03") },
 };
 
@@ -1038,7 +1088,7 @@ pub static SHELL_ENVELOPE: Envelope = Envelope {
     intake: Intake { mcp: Mcp::None, note: Note::Prompt },
     surface: envelope::NO_SURFACE,
     inference: &[],
-    history: History { store: Store::None, resume: false },
+    history: History { store: Store::None, resume: false, fork: false },
     stop: Envelope::stop_with(Interrupt::Signal("INT")),
 };
 
@@ -1208,11 +1258,7 @@ impl Adapter for Claude {
         if l.note {
             args.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => args.extend(["--resume".into(), id.to_owned()]),
-            (None, Some(id)) if is_uuid(id) => args.extend(["--session-id".into(), id.to_owned()]),
-            _ => {}
-        }
+        args.extend(conversation_words(l));
         Ok(args)
     }
     fn input_box(&self, screen: &str) -> bool {
@@ -1247,10 +1293,9 @@ impl Adapter for Claude {
         if l.note {
             cmd += &format!(" --append-system-prompt {}", sh(PEER_NOTE));
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => cmd += &format!(" --resume {id}"),
-            (None, Some(id)) if is_uuid(id) => cmd += &format!(" --session-id {id}"),
-            _ => {}
+        // Fixed flags and ids checked as UUIDs (`command_line`, `conversation_words`): unquoted, as before
+        for word in conversation_words(l) {
+            cmd += &format!(" {word}");
         }
         if let Some(t) = l.task {
             cmd += &format!(" -- {}", sh(t));
@@ -1344,12 +1389,16 @@ impl Adapter for Claude {
 /// a rule cannot carry refuses the launch (MCR-407 P1-3): the guard is
 /// never dropped in silence
 pub fn config_guard(config_dir: &Path) -> Result<Vec<String>, String> {
-    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code", false)?.map(|dir| deny_rules(&dir)).unwrap_or_default())
+    Ok(guarded_dir(config_dir, CLAUDE_RULE_REFUSED, "Claude Code", false)?.map(|dir| deny_rule(&dir)).into_iter().collect())
 }
 
-/// The guard's two rules, in Claude Code's syntax for absolute paths
-fn deny_rules(dir: &str) -> Vec<String> {
-    ["Edit", "Write"].map(|tool| format!("{tool}(/{dir}/**)")).to_vec()
+/// The guard's one rule, in Claude Code's syntax for absolute paths. An
+/// `Edit` rule with a path covers every file tool that writes, `Write` and
+/// `NotebookEdit` too. Claude Code never matches a `Write` rule with a path
+/// and warns of one at each start (MCR-494); Qwen Code 0.29.4 matches one,
+/// but its `Edit` covers the same tools (`EDIT_TOOLS`, `rule-parser.ts`)
+fn deny_rule(dir: &str) -> String {
+    format!("Edit(/{dir}/**)")
 }
 
 /// What Claude Code's rule syntax would read as more than a path: the
@@ -1613,7 +1662,7 @@ impl Adapter for Codex {
         let mut args: Vec<String> = Vec::new();
         args.push("codex".into());
         if l.resume.is_some() {
-            args.push("resume".into());
+            args.push(if l.fork { "fork" } else { "resume" }.into());
         }
         // The Windows sandbox is not Seatbelt and its managed network is
         // not verified: under a root it keeps plain workspace-write (MCR-162)
@@ -1629,6 +1678,10 @@ impl Adapter for Codex {
             let memory = crate::memory::SERVER;
             args.extend(["-c".into(), format!("mcp_servers.{memory}.command={exe_lit}")]);
             args.extend(["-c".into(), format!("mcp_servers.{memory}.args=['--memory-mcp']")]);
+        }
+        args.extend(["-c".into(), l.codex_reviewer_word().into()]);
+        if l.codex_uses_auto_review() {
+            args.extend(["--cd".into(), l.cwd.unwrap().into()]);
         }
         if l.supervisor {
             args.extend(["-c".into(), format!("mcp_servers.supervisor.command={exe_lit}")]);
@@ -1667,9 +1720,12 @@ impl Adapter for Codex {
         }
         let mut cmd = format!("{}{head}", exec_words(l, &self.env(l))?);
         if l.resume.is_some() {
-            cmd += " resume";
+            cmd += if l.fork { " fork" } else { " resume" };
         }
-        cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools}", sh(&notify));
+        cmd += &format!(" {flags} -c {} -c tui.notifications=true {tools} -c {}", sh(&notify), sh(l.codex_reviewer_word()));
+        if l.codex_uses_auto_review() {
+            cmd += &format!(" --cd {}", sh(l.cwd.unwrap()));
+        }
         for word in codex_endpoint_words(l) {
             cmd += &format!(" {}", sh(&word));
         }
@@ -1842,10 +1898,8 @@ impl Adapter for Codex {
     /// of codex-cli 0.170, and the operator's own config.toml sets it): one
     /// word without `"` or `%`, so it is the same on Windows
     ///
-    /// Delivery keeps `on-request` (MCR-143). Codex's `prefix_rule` allows
-    /// commands outside the sandbox through shared config layers. The
-    /// harness's `PermissionRequest` hook reports the prompt. Only the
-    /// operator decides it (D6 in docs/AGENT_HARNESS_DESIGN.md).
+    /// Delivery keeps `on-request` (MCR-143). The launcher chooses the
+    /// reviewer for a request. The harness hook only reports a prompt.
     fn profile_words(&self, p: &crate::profiles::AgentProfile) -> Result<Vec<String>, String> {
         if p.inference.fallback_model.is_some() || !p.tools.deny.is_empty() || p.tools.only.is_some() {
             return Err("codex takes no fallback model and no tool lists".into());
@@ -2019,13 +2073,12 @@ impl Qwen {
         };
         // The profile's rules, its creator's among them, are checked in `profile_words`
         let mut w = self.profile_words(&p)?;
-        let guard = qwen_guard_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")))?.map(|d| deny_rules(&d)).unwrap_or_default();
-        let guard: Vec<String> = guard.into_iter().filter(|r| !p.tools.deny.contains(r)).collect();
+        let guard = qwen_guard_dir(Path::new(l.settings).parent().unwrap_or(Path::new("")))?.map(|d| deny_rule(&d)).filter(|r| !p.tools.deny.contains(r));
         // The whole list as Qwen Code will read it (review round 2, P1-6)
-        if let Some(fault) = guard.iter().find_map(|r| qwen_rule_fault(r)) {
+        if let Some(fault) = guard.as_deref().and_then(qwen_rule_fault) {
             return Err(fault);
         }
-        w.extend(guard.into_iter().map(|r| format!("--exclude-tools={r}")));
+        w.extend(guard.map(|r| format!("--exclude-tools={r}")));
         Ok(w)
     }
 
@@ -2044,11 +2097,7 @@ impl Qwen {
         if l.note {
             w.extend(["--append-system-prompt".into(), PEER_NOTE.to_owned()]);
         }
-        match (l.resume, l.agent_session) {
-            (Some(id), _) => w.extend(["--resume".into(), id.to_owned()]),
-            (None, Some(id)) if is_uuid(id) => w.extend(["--session-id".into(), id.to_owned()]),
-            _ => {}
-        }
+        w.extend(conversation_words(l));
         Ok(w)
     }
 }
@@ -2421,6 +2470,20 @@ impl Adapter for Shell {
     }
 }
 
+/// Which conversation a Claude Code or Qwen Code launch holds: the one to
+/// continue (`--resume`), a copy of it under the harness's new id
+/// (`--fork-session`, MCR-125 S1), or a new one under that id
+fn conversation_words(l: &Launch) -> Vec<String> {
+    let new = l.agent_session.filter(|id| is_uuid(id));
+    match (l.resume, new) {
+        (Some(id), Some(new)) if l.fork => vec!["--resume".into(), id.to_owned(), "--fork-session".into(), "--session-id".into(), new.to_owned()],
+        (Some(id), None) if l.fork => vec!["--resume".into(), id.to_owned(), "--fork-session".into()],
+        (Some(id), _) => vec!["--resume".into(), id.to_owned()],
+        (None, Some(new)) => vec!["--session-id".into(), new.to_owned()],
+        (None, None) => Vec::new(),
+    }
+}
+
 const BUILT_INS: &[&dyn Adapter] = &[&Claude, &Codex, &Qwen, &Shell];
 
 pub fn adapters() -> impl Iterator<Item = &'static dyn Adapter> {
@@ -2462,6 +2525,7 @@ pub fn for_page() -> Vec<serde_json::Value> {
                 "inference": e.inference,
                 "history": match e.history.store { Store::Jsonl { .. } => "jsonl", Store::Database => "database", Store::None => "none" },
                 "resume": e.history.resume,
+                "fork": e.history.fork,
                 "isAgent": a.is_agent(),
                 "takesTasks": a.is_agent() && level >= crate::profiles::Level::C2,
                 "canSupervise": a.can_supervise(),
@@ -2520,6 +2584,16 @@ pub fn known_adapter(profile: &str) -> Option<&'static dyn Adapter> {
     adapters().find(|a| a.id() == profile)
 }
 
+/// A fork continues a conversation's copy: only with one to copy, and only
+/// for an agent whose command line can (`history.fork`). Any other agent
+/// would continue the conversation itself, beside the session that holds it
+fn may_fork(agent: &dyn Adapter, l: &Launch) -> Result<(), String> {
+    if l.fork && (l.resume.is_none() || !agent.envelope().history.fork) {
+        return Err(format!("{} cannot continue a copy of a conversation", agent.envelope().label));
+    }
+    Ok(())
+}
+
 /// The command line run in the login shell (empty for a plain shell).
 #[cfg(any(unix, test))]
 pub fn command_line(l: &Launch) -> Result<String, String> {
@@ -2530,6 +2604,7 @@ pub fn command_line(l: &Launch) -> Result<String, String> {
     if l.resume.is_some_and(|id| !is_uuid(id)) {
         return Err("Invalid session id to resume".into());
     }
+    may_fork(agent, l)?;
     profile_fits(agent, l)?;
     let task = l.task.map(str::trim).filter(|t| !t.is_empty());
     agent.command_line(agent.profile().command, &Launch { task, ..*l })
@@ -2571,7 +2646,7 @@ pub fn cmd_line(args: &[String]) -> Result<String, String> {
     }
     let mut inner = String::new();
     for (i, arg) in args.iter().enumerate() {
-        if arg.chars().any(|c| matches!(c, '"' | '%' | '\r' | '\n' | '\0')) {
+        if arg.chars().any(unsupported_cmd_char) {
             return Err("Launch argument contains an unsupported character for cmd.exe".into());
         }
         if i > 0 {
@@ -2596,6 +2671,10 @@ pub fn cmd_line(args: &[String]) -> Result<String, String> {
     Ok(inner)
 }
 
+fn unsupported_cmd_char(c: char) -> bool {
+    matches!(c, '"' | '%' | '\r' | '\n' | '\0')
+}
+
 /// Raw argument vector for a Windows launch (without `exec` and without free-text tasks).
 #[cfg(any(windows, test))]
 pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
@@ -2606,6 +2685,7 @@ pub fn windows_args(l: &Launch) -> Result<Vec<String>, String> {
     if l.resume.is_some_and(|id| !is_uuid(id)) {
         return Err("Invalid session id to resume".into());
     }
+    may_fork(agent, l)?;
     profile_fits(agent, l)?;
     // An endpoint session's environment is an allowlist (`exec_words`),
     // which the Windows runner cannot start yet (owner, 10 Dec 2026)
@@ -3493,7 +3573,7 @@ mod tests {
         assert_eq!(
             line,
             format!(
-                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--exclude-tools=Write(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
+                "unset QWEN_CODE; export QWEN_CODE_SYSTEM_DEFAULTS_PATH='/cfg dir/qwen-hooks.json'; exec qwen '--approval-mode' 'auto-edit' '--exclude-tools=Edit(//cfg dir/**)' '--mcp-config' '/cfg dir/qwen-mcp.json' '--allowed-tools=mcp__mcr' '--allowed-tools=mcp__mcr-memory' '--append-system-prompt' {} '--session-id' '{QWEN_ID}'",
                 sh(PEER_NOTE)
             )
         );
@@ -3648,7 +3728,7 @@ mod tests {
         let l = Launch { agent: Some(&denies), settings: "/cfg/qwen-hooks.json", ..qwen_launch() };
         let unix = shell_words(&with_host_os("macos", || command_line(&l)).unwrap());
         let at = unix.iter().position(|w| w == "qwen").unwrap();
-        assert_eq!(unix[at + 1..at + 6], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)", "--exclude-tools=Edit(//cfg/**)", "--exclude-tools=Write(//cfg/**)"]);
+        assert_eq!(unix[at + 1..at + 6], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)", "--exclude-tools=Edit(//cfg/**)", "--mcp-config"]);
         // On Windows the guard is not passed (`config_guard`), the profile's own rule is
         assert_eq!(with_host_os("windows", || windows_args(&l)).unwrap()[1..4], ["--approval-mode", "default", "--exclude-tools=Bash(git push:*)"]);
         // `auto` is its Auto rung, which `check` refuses; `yolo` is none
@@ -3839,9 +3919,9 @@ mod tests {
     fn role_sessions_are_kept_out_of_the_config_folder() {
         with_host_os("macos", || {
             let guard = config_guard(Path::new("/Users/me/Library/Application Support/agent-mcr/")).unwrap();
-            assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)", "Write(//Users/me/Library/Application Support/agent-mcr/**)"]);
+            assert_eq!(guard, ["Edit(//Users/me/Library/Application Support/agent-mcr/**)"]);
             // `%` is a plain character in a rule, and the line is shell-quoted (MCR-407 P1-3)
-            assert_eq!(config_guard(Path::new("/home/me/.config 100%/agent-mcr")).unwrap(), ["Edit(//home/me/.config 100%/agent-mcr/**)", "Write(//home/me/.config 100%/agent-mcr/**)"]);
+            assert_eq!(config_guard(Path::new("/home/me/.config 100%/agent-mcr")).unwrap(), ["Edit(//home/me/.config 100%/agent-mcr/**)"]);
             // A path a rule cannot carry refuses, rather than a broken rule or none
             for dir in ["/Users/o'neil/cfg", "/c[f]g", "/a*b", "/a(b)", "relative", "/a\nb"] {
                 assert!(config_guard(Path::new(dir)).unwrap_err().contains("cannot be written as a deny rule"), "{dir}");
@@ -3851,7 +3931,12 @@ mod tests {
             // A bare launch carries the guard too, as every launch goes through a profile (MCR-407)
             let bare = Launch { profile: "claude", settings: "/cfg/claude-hooks.json", ..Default::default() };
             let words = shell_words(&command_line(&bare).unwrap());
-            assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "Write(//cfg/**)"]), "{words:?}");
+            assert!(words.windows(3).any(|w| w == ["--disallowedTools", "Edit(//cfg/**)", "--allowedTools"]), "{words:?}");
+            // An operator's own `Write` rule stays as written, before the guard (MCR-494)
+            let mut own = full_claude();
+            own.tools.deny = vec!["Write(//cfg/**)".into()];
+            let words = shell_words(&command_line(&Launch { agent: Some(&own), ..bare }).unwrap());
+            assert!(words.windows(4).any(|w| w == ["--disallowedTools", "Write(//cfg/**)", "Edit(//cfg/**)", "--allowedTools"]), "{words:?}");
         });
         // On Windows no path rule is passed (a documented limit), and nothing is refused for it
         assert_eq!(with_host_os("windows", || config_guard(Path::new("C:\\Users\\me\\agent-mcr"))).unwrap(), Vec::<String>::new());
@@ -3905,12 +3990,10 @@ mod tests {
                     }
                 }
             }
-            // Qwen Code launches in a folder with a literal `@`, with both rules naming it as it is
+            // Qwen Code launches in a folder with a literal `@`, with its rule naming it as it is
             let l = bare_of("qwen", "/home/team@work/.config/agent-mcr/qwen-settings.json", "/home/team@work/.config/agent-mcr/qwen-mcp.json");
             let line = command_line(&l).unwrap();
-            for tool in ["Edit", "Write"] {
-                assert!(line.contains(&format!("'--exclude-tools={tool}(//home/team@work/.config/agent-mcr/**)'")), "{line}");
-            }
+            assert!(line.contains("'--exclude-tools=Edit(//home/team@work/.config/agent-mcr/**)'"), "{line}");
             // Where no deny can be written, OpenCode's edit rung asks
             let l = Launch { profile: "opencode", exe: "/x/mcr", ..Default::default() };
             assert_eq!(crate::agents::plugins::opencode_permission(&l)["edit"], "ask");
@@ -4094,7 +4177,7 @@ mod tests {
         // A bare launch is its adapter's bare profile with the harness rules
         // (MCR-414) and the guard (MCR-407)
         let bare = with_host_os("macos", || command_line(&Launch { profile: "claude", settings: "/cfg/s", ..Default::default() })).unwrap();
-        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' 'Write(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
+        assert!(bare.starts_with("exec claude '--permission-mode' 'acceptEdits' '--disallowedTools' 'Edit(//cfg/**)' '--allowedTools' 'mcp__mcr' --settings"), "{bare}");
         assert_eq!(&windows_args(&Launch { profile: "codex", exe: "/x", ..Default::default() }).unwrap()[1..5], ["--sandbox", "workspace-write", "--ask-for-approval", "on-request"]);
     }
 
@@ -4134,6 +4217,66 @@ mod tests {
         // The supervisor profile is for the root only, and the root takes no other
         check(&loaded.get("supervisor@claude-opus").unwrap().profile, "claude", false);
         check(&loaded.get("implementer@claude-opus").unwrap().profile, "claude", true);
+    }
+
+    #[test]
+    fn codex_automatic_review_keeps_the_sandbox_on_new_and_resumed_launches() {
+        let implementer = crate::profiles::bare("codex").unwrap().profile;
+        let mut read_only = implementer.clone();
+        read_only.permissions.mode = Some("read-only".into());
+        let id = "019a3c48-7d0e-7d61-b1f5-6a1f0c6d2b3e";
+        let base = Launch { profile: "codex", exe: "/app/mcr", auto_root: Some("~/work"), cwd: Some("/work/two words"), codex_review: Some(Ok(())), codex_socket_granted: true, ..Default::default() };
+        // New, resumed and forked (MCR-125 S1)
+        for (resume, fork) in [(None, false), (Some(id), false), (Some(id), true)] {
+            for agent in [None, Some(&implementer)] {
+                let launch = Launch { resume, fork, agent, ..base };
+                for os in ["macos", "linux", "windows"] {
+                    let argv = if os == "windows" {
+                        windows_args(&launch).unwrap()
+                    } else {
+                        with_host_os(os, || shell_words(&command_line(&launch).unwrap()))
+                    };
+                    assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='auto_review'"]), "{argv:?}");
+                    assert!(argv.windows(2).any(|w| w == ["--ask-for-approval", "on-request"]), "{argv:?}");
+                    assert_eq!(argv.iter().any(|w| w == "resume"), resume.is_some() && !fork);
+                    assert_eq!(argv.iter().any(|w| w == "fork"), fork);
+                    assert!(argv.windows(2).any(|w| w == ["--cd", "/work/two words"]));
+                    assert_eq!(argv.iter().any(|w| w == "network_proxy"), os == "macos");
+                    assert_eq!(argv.windows(2).any(|w| w == ["--sandbox", "workspace-write"]), os != "macos");
+                    assert!(launch.effective_mode_on(&[], os).unwrap().contains("automatic approval review"));
+                }
+            }
+        }
+        let unusual_folder = Launch { cwd: Some("/work/with%sign"), ..base };
+        assert!(!unusual_folder.codex_review_cwd_supported("windows"));
+        assert!(unusual_folder.codex_review_cwd_supported("linux"));
+        let supervisor = Launch { supervisor: true, ..base };
+        assert!(!supervisor.codex_uses_auto_review());
+        assert!(command_line(&supervisor).is_err());
+        assert!(windows_args(&supervisor).is_err());
+        let refused = Launch { codex_review: Some(Err("policy refused")), ..base };
+        assert!(!refused.codex_uses_auto_review());
+        assert!(refused.effective_mode(&[]).unwrap().contains("policy refused"));
+        for ineligible in [
+            Launch { auto_root: None, ..base },
+            Launch { plan_first: true, ..base },
+            Launch { below_delivering_lead: true, ..base },
+            Launch { sockets_refused: Some("no proxy"), network_off_checked: false, ..base },
+            Launch { agent: Some(&read_only), ..base },
+            Launch { resume: Some(id), fork: true, ..refused },
+            // Nobody decided: operator review
+            Launch { resume: Some(id), fork: true, codex_review: None, ..base },
+            refused,
+        ] {
+            assert!(!ineligible.codex_uses_auto_review());
+            let unix = shell_words(&command_line(&ineligible).unwrap());
+            let windows = windows_args(&ineligible).unwrap();
+            for argv in [unix, windows] {
+                assert!(argv.windows(2).any(|w| w == ["-c", "approvals_reviewer='user'"]), "{argv:?}");
+                assert!(!argv.iter().any(|w| w.contains("approvals_reviewer='auto_review'")), "{argv:?}");
+            }
+            assert!(!ineligible.effective_mode(&[]).unwrap().contains("automatic approval review"));
+        }
     }
 
     /// MCR-162: under an auto-mode root, a Codex session in workspace-write
@@ -4197,7 +4340,7 @@ mod tests {
                 for (refused, ports, checked) in [(None, false, false), (None, true, false), (Some(refusal), false, true), (Some(refusal), false, false)] {
                     for resumed in [None, Some(resume)] {
                         let ports_refused = (refused.is_none() && !ports).then_some(firewall_off);
-                        let l = Launch { profile: "codex", exe: "/x", agent, auto_root: root, sockets_refused: refused, codex_ports: ports, ports_refused, network_off_checked: checked, resume: resumed, ..Default::default() };
+                        let l = Launch { profile: "codex", exe: "/x", agent, auto_root: root, codex_socket_granted: refused.is_none(), sockets_refused: refused, codex_ports: ports, ports_refused, network_off_checked: checked, resume: resumed, ..Default::default() };
                         let eligible = root.is_some() && mode == "workspace-write";
                         let widened = eligible && refused.is_none();
                         let fallback = eligible && refused.is_some();
@@ -4308,7 +4451,8 @@ mod tests {
 
     /// MCR-407: every agent's bare launch carries the guard its envelope
     /// declares, on Unix; and an agent with deny lists carries them on a
-    /// supervised or root launch too
+    /// supervised or root launch too. The deny is the one `Edit` rule, which
+    /// covers every file tool: Claude Code warns of a `Write` one (MCR-494)
     #[test]
     fn every_bare_launch_carries_its_guard() {
         with_host_os("macos", || {
@@ -4325,9 +4469,12 @@ mod tests {
                             "qwen" => format!("--exclude-tools={r}"),
                             _ => r.to_string(),
                         };
-                        assert!(words.contains(&flag("Edit(//cfg/**)")) && words.contains(&flag("Write(//cfg/**)")), "{}: {line}", a.id());
-                        for root in [Launch { auto_root: Some("~/work"), ..bare_of(a.id(), &settings, &mcp) }, Launch { plan_first: true, ..bare_of(a.id(), &settings, &mcp) }] {
-                            assert!(shell_words(&command_line(&root).unwrap()).contains(&flag("Edit(//cfg/**)")), "{}", a.id());
+                        let id = Some("11111111-2222-3333-4444-555555555555");
+                        let bare = || bare_of(a.id(), &settings, &mcp);
+                        for l in [bare(), Launch { auto_root: Some("~/work"), ..bare() }, Launch { plan_first: true, ..bare() }, Launch { agent_session: None, resume: id, ..bare() }] {
+                            let words = shell_words(&command_line(&l).unwrap());
+                            let guard: Vec<_> = words.iter().filter(|w| w.contains("(//cfg/**)")).collect();
+                            assert_eq!(guard, [&flag("Edit(//cfg/**)")], "{}: {words:?}", a.id());
                         }
                     }
                     Guard::Sandbox => assert_eq!(words[2..4], ["--sandbox", "workspace-write"], "{}", a.id()),

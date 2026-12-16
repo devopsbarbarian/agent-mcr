@@ -16,16 +16,24 @@ const CLOSERS: Record<string, string> = { ')': '(', ']': '[', '}': '{' };
 
 const count = (text: string, char: string) => text.split(char).length - 1;
 
-/** The address without the punctuation after it: a closing bracket stays only when the address opened it. */
+/**
+ * The address without the punctuation after it: a closing bracket stays only
+ * when the address opened it. The brackets are counted once, not again for each
+ * character taken off: a long run of `)` blocked the window (MCR-506).
+ */
 function trimmed(text: string): string {
+  // For each closing bracket: how many more of it the text has than of its opener
+  const extra: Record<string, number> = {};
   let end = text.length;
-  for (;;) {
+  for (; end > 0; end--) {
     const last = text[end - 1];
-    if (TRAILING.includes(last)) { end--; continue; }
+    if (TRAILING.includes(last)) continue;
     const opener = CLOSERS[last];
-    if (opener && count(text.slice(0, end), last) > count(text.slice(0, end), opener)) { end--; continue; }
-    return text.slice(0, end);
+    if (!opener) break;
+    extra[last] ??= count(text.slice(0, end), last) - count(text.slice(0, end), opener);
+    if (extra[last]-- <= 0) break;
   }
+  return text.slice(0, end);
 }
 
 /** The http(s) addresses in a line of terminal text. Other schemes stay plain text. */

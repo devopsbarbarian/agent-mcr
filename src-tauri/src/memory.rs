@@ -1766,7 +1766,7 @@ impl RemoteMcp {
         let hello = json!({"jsonrpc": "2.0", "id": self.id(), "method": "initialize", "params": {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "agent-mcr", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": "agent-mcr", "version": crate::upgrade::version()},
         }});
         let (answer, id) = self.signed(None, &hello, until)?;
         let info = Self::result(answer)?;
@@ -1840,7 +1840,7 @@ impl RemoteMcp {
         let hello = json!({"jsonrpc": "2.0", "id": self.id(), "method": "initialize", "params": {
             "protocolVersion": PROTOCOL_VERSION,
             "capabilities": {},
-            "clientInfo": {"name": "agent-mcr", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": {"name": "agent-mcr", "version": crate::upgrade::version()},
         }});
         let (answer, id) = self.signed_under(None, &hello, until, of)?;
         let info = Self::result(answer)?;
@@ -2673,7 +2673,7 @@ impl Memory {
                 done(json!({
                     "protocolVersion": version,
                     "capabilities": {"tools": {"listChanged": false}},
-                    "serverInfo": {"name": "agent-mcr-memory", "version": env!("CARGO_PKG_VERSION")},
+                    "serverInfo": {"name": "agent-mcr-memory", "version": crate::upgrade::version()},
                     "instructions": instructions,
                 }))
             }
