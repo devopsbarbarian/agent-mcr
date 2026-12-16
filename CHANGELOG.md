@@ -12,6 +12,7 @@
 - Conversation: a tool call that the transcript records twice no longer shows as both requested and failed (MCR-504).
 - A task given to a session that is still starting now waits until Agent MCR has recorded the session, so it is no longer typed too early or into another Codex conversation. A session whose start was never recorded gets no task: the Supervisor is told to end it and start a new one. A task is also refused when the session ends or asks for permission just before it is queued (MCR-465).
 - A task, a message notice, text typed by the Supervisor or an interrupt that had to wait its turn is no longer sent into a permission prompt that opened in the meantime: a task or a notice waits and is typed once after you answer, the others are refused. When a prompt opens in the quarter second between a text and its Enter, the Enter is not sent: the task fails with "typed but not sent", and the session is held, and says why, until you have looked at its input box. "Clear hold" in the session's row menu ends a hold on an empty box, also without a Supervisor (MCR-339).
+- An executor that an agent starts without naming a folder no longer starts outside the agent's folder when that folder was replaced by a link: the call is refused (MCR-508).
 
 ### Codex approval review under an auto-mode root
 
