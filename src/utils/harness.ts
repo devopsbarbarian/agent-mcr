@@ -115,18 +115,24 @@ export function branchRequest(branch: string, base: string): OnBranch | undefine
   return from ? { branch: name, base: from } : { branch: name };
 }
 /** What became of a session's managed worktree when Close session closed it (`Harness::close_worktree`, through `end_worktree`) */
-export interface WorktreeEnd { status: 'removed' | 'kept'; path: string; bytesFreed: number; reason?: string }
+export interface WorktreeEnd { status: 'removed' | 'kept' | 'gone'; path: string; bytesFreed: number; reason?: string;
+  /** With `gone`: the folder was not found, but Git still has its entry, so it may be on a volume that is away */
+  listed?: boolean }
 /**
  * What `harness_forget` answers (MCR-233). `worktree`: the session was closed with Close session and had a managed
  * worktree, checked before it was forgotten. `checkout`: the session was NOT forgotten, because it holds that managed
  * worktree and the forget was no Close session; it stays in the list as ended
  */
 export type Forgotten = { worktree?: WorktreeEnd; checkout?: string } | null | void;
-/** The line Live shows when a closed session's worktree stayed; nothing when it was removed, which Reports records */
+/**
+ * The line Live shows when a closed session's worktree stayed, or was not found while Git still lists it: nobody manages it
+ * after the close. Nothing when it was removed, by the close or through Git before it, which Reports records
+ */
 export function keptWorktreeNote(forgotten: Forgotten): string {
   const end = forgotten ? forgotten.worktree : undefined;
+  if (end?.status === 'gone' && end.listed) return `The session is closed. Its worktree folder ${end.path} was not found, but Git still lists it. If it is on a disk that is away, look there for unsaved work: Agent MCR no longer manages it. Reports has a note of it.`;
   if (end?.status !== 'kept') return '';
-  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Git keeps its branch. Reports has the same note.`;
+  return `The session is closed and its worktree ${end.path} is kept: ${end.reason || 'it could not be checked'}. Reports has the same note.`;
 }
 /** The managed worktree an ended session was left in the list for, when a forget that was no Close session met it; else nothing */
 export function heldCheckout(forgotten: Forgotten): string {
@@ -1074,9 +1080,16 @@ export function liveSessionLabel(h: Hosted, titles: Record<string, string> = {})
 
 export type HostedState = 'running' | 'starting' | 'working' | 'idle' | 'waiting' | 'exited' | 'failed';
 
+/**
+ * Ended by a hangup, which on macOS and Linux is how Close session, a supervisor's end and a restart end a session: no failure.
+ * Windows has no hangup: a session ended there leaves with code 1, as a failure does, and is not told apart here. The runner
+ * names the signal ("Hangup: 1" on macOS, "Hangup" on Linux), or the program caught it and left with 128 + 1, as Claude Code does
+ */
+export const hungUp = (exit: HostedExit) => exit.signal ? /^(SIG)?HUP\b|^Hangup\b/i.test(exit.signal) : exit.code === 129;
+
 /** `running` means alive with nothing more known (a shell, or an agent that hasn't reported yet). */
 export function hostedState(h: Hosted): HostedState {
-  if (h.exit) return h.exit.code === 0 && !h.exit.signal ? 'exited' : 'failed';
+  if (h.exit) return (h.exit.code === 0 && !h.exit.signal) || hungUp(h.exit) ? 'exited' : 'failed';
   const state = h.harness?.state;
   return state === 'starting' || state === 'working' || state === 'idle' || state === 'waiting' ? state : 'running';
 }

@@ -1384,7 +1384,7 @@ describe('Live workspace', () => {
     await close(running, [other]);
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r1', true);
     // It stays through the reads of the list that followed
-    expect(note()).toBe('The session is closed and its worktree /work/wt/lane is kept: the worktree has uncommitted or untracked changes. Git keeps its branch. Reports has the same note.');
+    expect(note()).toBe('The session is closed and its worktree /work/wt/lane is kept: the worktree has uncommitted or untracked changes. Reports has the same note.');
     // The next session chosen takes it away
     await act(async () => rows().find(r => r.textContent?.includes('Third session'))!.querySelector('button')!.click());
     expect(note()).toBeUndefined();

@@ -114,6 +114,9 @@ describe('harness helpers', () => {
     expect(hostedState(hosted())).toBe('running');
     expect(hostedState(hosted({ exit: { code: 0, signal: null, at: 1 } }))).toBe('exited');
     expect(hostedState(hosted({ exit: { code: 1, signal: null, at: 1 } }))).toBe('failed');
+    // A hangup is how the harness ends a session: Claude Code leaves with 129, others by the signal itself
+    for (const exit of [{ code: 129, signal: null }, { code: 1, signal: 'Hangup: 1' }, { code: 1, signal: 'Hangup' }, { code: 0, signal: 'HUP' }]) expect(hostedState(hosted({ exit: { ...exit, at: 1 } }))).toBe('exited');
+    for (const exit of [{ code: 137, signal: null }, { code: 1, signal: 'Killed: 9' }, { code: 1, signal: 'Segmentation fault: 11' }]) expect(hostedState(hosted({ exit: { ...exit, at: 1 } }))).toBe('failed');
     const tracked = { name: 'reviewer', profile: 'claude', since: 0, precise: true, agentSession: null, attention: null, lastMessage: null };
     expect(hostedState(hosted({ harness: { ...tracked, state: 'waiting' } }))).toBe('waiting');
     expect(hostedState(hosted({ harness: { ...tracked, state: 'unknown' } }))).toBe('running');
@@ -722,9 +725,14 @@ describe('a session on a branch (MCR-233)', () => {
 
   it('says that a closed session\'s worktree stayed, with the reason, and nothing when it was removed', () => {
     expect(keptWorktreeNote({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0, reason: 'branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main)' } }))
-      .toBe('The session is closed and its worktree /w/wt/lane is kept: branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main). Git keeps its branch. Reports has the same note.');
+      .toBe('The session is closed and its worktree /w/wt/lane is kept: branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main). Reports has the same note.');
     expect(keptWorktreeNote({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0 } })).toContain('is kept: it could not be checked.');
     expect(keptWorktreeNote({ worktree: { status: 'removed', path: '/w/wt/lane', bytesFreed: 2048 } })).toBe('');
+    // Not found while Git still lists it: it may hold work on a disk that is away
+    expect(keptWorktreeNote({ worktree: { status: 'gone', path: '/w/wt/lane', bytesFreed: 0, reason: 'the worktree folder is gone (No such file or directory)', listed: true } }))
+      .toBe('The session is closed. Its worktree folder /w/wt/lane was not found, but Git still lists it. If it is on a disk that is away, look there for unsaved work: Agent MCR no longer manages it. Reports has a note of it.');
+    // A folder removed through Git before the close: nothing stayed
+    expect(keptWorktreeNote({ worktree: { status: 'gone', path: '/w/wt/lane', bytesFreed: 0, reason: 'the worktree folder is gone (No such file or directory)' } })).toBe('');
     // A session without a managed worktree, and an answer of an earlier service
     for (const none of [{}, null, undefined]) expect(keptWorktreeNote(none)).toBe('');
     // A forget that was no close and met a checkout forgot nothing: no worktree was kept or removed

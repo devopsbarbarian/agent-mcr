@@ -94,6 +94,17 @@ it('says what a session works on, as text with no link, no claim of who named it
   expect(host.querySelector('.hs-work-refs')).toBeNull();
 });
 
+it('calls a session the harness hung up ended, and a crash failed', async () => {
+  const row = async (exit: { code: number; signal: string | null }) => {
+    await act(async () => root.render(<HostedRow hosted={hosted({ exit: { ...exit, at: Date.now() } })} label="build"/>));
+    return [host.querySelector('.hs-state-text')?.textContent, host.querySelector('.hs-item-text > small')?.textContent?.split(' · ')[0]];
+  };
+  expect(await row({ code: 129, signal: null })).toEqual(['Exited', 'ended']);
+  expect(await row({ code: 1, signal: 'Hangup: 1' })).toEqual(['Exited', 'ended']);
+  expect(await row({ code: 1, signal: null })).toEqual(['Failed', 'exited with 1']);
+  expect(await row({ code: 1, signal: 'Killed: 9' })).toEqual(['Failed', 'exited by Killed: 9']);
+});
+
 it('shows the Codex launch permissions and reviewer reason in Live', async () => {
   const base = hosted();
   const effectiveMode = 'workspace-write + unix sockets · automatic approval review (root ~/work)';
