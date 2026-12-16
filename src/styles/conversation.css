@@ -1,0 +1,59 @@
+.hs-live-session, .hs-live-content, .hs-feed {
+  display: flex;
+  flex: 1;
+  flex-direction: column;
+  min-height: 0;
+  min-width: 0;
+  position: relative;
+}
+.hs-live-terminal, .hs-conversation { position: absolute; inset: 0; display: flex; flex-direction: column; }
+.hs-live-terminal[inert] { visibility: hidden; }
+.hs-view-switch {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border-bottom: 1px solid var(--line);
+  overflow-x: auto;
+  flex: none;
+}
+.hs-view-switch button, .hs-conversation button {
+  background: transparent;
+  cursor: pointer;
+  text-align: left;
+  border: 0;
+  color: var(--text-muted);
+  font-size: var(--fs-12);
+  border-radius: 5px;
+  padding: 4px 8px;
+}
+.hs-view-switch button:hover, .hs-conversation button:hover, .hs-view-switch [aria-pressed=true] {
+  color: var(--text);
+  background: var(--selected);
+}
+.hs-view-switch span, .hs-conversation small { font-size: var(--fs-12); color: var(--text-muted); padding: 3px 8px; }
+.hs-conversation { background: var(--canvas); overflow: hidden; }
+.hs-conversation .hs-handoff { color: var(--warn); border-bottom: 1px solid var(--line); }
+.hs-handoff span { display: block; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
+.hs-feed [role=link] { cursor: pointer; }
+.hs-feed-scroll { overflow: auto; overflow-anchor: none; flex: 1; padding: 12px; user-select: text; overflow-wrap: anywhere; }
+.hs-feed article { position: relative; max-width: 76ch; margin: auto; padding: 14px 0; font-size: var(--fs-14); }
+/* The background alone shows the person's own message (MCR-507). --input is also the reader's code header and, in the dark theme, its lines: other tokens take their place here. */
+.hs-feed article.user { margin-block: 8px; padding: 12px 14px; background: var(--input); border-radius: 8px; }
+.hs-feed article.user .markdown-body { --input: var(--surface-1); --line: var(--line-strong); }
+.hs-feed article.user small { color: var(--text); }
+/* The speaker, for a screen reader only: not shown, and not in a selection. Never anything inside a message. */
+.hs-feed article > .hs-speaker { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); white-space: nowrap; -webkit-user-select: none; user-select: none; }
+.hs-feed strong:not(.markdown-body *) { font-size: var(--fs-12); color: var(--text-muted); }
+.hs-feed .error, .hs-feed .error strong { color: var(--danger); }
+.hs-feed section { padding: 6px 12px; border-left: 2px solid var(--line); }
+.hs-feed pre { white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-12); }
+/* The last line of a message the service cut: it may be code, so its spaces stay */
+.hs-feed .hs-rest { white-space: pre-wrap; }
+/* `anywhere` lets a column shrink to one letter. Whole words set the width here, and a short form or a ticket key that is a link (MCR-505) is one word; a table too wide for the feed scrolls by itself. */
+.hs-feed table { display: block; overflow-x: auto; overflow-wrap: break-word; }
+.hs-feed table :is(th, td) { padding-inline: var(--sp-2); }
+.hs-feed :is(th, td) .hs-reference { white-space: nowrap; }
+.hs-feed .markdown-body > :first-child { margin-top: 0; }
+.hs-feed .markdown-body > :last-child { margin-bottom: 0; }
+.hs-feed .hs-latest { position: absolute; bottom: 8px; right: 16px; background: var(--surface-1); border: 1px solid var(--line); }

@@ -1,8 +1,10 @@
 import { basename as base, isAbsolutePath } from '../utils/paths';
 import { memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type MouseEvent as ReactMouseEvent } from 'react';
-import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
+import { ArrowLeft, ArrowRight, BellRing, Brain, Check, ChevronDown, ChevronRight, Copy, CornerDownRight, Eraser, Eye, EyeOff, Folder, FolderOpen, FolderPlus, GitCompare, History, IdCard, Link2, ListTree, MoreHorizontal, Network, Palette, Play, Plus, Radar, RotateCw, Search, SquareDashed, Terminal, Unlink, X } from 'lucide-react';
 import { Button, Dialog, Menu, keepSame } from '@lambda-house/ui';
 import { LayoutView, Pane, PaneMenu, PaneTitle, ShellTools, closeLeaf, findLeaf, leaves as leavesOf, splitLeaf, usePaneTypes, type Layout, type LayoutNode, type PaneContext, type PaneRef, type PaneType } from '@lambda-house/workbench';
+import type { ConversationDrafts } from './ConversationComposer';
+import { LiveSession, type ReadingPlaces } from './LiveConversation';
 import TerminalPane, { keep } from './TerminalPane';
 import type { AskSetup } from './TaskCopyDialog';
 import AgentMark from './AgentMark';
@@ -21,7 +23,7 @@ import { cacheClass, indexedSession, useSessionMetrics } from './SessionMetrics'
 import { EarlierRow, HostedRow, hostedDetail, needsYou, ProgramLine } from './SessionRow';
 import UpdateBar from './UpdateBar';
 import { UpdateRun } from './UpdateRun';
-import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
+import { isUpdateInstall, sessionResolver, branchRequest, keptWorktreeNote, heldCheckoutNote, agentProfileLabel, agentProfileTitle, canRestart, clearableHold, directorySections, ENDED_ROW_GRACE_MS, folderVisibility, HIDDEN_REASON, type HiddenReason, executorsBelow, HARNESS_PREFERENCES_CHANGED, AGENTS_CHECKED, harnessApi, LEGACY_SERVICE_HINT, SESSIONS_MOVED, hostedState, isSupervisor, liveSessionLabel, type NeedLinks, maybeOpenElsewhere, notAllowed, relationRows, runningFor, sectionFolders, SESSION_DRAG_TYPE, sessionReference, sessionSummary, shellHealth, shortPath, showHostedRow, STATE_LABEL, storeNoticeLines, subagentActive, subfolderTag, supervisorChoices, tildePath, type AgentCheck, type HarnessStatus, type OnBranch, type RelationRow, type Hosted, type Resumable } from '../utils/harness';
 import { useStore } from '../store';
 import { adoptColour, colourSession, ownColour, shownColour, TILE_COLOUR_LABEL, TILE_COLOURS, type TileColour } from '../utils/tileColours';
 import { EMPTY_HISTORY, renamed, step, visit } from '../utils/liveHistory';
@@ -78,7 +80,9 @@ const rowUsesClock = (h: Hosted, session?: Session) => {
 
 /** The pane beside a terminal */
 
-interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string; disabled?: boolean }
+interface Action { label: string; icon: React.ReactNode; run: () => void; title?: string; disabled?: boolean;
+  /** About what the person saw when the menu opened: shown only if it was there then, and run as it was then */
+  asOpened?: boolean }
 /** An agent's name in a menu, with its channel when it is not stable (features.rs: a badge, never a switch) */
 const withChannel = (label: string, channel: Channel | undefined) => channel && channel !== 'stable' ? `${label} · ${CHANNEL_LABEL[channel]}` : label;
 
@@ -87,8 +91,11 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
   /** A pane header's tool: a ghost button with `icon` and this text after it (none: the icon alone) */
   tool?: { text?: string } }) {
   const [at, setAt] = useState<{ top: number; right: number } | null>(null);
+  const opened = useRef<Action[]>([]);
   const wrap = useRef<HTMLSpanElement>(null);
+  const list = () => typeof actions === 'function' ? actions() : actions;
   const toggle = (e: React.MouseEvent<HTMLButtonElement>) => {
+    opened.current = list().filter(a => a.asOpened);
     // Fixed position: the list scrolls and would clip a menu placed inside it
     const box = e.currentTarget.getBoundingClientRect();
     setAt(at ? null : { top: box.bottom + 2, right: Math.max(4, window.innerWidth - box.right) });
@@ -98,9 +105,9 @@ function RowMenu({ label, actions, icon, title = 'Actions', className = 'hs-acti
       ? <Button variant="ghost" size="xs" icon={icon} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{tool.text || undefined}</Button>
       : <button type="button" className={buttonClassName} aria-haspopup="menu" aria-expanded={!!at} aria-label={label} title={title} disabled={disabled} onClick={toggle}>{icon ?? <MoreHorizontal size={14}/>}</button>}
     {at && <Menu label={label} at={at} anchorRef={wrap} wrap={wrapItems} onClose={() => setAt(null)}
-      items={(typeof actions === 'function' ? actions() : actions).map(a => ({ key: a.label, label: a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
+      items={list().filter(a => !a.asOpened || opened.current.some(o => o.label === a.label)).map(a => ({ key: a.label, label: a.label, title: a.title, icon: a.icon, disabled: a.disabled, onSelect: () => {
         // The latest action of that name: a memoized row's menu still acts on the current Live state
-        const current = typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
+        const current = a.asOpened ? opened.current.find(o => o.label === a.label) : typeof actions === 'function' ? actions().find(next => next.label === a.label) : a;
         current?.run();
       } }))}/>}
   </span>;
@@ -316,6 +323,9 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // The background processes are not allowed: never asked ('new'), or stopped by the person
   const [gate, setGate] = useState<'new' | 'stopped' | null>(null);
   const [hosted, setHosted] = useState<Hosted[]>([]);
+  const conversationDrafts = useRef<ConversationDrafts>(new Map());
+  const readingPlaces = useRef<ReadingPlaces>(new Map());
+  useEffect(() => { if (!sessionAccess) readingPlaces.current.clear(); }, [sessionAccess]);
   const metrics = useSessionMetrics(active, hosted, sessionAccess);
   // The hosted conversations' titles come with their figures, every ten seconds; the index's (for earlier
   // sessions) with the Sessions workspace's snapshot, which it reads seldom while Live is shown (MCR-139)
@@ -967,7 +977,7 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
   // After a read that failed nothing is a need link (review 17589): the last good read may name a need that closed since
   const needKeys = supervisor && !cockpitRead.error ? (cockpitRead.cockpit?.actions ?? []).filter(a => a.need && a.by).map(a => `${a.by}/${a.id}`).sort().join(' ') : '';
   const isNeed = useCallback((part: string, id: string) => needKeys.split(' ').includes(`${part}/${id}`), [needKeys]);
-  // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal
+  // The references of each session's folder (MCR-455): what the person's setting makes a link in its terminal and its Conversation view
   const referencesOf = useReferenceMatchers();
   // A need link's own part in a terminal: the root Supervisor publishes under the role's key
   const needsOf = useMemo(() => {
@@ -1133,11 +1143,17 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
     finally { setStarting(false); }
   };
   const connect_to = (id: string, supervisorId: string | null) => { setBinding(''); act(async () => { await harnessApi.bind(id, supervisorId); }); };
+  // The service refuses a `since` that is no longer the session's hold, so a later hold stays
+  const clearHold = (h: Hosted): Action[] => {
+    const since = clearableHold(h);
+    return since === undefined ? [] : [{ label: 'Clear hold', icon: <Eraser size={13}/>, title: 'Only after you looked at its input box and found it empty: what waits for this session may then be typed there', asOpened: true, run: () => act(() => harnessApi.clearDraft(h.id, since)) }];
+  };
   const actions = (h: Hosted): Action[] => [
     // Any agent session can have executors; the Supervisor sees everything already
     ...(isAgent(h) && !isSupervisor(h) && supervisionOn ? offered(knownAgents(), foundAgents).filter(a => a.takesTasks && startable.some(p => p.id === a.id)).map(a => ({ label: `New executor (${a.label}) · Beta`, icon: <CornerDownRight size={13}/>, run: () => void startExecutor(h.cwd, h.id, a.id) })) : []),
     ...(!h.exit && !isSupervisor(h) && !h.harness?.supervisor && supervisionOn ? [{ label: 'Connect to supervisor…', icon: <Link2 size={13}/>, run: () => setBinding(h.id) }] : []),
     ...(!h.exit && h.harness?.supervisor ? [{ label: 'Detach from supervisor', icon: <Unlink size={13}/>, run: () => connect_to(h.id, null) }] : []),
+    ...clearHold(h),
     { label: 'Colour…', icon: <Palette size={13}/>, run: () => setColouring(h.id) },
     { label: 'Copy reference', icon: <Copy size={13}/>, run: () => copyReference(h) },
     ...(canRestart(h, !!status?.legacyService) ? [{ label: 'Restart (reload settings)', icon: <RotateCw size={13}/>, run: () => restart(h) }] : []),
@@ -1744,7 +1760,10 @@ export default function LiveWorkspace({ active, recentDirectories, titles: index
                       // Only the selected, focused pane takes the keyboard on mount, or a link's focus;
                       // never from the card a need link opened over the Supervisor's terminal
                       const selectedPane = selected === h.id && focusedItem?.kind === 'session' && focusedItem.id === h.id;
-                      return <TerminalPane key={h.id} id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>;
+                      return <LiveSession key={h.id} session={h} granted={sessionAccess} places={readingPlaces.current} drafts={conversationDrafts.current} references={referencesOf(h.cwd)}
+                        linked={selectedPane && linked?.id === h.id} focusTerminal={() => setLinked({ id: h.id, at: Date.now() })}>
+                        {reading => <TerminalPane id={h.id} name={sessionLabel(h)} active={active} newLineOnShiftEnter={newLineOnShiftEnter(h)} focusOnMount={!reading && selectedPane && !(cardKeeps && isSupervisor(h))} onQuit={() => quit(h)} isSession={isSession} onSession={follow} onEnded={followEnded} needs={needsOf(h.id)} onNeed={followNeed} references={referencesOf(h.cwd)} focusAt={selectedPane && linked?.id === h.id ? linked.at : undefined} onFocused={() => setLinked(l => l?.id === h.id ? null : l)} ask={askSetup(h)}/>}
+                      </LiveSession>;
                     }}>
                       {() => <>
                         {!parked && stats && isFocused && <SessionProfile session={h} active={active} usageOpen={usageOpen} onUsageOpen={openUsage} all={{ hosted, data: metrics, label: sessionLabel, onSession: select }}/>}

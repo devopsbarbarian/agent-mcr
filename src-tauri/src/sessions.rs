@@ -96,6 +96,8 @@ impl Usage {
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Event {
+    #[serde(default)]
+    pub truncated: bool,
     pub seq: u64,
     pub at: String,
     pub kind: String,
@@ -439,6 +441,14 @@ impl Context {
 #[derive(Clone, Default, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
+    // Kept with parser state, omitted from summaries. A legacy checkpoint
+    // upgrades on first Live use without reindexing all other history.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    live_revision: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    mixed_ids: bool,
     pub id: String,
     pub provider: String,
     pub parent_id: Option<String>,
@@ -476,6 +486,9 @@ pub struct Session {
 impl Session {
     fn summary(&self) -> Self {
         Self {
+            live_revision: String::new(),
+            conversation_id: None,
+            mixed_ids: false,
             id: self.id.clone(),
             provider: self.provider.clone(),
             parent_id: self.parent_id.clone(),
@@ -540,6 +553,7 @@ impl Session {
             seq: self.event_count,
             at: at.into(),
             kind: kind.into(),
+            truncated: text.chars().nth(12000).is_some(),
             text: text.chars().take(12000).collect(),
             tool,
             fact: None,
@@ -597,6 +611,7 @@ impl Session {
             seq: self.event_count,
             at: at.into(),
             kind: kind.into(),
+            truncated: text.chars().nth(12000).is_some(),
             text: text.chars().take(12000).collect(),
             tool: tool.clone(),
             fact: Some(fact),
@@ -625,6 +640,10 @@ struct Indexed {
     /// Tool calls whose result hasn't been seen yet: call id → tool name
     #[serde(default)]
     calls: HashMap<String, String>,
+    /// Pending Codex calls allowed to supply a text status header. Keep the
+    /// existing name map for byte accounting. Old checkpoints grant none.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    codex_status_calls: BTreeSet<String>,
     cumulative: Usage,
     has_records: bool,
     /// Codex: the session's token total at the latest `token_count` counted
@@ -672,6 +691,11 @@ impl Indexed {
             offset: 0,
             modified: 0,
             session: Session {
+                live_revision: format!(
+                    "{}{}",
+                    live::revision_prefix(provider),
+                    digest(&format!("{path:?}:{:?}", SystemTime::now()))
+                ),
                 id: stem,
                 provider: provider.into(),
                 origin: if parent.is_some() {
@@ -691,6 +715,7 @@ impl Indexed {
             },
             records: HashMap::new(),
             calls: HashMap::new(),
+            codex_status_calls: BTreeSet::new(),
             cumulative: Usage::default(),
             has_records: false,
             codex_total: 0,
@@ -763,8 +788,17 @@ impl Indexed {
             match kind {
                 "session_meta" => {
                     // Forks embed their parent's metadata later: the FIRST metadata is authoritative.
-                    if self.session.cwd.is_empty() {
+                    if let Some(first) = &self.session.conversation_id {
+                        // Only the fork's own declaration can vouch for a
+                        // different id. A later row cannot grant itself access.
+                        let id = strv(p, "id");
+                        if id.is_empty() || (&id != first && self.session.forked_from.as_ref() != Some(&id)) {
+                            self.session.mixed_ids = true;
+                        }
+                    } else if self.session.cwd.is_empty() {
+                        self.session.mixed_ids |= self.session.event_count > 0;
                         self.session.id = strv(p, "id");
+                        self.session.conversation_id = Some(self.session.id.clone());
                         self.session.cwd = strv(p, "cwd");
                         self.session.name = strv(p, "agent_path");
                         self.session.parent_id = p["parent_thread_id"]
@@ -886,16 +920,30 @@ impl Indexed {
                             .unwrap_or("")
                             .to_string();
                         let fact = tool_fact(p, &args, &name, self.offset);
-                        self.called(p["call_id"].as_str().unwrap_or(""), &name, &fact);
+                        let call = p["call_id"].as_str().unwrap_or("");
+                        // Codex can repeat a call record. Keep eligibility only
+                        // when every record for the ID names the same builtin.
+                        let builtin = codex_builtin_namespace(p)
+                            && self.calls.get(call).is_none_or(|prior| {
+                                prior == &name && self.codex_status_calls.contains(call)
+                            });
+                        self.called(call, &name, &fact);
+                        if builtin && self.calls.contains_key(call) {
+                            self.codex_status_calls.insert(call.into());
+                        } else {
+                            self.codex_status_calls.remove(call);
+                        }
                         self.session.tool_event(at, "tool", args, Some(name), fact);
                     }
                     "function_call_output" | "custom_tool_call_output" => {
                         let text = value_text(&p["output"]);
-                        self.returned(p["call_id"].as_str().unwrap_or(""), text.len());
+                        let call = p["call_id"].as_str().unwrap_or("");
                         let mut fact = tool_fact(p, &text, "", self.offset);
-                        fact.exit_code = p["output"]["exit_code"]
-                            .as_i64()
-                            .or_else(|| recorded_exit(&text));
+                        let builtin =
+                            self.codex_status_calls.remove(call) && codex_builtin_namespace(p);
+                        let tool = self.calls.get(call).filter(|_| builtin).map(String::as_str);
+                        fact.exit_code = recorded_exit(&p["output"], tool);
+                        self.returned(call, text.len());
                         fact.explicit_error = p["output"]["isError"]
                             .as_bool()
                             .or_else(|| fact.exit_code.map(|v| v != 0));
@@ -914,6 +962,9 @@ impl Indexed {
             }
             if self.session.parent_id.is_none() {
                 if let Some(id) = r["sessionId"].as_str() {
+                    if self.session.conversation_id.get_or_insert_with(|| id.into()) != id {
+                        self.session.mixed_ids = true;
+                    }
                     self.session.id = id.into();
                 }
             }
@@ -1197,7 +1248,18 @@ impl Indexed {
         self.session.pending_events = Vec::new();
         self.records = HashMap::new();
         self.calls = HashMap::new();
+        self.codex_status_calls.clear();
         self.parked = true;
+    }
+
+    /// Both a discovery scan and a Live poll must checkpoint a reset
+    /// even when the replacement has the same size and timestamp.
+    fn refresh(&mut self, path: &Path, db: Option<&mut Database>, counted: &mut ScanCounters) -> Result<u64, String> {
+        let state = |i: &Self| (i.offset, i.modified, i.observed_size, i.caught_up);
+        let old = state(self);
+        let result = self.read(path, db, counted);
+        self.dirty |= self.reset || state(self) != old;
+        result
     }
 
     /// `counted` gets the metadata calls made, the file opened and the
@@ -1338,20 +1400,52 @@ impl Indexed {
         Ok(self.offset - initial_offset)
     }
 }
-fn recorded_exit(text: &str) -> Option<i64> {
-    if let Ok(v) = serde_json::from_str::<Value>(text) {
-        if let Some(n) = v["exit_code"]
-            .as_i64()
-            .or(v["metadata"]["exit_code"].as_i64())
-        {
-            return Some(n);
-        }
+fn codex_builtin_namespace(row: &Value) -> bool {
+    match row.get("namespace") {
+        None | Some(Value::Null) => true,
+        Some(ns) => matches!(ns.as_str(), Some("" | "functions")),
     }
-    text.lines().find_map(|l| {
-        l.strip_prefix("Process exited with code ")
-            .or_else(|| l.strip_prefix("Exit code: "))
-            .and_then(|v| v.trim().parse().ok())
-    })
+}
+
+// A Codex command reply can be an object, a serialized shell envelope,
+// or a status header followed by stdout. Never search the body for status:
+// a running command can print even an exact copy of the provider's header.
+fn recorded_exit(output: &Value, tool: Option<&str>) -> Option<i64> {
+    if output.is_object() {
+        return output["exit_code"]
+            .as_i64()
+            .or_else(|| output["metadata"]["exit_code"].as_i64());
+    }
+    if !matches!(
+        tool,
+        Some("exec_command" | "write_stdin" | "shell" | "shell_command" | "apply_patch")
+    ) {
+        return None;
+    }
+    let text = output.as_str()?;
+    if text.starts_with('{') {
+        let envelope = serde_json::from_str::<Value>(text).ok()?;
+        envelope["output"].as_str()?;
+        return envelope["metadata"]["exit_code"].as_i64();
+    }
+    let mut lines = text.lines();
+    let mut status = lines.next()?;
+    if status.starts_with("Chunk ID: ") {
+        status = lines.next()?;
+    }
+    if status.starts_with("Wall time: ") {
+        status = lines.next()?;
+    }
+    if let Some(code) = status.strip_prefix("Process exited with code ") {
+        return code.trim().parse().ok();
+    }
+    // Older shell replies begin with Exit code, then timing and Output.
+    let code = status.strip_prefix("Exit code: ")?;
+    let mut next = lines.next()?;
+    if next.starts_with("Wall time: ") {
+        next = lines.next()?;
+    }
+    (next == "Output:").then(|| code.trim().parse().ok())?
 }
 fn tool_fact(v: &Value, text: &str, name: &str, offset: u64) -> ToolFact {
     let args = serde_json::from_str::<Value>(text).unwrap_or(Value::Null);
@@ -1585,6 +1679,9 @@ fn walk(root: &Path, depth: usize, out: &mut Vec<PathBuf>, errors: &mut Vec<Stri
         }
     }
 }
+pub mod live {
+    include!("sessions/live.rs");
+}
 impl Index {
     pub fn open_cache(&mut self, path: &Path) -> Result<(), String> {
         if self.database.is_some() {
@@ -1631,7 +1728,7 @@ impl Index {
         // Project out the large parts in SQLite so fetching the rows also
         // avoids a temporary copy of all event tails and parser maps.
         for row in db.rows(
-            "SELECT path,json_remove(checkpoint,'$.session.events','$.records','$.calls') FROM files",
+            "SELECT path,json_remove(checkpoint,'$.session.events','$.records','$.calls','$.codex_status_calls') FROM files",
             &[],
         )? {
             let mut indexed: Indexed =
@@ -1865,13 +1962,7 @@ impl Index {
                 .entry(path.clone())
                 .or_insert_with(|| Indexed::new(&path, provider));
             if began.elapsed() < std::time::Duration::from_millis(750) {
-                let old = (
-                    item.offset,
-                    item.modified,
-                    item.observed_size,
-                    item.caught_up,
-                );
-                match item.read(&path, self.database.as_mut(), &mut self.counters) {
+                match item.refresh(&path, self.database.as_mut(), &mut self.counters) {
                     Ok(bytes) => bytes_read += bytes,
                     Err(e) => errors.push(format!("{}: {e}", path.display())),
                 }
@@ -1880,16 +1971,6 @@ impl Index {
                     if *hooked == path {
                         hook();
                     }
-                }
-                let changed =
-                    old != (
-                        item.offset,
-                        item.modified,
-                        item.observed_size,
-                        item.caught_up,
-                    ) || item.reset;
-                if changed {
-                    item.dirty = true;
                 }
                 if item.dirty {
                     match self.checkpoint(&path) {
@@ -3356,6 +3437,9 @@ mod tests {
         reading.read(&path, None, &mut ScanCounters::default()).unwrap();
         let mut old = serde_json::to_value(&reading).unwrap();
         old["session"]["events"] = json!([]);
+        for field in ["conversationId", "mixedIds", "liveRevision"] {
+            old["session"].as_object_mut().unwrap().remove(field);
+        }
         fs::create_dir_all(cache.parent().unwrap()).unwrap();
         {
             let mut db = Database::open(&cache, false, false).unwrap();

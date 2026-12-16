@@ -823,6 +823,10 @@ pub async fn harness_list(state: State<'_, HarnessState>) -> Result<Value, Strin
     blocking(move || read_list(&drafts)).await
 }
 
+pub(crate) fn conversation_sessions(id: &str) -> Result<Value, String> {
+    service(json!({"op": "sessions", "conversationFor": id}))
+}
+
 fn read_list(drafts: &Mutex<BTreeMap<String, Draft>>) -> Result<Value, String> {
     let list = service(json!({"op": "sessions"}))?;
     if let Ok(mut drafts) = drafts.lock() {
@@ -927,7 +931,7 @@ fn prune(drafts: &mut BTreeMap<String, Draft>, list: &Value) {
     }
 }
 
-/// Dismiss an empty-box hold the operator checked in the cockpit.
+/// Dismiss an empty-box hold the operator checked, from the cockpit or the session's row menu.
 #[tauri::command]
 pub async fn harness_clear_draft(id: String, since: u64, state: State<'_, HarnessState>) -> Result<(), String> {
     valid_id(&id)?;
