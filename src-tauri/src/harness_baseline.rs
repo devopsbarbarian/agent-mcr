@@ -6,7 +6,9 @@
 //! files written. Times are normalised to 0 and generated ids to their order
 //! of appearance, the test binary's path in typed text to `<exe>`; the
 //! layout number is left out (3 at the base, 4 since MCR-293, the one
-//! intended difference). The driver uses only what main had before MCR-293, so the
+//! intended difference). `a pump` and every later step count one write fewer
+//! than the base (MCR-339: a claimed task and the session's state are one
+//! update). The driver uses only what main had before MCR-293, so the
 //! same file runs at the integration base, where `MCR_BASELINE_WRITE` makes
 //! it write the golden trace that this build compares with.
 

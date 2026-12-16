@@ -21,7 +21,7 @@ import { closeLeaf, leaves } from '@lambda-house/workbench';
 import { clearMocks, mockIPC } from '@tauri-apps/api/mocks';
 import { useReferenceLinks } from '../utils/referenceLinks';
 
-vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
+vi.mock('../utils/harness', async importOriginal => ({ ...await importOriginal<object>(), harnessApi: { status: vi.fn(), list: vi.fn(), listSince: vi.fn(), spawn: vi.fn(), signal: vi.fn(), forget: vi.fn(), restart: vi.fn(), resumable: vi.fn(), storeNoticeSeen: vi.fn(), ack: vi.fn(), supervisor: vi.fn(), cockpit: vi.fn(), cockpitAct: vi.fn(), background: vi.fn(), allowBackground: vi.fn(), stopBackground: vi.fn(), agentCheck: vi.fn(), agentReady: vi.fn(), installedAgents: vi.fn(), install: vi.fn(), askNotifications: vi.fn(), copyText: vi.fn(), launchProfile: vi.fn(), clearDraft: vi.fn() }, memoryApi: { status: vi.fn(), connect: vi.fn(), disconnect: vi.fn() } }));
 vi.mock('./SessionRow', async importOriginal => {
   const original = await importOriginal<typeof import('./SessionRow')>();
   return { ...original, hostedDetail: vi.fn(original.hostedDetail) };
@@ -822,6 +822,67 @@ describe('Live workspace', () => {
     expect(harnessApi.forget).toHaveBeenCalledExactlyOnceWith('r2', true);
     expect(host.querySelector('[data-terminal="r2"]')).toBeNull();
     expect(rows().map(r => r.querySelector('strong')?.textContent?.trim())).toEqual(['Shell']);
+  });
+
+  describe('Clear hold in the row menu (MCR-339)', () => {
+    const since = Date.now() - 60_000;
+    const held = (over: object, profile = 'claude'): Hosted => ({ ...running, meta: { ...running.meta, profile }, harness: { name: '', profile, state: 'idle', since: 1, precise: true, agentSession: null, lastMessage: null, attention: null, draft: true, typed: since, ...over } });
+    const unsent = { what: 'task', at: since };
+    const item = () => [...host.querySelectorAll('[role="menuitem"]')].find(b => b.textContent?.includes('Clear hold')) as HTMLButtonElement | undefined;
+    const menu = async () => { await act(async () => button('Actions for Fixing tests').click()); };
+    const show = async (h: Hosted) => {
+      vi.mocked(harnessApi.list).mockResolvedValue([h]);
+      await act(async () => root.render(<LiveWorkspace active recentDirectories={[]}/>)); await flush();
+      await menu();
+    };
+
+    it.each([
+      ["a person's line in an agent", held({})],
+      ["the harness's unsent text in a shell", held({ unsent }, 'shell')],
+    ])('clears the hold of %s, with no Supervisor running', async (_, h) => {
+      vi.mocked(harnessApi.clearDraft).mockResolvedValue();
+      await show(h);
+      expect(item()!.title).toContain('looked at its input box and found it empty');
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenCalledExactlyOnceWith('r1', since);
+      expect(host.querySelector('[role="alert"]')).toBeNull();
+    });
+
+    it('is absent without a hold', async () => {
+      await show(held({ draft: false }));
+      expect(host.querySelector('[role="menu"]')).not.toBeNull();
+      expect(item()).toBeUndefined();
+    });
+
+    it('shows a refusal where the other actions show theirs', async () => {
+      vi.mocked(harnessApi.clearDraft).mockRejectedValue('The hold changed. Check the input box again.');
+      await show(held({ unsent }));
+      await act(async () => item()!.click()); await flush();
+      expect(host.querySelector('[role="alert"]')?.textContent).toContain('The hold changed. Check the input box again.');
+    });
+
+    it('names the hold that stood when the menu opened, not one that began while it was open', async () => {
+      vi.mocked(harnessApi.clearDraft).mockResolvedValue();
+      await show(held({ unsent }));
+      const later = held({ unsent: { what: 'notice', at: since + 5 }, typed: since + 5 });
+      vi.mocked(harnessApi.list).mockResolvedValue([later]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenCalledExactlyOnceWith('r1', since);
+      // Opened again, it is about the hold that stands now
+      await menu();
+      await act(async () => item()!.click()); await flush();
+      expect(harnessApi.clearDraft).toHaveBeenLastCalledWith('r1', since + 5);
+    });
+
+    it('does not appear in an open menu for a hold that began meanwhile', async () => {
+      await show(held({ draft: false }));
+      vi.mocked(harnessApi.list).mockResolvedValue([held({ unsent, status: 'redrawn' })]);
+      await act(async () => window.dispatchEvent(new Event('focus'))); await flush();
+      expect(host.textContent).toContain('redrawn');
+      expect(host.querySelector('[role="menu"]')).not.toBeNull();
+      expect(item()).toBeUndefined();
+    });
   });
 
   it.each(['done', 'needs_human'] as const)('forgets a closed session only after its current %s report is marked as seen', async report => {
