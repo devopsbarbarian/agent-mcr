@@ -728,7 +728,10 @@ describe('a session on a branch (MCR-233)', () => {
       .toBe('The session is closed and its worktree /w/wt/lane is kept: branch lane has an unpushed or unmerged HEAD (checked local refs/remotes/origin/lane and base refs/heads/main). Reports has the same note.');
     expect(keptWorktreeNote({ worktree: { status: 'kept', path: '/w/wt/lane', bytesFreed: 0 } })).toContain('is kept: it could not be checked.');
     expect(keptWorktreeNote({ worktree: { status: 'removed', path: '/w/wt/lane', bytesFreed: 2048 } })).toBe('');
-    // A folder somebody removed before the close: nothing stayed
+    // Not found while Git still lists it: it may hold work on a disk that is away
+    expect(keptWorktreeNote({ worktree: { status: 'gone', path: '/w/wt/lane', bytesFreed: 0, reason: 'the worktree folder is gone (No such file or directory)', listed: true } }))
+      .toBe('The session is closed. Its worktree folder /w/wt/lane was not found, but Git still lists it. If it is on a disk that is away, look there for unsaved work: Agent MCR no longer manages it. Reports has a note of it.');
+    // A folder removed through Git before the close: nothing stayed
     expect(keptWorktreeNote({ worktree: { status: 'gone', path: '/w/wt/lane', bytesFreed: 0, reason: 'the worktree folder is gone (No such file or directory)' } })).toBe('');
     // A session without a managed worktree, and an answer of an earlier service
     for (const none of [{}, null, undefined]) expect(keptWorktreeNote(none)).toBe('');

@@ -5987,8 +5987,9 @@ impl Harness {
     /// What becomes of `tree`, the managed worktree of the session `id`,
     /// once the runner's list shows its exit: `listed` is that list, or why
     /// there is none. Removed when `Managed::cleanup` finds it clean and
-    /// merged or pushed, kept with the reason otherwise; `gone` when somebody
-    /// removed the folder before this check. The last value says
+    /// merged or pushed, kept with the reason otherwise; `gone` when its
+    /// folder is not there, with `listed` while Git still has an entry for
+    /// it. The last value says
     /// whether the checkout was checked: false when the runner did not
     /// confirm the exit, when a running session still uses the folder, when
     /// something the cleanup asked could not be read (`Fault::unread`), and
@@ -6022,15 +6023,19 @@ impl Harness {
                 (json!({"status": "removed", "path": path, "bytesFreed": bytes}), format!("Removed worktree {} (estimated {bytes} bytes freed).", path.display()), true)
             }
             Err(fault) if fault.gone => {
-                // Removed through Git: there is nothing left to hold the record for. One that is only away keeps it
-                if tree.unregistered() {
-                    self.update(|s| {
-                        if let Some(t) = s.sessions.get_mut(id) {
-                            t.worktree = None;
-                        }
-                    });
+                let mut end = json!({"status": "gone", "path": path, "bytesFreed": 0, "reason": fault.why});
+                if !tree.unregistered() {
+                    // Deleted, or only away with its volume and whatever work is in it: the record stays, and the person is told
+                    end["listed"] = json!(true);
+                    return (end, format!("Its worktree folder {} was not found, so nothing was checked or removed. Git still lists it: it may be on a volume that is away.", path.display()), checked);
                 }
-                (json!({"status": "gone", "path": path, "bytesFreed": 0, "reason": fault.why}), format!("Its worktree folder {} was already gone, so nothing was checked or removed.", path.display()), checked)
+                // Removed through Git: there is nothing left to hold the record for
+                self.update(|s| {
+                    if let Some(t) = s.sessions.get_mut(id) {
+                        t.worktree = None;
+                    }
+                });
+                (end, format!("Its worktree folder {} was already gone, so nothing was checked or removed.", path.display()), checked)
             }
             Err(fault) => {
                 let reason = fault.why;
@@ -18232,7 +18237,7 @@ mod tests {
         let aside = track.join("aside");
         std::fs::rename(&tree, &aside).unwrap();
         let finished = h.tool("session_end", &json!({"session": third})).unwrap();
-        assert_eq!(finished["worktree"]["status"], "gone", "{finished}");
+        assert_eq!((&finished["worktree"]["status"], &finished["worktree"]["listed"]), (&json!("gone"), &json!(true)), "{finished}");
         assert!(lock(&h.store).sessions[&third].worktree.is_some());
         // Removed through Git: the end lets go of the record, and with it of the row in Live
         std::fs::rename(&aside, &tree).unwrap();
@@ -18376,15 +18381,27 @@ mod tests {
         assert!(!lock(&h.store).sessions.contains_key(second_id));
         assert!(reported(second_id, "Removed worktree"));
 
-        // A folder somebody removed by hand: the close goes through and calls nothing kept
+        // A folder somebody removed through Git: the close goes through and calls nothing kept
+        let dropped = start("dropped", None).unwrap();
+        let dropped_id = dropped["id"].as_str().unwrap();
+        hang_up(dropped_id);
+        git(&checkout, &["worktree", "remove", track.join("wt/dropped").to_str().unwrap()]);
+        let gone = close(dropped_id).unwrap();
+        assert_eq!((&gone["worktree"]["status"], &gone["worktree"]["path"], &gone["worktree"]["listed"]), (&json!("gone"), &json!(track.join("wt/dropped")), &Value::Null), "{gone}");
+        assert!(!lock(&h.store).sessions.contains_key(dropped_id));
+        assert!(reported(dropped_id, "was already gone") && !reported(dropped_id, "Kept worktree"));
+        // One that is only away, with work in it: the answer and the report say that Git still lists it
         let away = start("away", None).unwrap();
         let away_id = away["id"].as_str().unwrap();
+        let (tree, volume) = (track.join("wt/away"), track.join("volume"));
+        std::fs::write(tree.join("untracked"), "my work").unwrap();
         hang_up(away_id);
-        std::fs::remove_dir_all(track.join("wt/away")).unwrap();
+        std::fs::rename(&tree, &volume).unwrap();
         let gone = close(away_id).unwrap();
-        assert_eq!((&gone["worktree"]["status"], &gone["worktree"]["path"]), (&json!("gone"), &json!(track.join("wt/away"))), "{gone}");
+        assert_eq!((&gone["worktree"]["status"], &gone["worktree"]["path"], &gone["worktree"]["listed"]), (&json!("gone"), &json!(tree), &json!(true)), "{gone}");
         assert!(!lock(&h.store).sessions.contains_key(away_id));
-        assert!(reported(away_id, "was already gone") && !reported(away_id, "Kept worktree"));
+        assert!(reported(away_id, "Git still lists it") && reported(away_id, tree.to_str().unwrap()) && !reported(away_id, "already gone"));
+        assert_eq!(std::fs::read(volume.join("untracked")).unwrap(), b"my work");
 
         // A forget that is refused checks nothing: the report is seen first
         let third = start("three", None).unwrap();

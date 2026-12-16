@@ -14,8 +14,8 @@
 - A task, a message notice, text typed by the Supervisor or an interrupt that had to wait its turn is no longer sent into a permission prompt that opened in the meantime: a task or a notice waits and is typed once after you answer, the others are refused. When a prompt opens in the quarter second between a text and its Enter, the Enter is not sent: the task fails with "typed but not sent", and the session is held, and says why, until you have looked at its input box. "Clear hold" in the session's row menu ends a hold on an empty box, also without a Supervisor (MCR-339).
 - An executor that an agent starts without naming a folder no longer starts outside the agent's folder when that folder was replaced by a link: the call is refused (MCR-508).
 - Ending an executor now waits up to 5 seconds for its agent to leave, as a restart does. Claude Code often needs about 3 and the wait was 2, so its worktree was left unchecked and its row stayed in Live (MCR-525).
-- A session that was closed or ended by its supervisor no longer shows as "Failed · exited with 129" in Live: it shows as ended. A crash still shows as failed (MCR-525).
-- Close session no longer says that a worktree "is kept" when its folder had already been removed (MCR-525).
+- A session that was closed or ended by its supervisor no longer shows as "Failed · exited with 129" in Live on macOS and Linux: it shows as ended. A crash still shows as failed (MCR-525).
+- Close session no longer says that a worktree "is kept" when its folder is not there. If Git still lists that worktree, Live says so: it may be on a disk that is away (MCR-525).
 
 ### Codex approval review under an auto-mode root
 
