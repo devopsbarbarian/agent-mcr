@@ -96,7 +96,8 @@ const SENT_WINDOW_MS: u64 = 600_000;
 /// Messages two sessions may send each other with `send_message`, `ask` and
 /// `reply` per `SENT_WINDOW_MS`, both directions together (MCR-296): a pair
 /// that answers each other is refused at half of it each, well before
-/// either reaches `MAX_SENT`. The arithmetic is in `docs/ARCHITECTURE.md`
+/// either reaches `MAX_SENT`. The arithmetic is in
+/// `docs/architecture/tools.md`, "Message loops"
 const MAX_PAIR: usize = 24;
 /// Replies one chain of `reply` may hold after the message it starts from
 /// (MCR-296): the reply that would be one more is refused

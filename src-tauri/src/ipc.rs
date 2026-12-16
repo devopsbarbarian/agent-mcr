@@ -302,8 +302,7 @@ pub fn test_full_listener(path: &Path) -> FullListener {
 }
 
 /// A connection to the socket at `path`. Windows: a plain connect, which
-/// has no deadline (accepted limit, `docs/ARCHITECTURE.md`, the harness
-/// service's bridges)
+/// has no deadline (accepted limit, `docs/architecture/agent-contract.md`)
 #[cfg(windows)]
 pub fn connect_by(path: &Path, _deadline: std::time::Instant) -> Result<Stream, String> {
     Stream::connect(path).map_err(|e| e.to_string())
