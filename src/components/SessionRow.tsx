@@ -4,7 +4,7 @@ import AgentMark from './AgentMark';
 import { SessionFigures } from './SessionMetrics';
 import { formatAge } from '../utils/agent';
 import { agentInfo } from '../utils/agents';
-import { formatUntil, harnessApi, heldNote, hostedState, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted } from '../utils/harness';
+import { formatUntil, harnessApi, heldNote, hostedState, hungUp, liveSessionLabel, programHint, sessionSummary, STATE_LABEL, stateMark, type Hosted } from '../utils/harness';
 import { sessionKey, sessionTooltip, type Session } from '../utils/sessions';
 import type { BoardCount } from '../utils/cockpit';
 import type { SessionRowProps } from '@lambda-house/journal';
@@ -24,9 +24,11 @@ export const rowIdle = (h: Hosted) => !needsYou(h) && (hostedState(h) === 'idle'
 
 /** The second line of a hosted row: how it ended, or its open tasks and unread messages. */
 export function hostedDetail(h: Hosted, extra = ''): string {
-  return h.exit
-    ? `exited ${h.exit.signal ? `by ${h.exit.signal}` : `with ${h.exit.code}`} · ${formatAge(h.exit.at)}`
-    : [h.openTasks ? `${h.openTasks} task${h.openTasks > 1 ? 's' : ''}` : '', h.unread ? `${h.unread} unread` : '', heldNote(h), extra].filter(Boolean).join(' · ');
+  if (h.exit) {
+    const how = hungUp(h.exit) ? 'ended' : h.exit.signal ? `exited by ${h.exit.signal}` : `exited with ${h.exit.code}`;
+    return `${how} · ${formatAge(h.exit.at)}`;
+  }
+  return [h.openTasks ? `${h.openTasks} task${h.openTasks > 1 ? 's' : ''}` : '', h.unread ? `${h.unread} unread` : '', heldNote(h), extra].filter(Boolean).join(' · ');
 }
 
 /**

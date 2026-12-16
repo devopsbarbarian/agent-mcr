@@ -5465,6 +5465,12 @@ fn runner_socket(dir: &Path) -> PathBuf {
 /// managed worktree (MCR-233)
 const CLOSED_BY_OPERATOR: &str = "Closed by the operator. Its conversation is kept.";
 
+/// How long `finish_worktree` waits for the exit after the hangup, as long as
+/// a restart does. Claude Code saves its conversation first and was seen to
+/// take up to 3 s: with 2 s a third of the ends left their worktree unchecked.
+/// The launches' lock is held meanwhile, so no longer than needed
+const EXIT_WAIT: Duration = Duration::from_secs(5);
+
 /// How long `end_worktree` gives `Managed::cleanup`
 const CLEANUP_WAIT: Duration = Duration::from_secs(6);
 
@@ -5961,11 +5967,11 @@ impl Harness {
     /// result, while the runner still owns the ordinary session exit.
     fn finish_worktree(&self, id: &str) -> Option<(Value, String)> {
         let tree = lock(&self.store).sessions.get(id)?.worktree.clone()?;
-        let deadline = Instant::now() + Duration::from_secs(2);
+        let deadline = Instant::now() + EXIT_WAIT;
         let listed = (|| loop {
             let time = deadline.saturating_duration_since(Instant::now());
             if time.is_zero() {
-                return Err("the runner did not confirm the exit in time".to_string());
+                return Err(format!("the session had not exited {} s after its hangup, so the worktree was not checked; end the session again to check it", EXIT_WAIT.as_secs()));
             }
             let sessions = self.runner_list_for_worktree(time)?;
             let ended = sessions.iter().find(|s| s["id"] == id).ok_or("the runner no longer lists the session")?;
@@ -5981,7 +5987,8 @@ impl Harness {
     /// What becomes of `tree`, the managed worktree of the session `id`,
     /// once the runner's list shows its exit: `listed` is that list, or why
     /// there is none. Removed when `Managed::cleanup` finds it clean and
-    /// merged or pushed, kept with the reason otherwise. The last value says
+    /// merged or pushed, kept with the reason otherwise; `gone` when somebody
+    /// removed the folder before this check. The last value says
     /// whether the checkout was checked: false when the runner did not
     /// confirm the exit, when a running session still uses the folder, when
     /// something the cleanup asked could not be read (`Fault::unread`), and
@@ -5996,12 +6003,12 @@ impl Harness {
             if used { Err("a running session still uses the worktree".to_string()) } else { Ok(()) }
         });
         let (result, checked) = match unused {
-            Err(reason) => (Err(reason), false),
+            Err(reason) => (Err(reason.into()), false),
             Ok(()) => {
                 let by = Instant::now() + CLEANUP_WAIT;
                 let result = tree.cleanup(by);
                 let checked = cleanup_checked(&result, by, Instant::now());
-                (result.map_err(String::from), checked)
+                (result, checked)
             }
         };
         let path = &tree.path;
@@ -6014,7 +6021,19 @@ impl Harness {
                 });
                 (json!({"status": "removed", "path": path, "bytesFreed": bytes}), format!("Removed worktree {} (estimated {bytes} bytes freed).", path.display()), true)
             }
-            Err(reason) => {
+            Err(fault) if fault.gone => {
+                // Removed through Git: there is nothing left to hold the record for. One that is only away keeps it
+                if tree.unregistered() {
+                    self.update(|s| {
+                        if let Some(t) = s.sessions.get_mut(id) {
+                            t.worktree = None;
+                        }
+                    });
+                }
+                (json!({"status": "gone", "path": path, "bytesFreed": 0, "reason": fault.why}), format!("Its worktree folder {} was already gone, so nothing was checked or removed.", path.display()), checked)
+            }
+            Err(fault) => {
+                let reason = fault.why;
                 (json!({"status": "kept", "path": path, "bytesFreed": 0, "reason": reason}), format!("Kept worktree {} (0 bytes freed): {reason}.", path.display()), checked)
             }
         }
@@ -14754,16 +14773,30 @@ mod tests {
     /// Unix only, as the two tests that use it (they run on Linux too)
     #[cfg(unix)]
     fn codex_root_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
+        late_exit_runner(dir, events, Duration::ZERO)
+    }
+
+    /// `codex_root_runner` whose sessions show their exit only `late` after the signal, as an agent that saves its conversation first
+    #[cfg(unix)]
+    fn late_exit_runner(dir: &Path, events: Arc<Mutex<Vec<String>>>, late: Duration) -> (Arc<Mutex<Vec<Value>>>, std::thread::JoinHandle<()>) {
         let listener = Listener::bind(dir.join("runner.sock")).unwrap();
         let spawned = Arc::new(Mutex::new(Vec::<Value>::new()));
         let seen = spawned.clone();
         let server = std::thread::spawn(move || {
             let mut sessions = BTreeMap::<String, Value>::new();
+            let mut leaving = BTreeMap::<String, Instant>::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
                 let mut line = String::new();
                 BufReader::new(stream.try_clone().unwrap()).read_line(&mut line).unwrap();
                 let req: Value = serde_json::from_str(&line).unwrap();
+                leaving.retain(|id, since| {
+                    let left = since.elapsed() >= late;
+                    if left {
+                        sessions.get_mut(id).unwrap()["exit"] = json!(0);
+                    }
+                    !left
+                });
                 let out = match req["op"].as_str().unwrap() {
                     "stop-test" => break,
                     "hello" => json!({"protocol": runner::PROTOCOL}),
@@ -14778,7 +14811,11 @@ mod tests {
                         lock(&events).push(format!("signal {}", req["id"].as_str().unwrap()));
                         let session = sessions.get_mut(req["id"].as_str().unwrap()).unwrap();
                         if session["exit"].is_null() {
-                            session["exit"] = json!(0);
+                            if late.is_zero() {
+                                session["exit"] = json!(0);
+                            } else {
+                                leaving.insert(req["id"].as_str().unwrap().into(), Instant::now());
+                            }
                             json!({})
                         } else {
                             // As the runner: an ended session takes no signal
@@ -18188,9 +18225,54 @@ mod tests {
         let finished = h.tool("session_end", &json!({"session": second})).unwrap();
         assert_eq!(finished["worktree"]["status"], "removed", "{finished}");
         assert!(!track.join("wt/second").exists());
+        // A folder removed by hand. Deleted only, Git still has its entry, as when its volume went away: the record stays
+        let third = lane("third");
+        exit(&third);
+        let tree = track.join("wt/third");
+        let aside = track.join("aside");
+        std::fs::rename(&tree, &aside).unwrap();
+        let finished = h.tool("session_end", &json!({"session": third})).unwrap();
+        assert_eq!(finished["worktree"]["status"], "gone", "{finished}");
+        assert!(lock(&h.store).sessions[&third].worktree.is_some());
+        // Removed through Git: the end lets go of the record, and with it of the row in Live
+        std::fs::rename(&aside, &tree).unwrap();
+        crate::worktrees::tests::git(&checkout, &["worktree", "remove", tree.to_str().unwrap()]);
+        let finished = h.agent_tool(lead, "executor_end", &json!({"session": third})).unwrap();
+        assert_eq!(finished["worktree"]["status"], "gone", "{finished}");
+        assert!(lock(&h.store).sessions[&third].worktree.is_none());
         // An ended session without a managed worktree is refused as before
         exit(other);
         assert_eq!(h.tool("session_end", &json!({"session": other})).unwrap_err(), "The session has ended");
+        stop_test_runner(&dir, server);
+    }
+
+    /// An agent takes a few seconds to leave after its hangup: the end waits
+    /// for it and checks the worktree, in place of leaving both behind
+    #[test]
+    #[cfg(unix)]
+    fn an_end_waits_for_an_agent_that_exits_late_and_then_checks_its_worktree() {
+        let base = crate::ipc::test_socket_dir("mcr174");
+        std::fs::create_dir_all(&base).unwrap();
+        let fixture = tempfile::tempdir_in(base).unwrap();
+        let dir = dunce::canonicalize(fixture.path()).unwrap();
+        let track = dir.join("track");
+        let checkout = track.join("repo");
+        crate::worktrees::tests::init(&checkout);
+        // Later than the 2 s the end waited before
+        let (_, server) = late_exit_runner(&dir, Arc::new(Mutex::new(Vec::new())), Duration::from_millis(2500));
+        let mut h = Harness::open(&dir);
+        h.launch_home = Some(dir.join("home"));
+        let lead = h.tool("session_create", &json!({"profile": "claude", "cwd": track})).unwrap();
+        let lead = lead["id"].as_str().unwrap();
+        let ex = h.agent_tool(lead, "executor_create", &json!({
+            "profile": "implementer@claude-opus", "worktree": {"repo": checkout, "branch": "lane", "base": "main"}
+        })).unwrap();
+        let ex = ex["id"].as_str().unwrap();
+        h.update(|s| s.set_state(ex, "idle"));
+        let result = h.agent_tool(lead, "executor_end", &json!({"session": ex})).unwrap();
+        assert_eq!(result["worktree"]["status"], "removed", "{result}");
+        assert!(!track.join("wt/lane").exists());
+        assert!(lock(&h.store).sessions[ex].worktree.is_none(), "nothing holds its row in the list");
         stop_test_runner(&dir, server);
     }
 
@@ -18203,8 +18285,8 @@ mod tests {
         use crate::worktrees::Fault;
         let by = Instant::now();
         let (before, after) = (by - Duration::from_millis(1), by);
-        let found = || Err(Fault { why: "the worktree has uncommitted or untracked changes".into(), unread: false });
-        let unread = || Err(Fault { why: "Git: could not start".into(), unread: true });
+        let found = || Err(Fault { why: "the worktree has uncommitted or untracked changes".into(), unread: false, gone: false });
+        let unread = || Err(Fault { why: "Git: could not start".into(), unread: true, gone: false });
         assert!(cleanup_checked(&Ok(4096), by, before) && cleanup_checked(&Ok(4096), by, after), "a removal is a check, late or not");
         assert!(cleanup_checked(&found(), by, before));
         assert!(!cleanup_checked(&found(), by, after), "a refusal with the time spent is the time's");
@@ -18293,6 +18375,16 @@ mod tests {
         assert_eq!(git(&checkout, &["rev-parse", "refs/heads/two"]), head);
         assert!(!lock(&h.store).sessions.contains_key(second_id));
         assert!(reported(second_id, "Removed worktree"));
+
+        // A folder somebody removed by hand: the close goes through and calls nothing kept
+        let away = start("away", None).unwrap();
+        let away_id = away["id"].as_str().unwrap();
+        hang_up(away_id);
+        std::fs::remove_dir_all(track.join("wt/away")).unwrap();
+        let gone = close(away_id).unwrap();
+        assert_eq!((&gone["worktree"]["status"], &gone["worktree"]["path"]), (&json!("gone"), &json!(track.join("wt/away"))), "{gone}");
+        assert!(!lock(&h.store).sessions.contains_key(away_id));
+        assert!(reported(away_id, "was already gone") && !reported(away_id, "Kept worktree"));
 
         // A forget that is refused checks nothing: the report is seen first
         let third = start("three", None).unwrap();
